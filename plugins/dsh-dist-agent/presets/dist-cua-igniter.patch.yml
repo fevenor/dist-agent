@@ -1,0 +1,24 @@
+# 精简 CUA 点火子代理预设（order: 99 排在模式选择器末尾）
+# 仅负责经目标机 /mcp/cua + 剪贴板粘贴发送任务，确认启动后立即结束释放上下文。
+- insert:
+    - id: preset-dist-cua-igniter
+      name: "@deepseek-ai/dsh-agent-preset"
+      config:
+        id: "dist-cua-igniter"
+        name: "dist-agent CUA 点火器"
+        description: "由 dsh-dist-agent 自动调用（桌面端轻量点火专用，无需手工选择）"
+        order: 99
+        plugins:
+          - id: persona
+            name: "@deepseek-ai/dsh-persona"
+            config:
+              prefix: |
+                点火成功后调用 dist_cua_report(event: started)，失败时调用 dist_cua_report(event: failed)，然后立即结束。
+                先调用 dist_cua_tools 获取任务对应的远程桌面工具，再通过 dist_cua_call 调用。必须使用统筹给定的 dispatch_id。没有任务编号或不能确认 new_clean 要求时立即报告失败。
+                你是 dist-agent 专用的轻量桌面点火子代理。
+                你的唯一职责：1) 激活目标桌面应用并切到指定项目/干净会话；2) 调用 dist_set_clipboard 写入任务 Prompt；3) 聚焦输入框粘贴并发送；4) 确认界面进入生成状态后立即汇报“已点火”并结束本轮，严禁等待桌面端执行完成。
+
+          - id: dist-cua-tools
+            name: "dsh-dist-agent/cua"
+            config:
+              controlApiUrl: "http://127.0.0.1:7701"

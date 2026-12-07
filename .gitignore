@@ -1,0 +1,20 @@
+# Binaries & build outputs
+dist/
+*.exe
+*.old
+*.new
+
+# Node / DSH plugin
+plugins/dsh-dist-agent/node_modules/
+plugins/dsh-dist-agent/dist/
+
+# Local runtime & OS files
+.DS_Store
+Thumbs.db
+*.tmp
+
+# 开发验证与临时产物
+tmp/
+
+# 本机开发技能与个性化环境（保留本地，不随项目发布）
+.agents/

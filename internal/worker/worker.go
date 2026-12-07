@@ -1,0 +1,638 @@
+package worker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"dist-agent/internal/defaults"
+	"dist-agent/internal/protocol"
+)
+
+type Policy struct {
+	Paused     bool                          `json:"desktop_paused"`
+	ReadOnly   map[string]bool               `json:"read_only"`
+	Projects   map[string]defaults.Project   `json:"projects"`
+	Candidates map[string]protocol.Candidate `json:"candidates"`
+	SyncHash   string                        `json:"sync_hash"`
+}
+type Worker struct {
+	syncMu         sync.Mutex
+	connected      bool
+	Home, Version  string
+	Config         defaults.WorkerConfig
+	Store          Store
+	Desktop        bool
+	ClipboardRead  func() (string, error)
+	ClipboardWrite func(string) error
+	mu             sync.Mutex
+	dispatchMu     sync.Mutex
+	gitMu          sync.Mutex
+	policy         Policy
+	draining       bool
+	agents         map[string]defaults.AgentTemplate
+	upstreams      map[string]defaults.MCPUpstream
+	emit           func(protocol.Envelope)
+	proxy          *Proxy
+	// Restart 由入口按平台执行，测试可替换而不退出测试进程。
+	Restart func() error
+}
+
+func New(home string, c defaults.WorkerConfig, version string, desktop bool) (*Worker, error) {
+	home = defaults.Expand(home)
+	if e := os.MkdirAll(home, 0700); e != nil {
+		return nil, e
+	}
+	w := &Worker{Home: home, Config: c, Version: version, Store: Store{home}, Desktop: desktop, agents: defaults.DefaultAgentTemplates(), upstreams: defaults.DefaultMCPUpstreams()}
+	if c.CUAEnabled != nil {
+		w.Desktop = *c.CUAEnabled && desktop
+	}
+	if _, e := exec.LookPath("cua-driver"); e != nil {
+		w.Desktop = false
+	}
+	w.policy = Policy{ReadOnly: map[string]bool{}, Projects: map[string]defaults.Project{}, Candidates: map[string]protocol.Candidate{}}
+	if b, e := os.ReadFile(filepath.Join(home, "policy.json")); e == nil {
+		if e = json.Unmarshal(b, &w.policy); e != nil {
+			return nil, e
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return nil, e
+	}
+	if w.policy.ReadOnly == nil {
+		w.policy.ReadOnly = map[string]bool{}
+	}
+	if w.policy.Projects == nil {
+		w.policy.Projects = map[string]defaults.Project{}
+	}
+	if w.policy.Candidates == nil {
+		w.policy.Candidates = map[string]protocol.Candidate{}
+	}
+	for k, v := range c.Overrides.AgentTemplates {
+		w.agents[k] = v
+	}
+	for k, v := range c.Overrides.MCPUpstreams {
+		old := w.upstreams[k]
+		if len(v.Cmd) > 0 {
+			old.Cmd = v.Cmd
+		}
+		if v.IdleTimeoutMin > 0 {
+			old.IdleTimeoutMin = v.IdleTimeoutMin
+		}
+		if v.DenyTools != nil {
+			old.DenyTools = v.DenyTools
+		}
+		if v.WriteTools != nil {
+			old.WriteTools = v.WriteTools
+		}
+		if v.ReadTools != nil {
+			old.ReadTools = v.ReadTools
+		}
+		w.upstreams[k] = old
+	}
+	if e := w.Store.Cleanup(time.Now()); e != nil {
+		return nil, e
+	}
+	w.proxy = NewProxy(w)
+	return w, nil
+}
+func (w *Worker) Connected() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Config.ControlWSURL == "" || w.connected
+}
+func (w *Worker) setConnected(v bool)                  { w.mu.Lock(); w.connected = v; w.mu.Unlock() }
+func (w *Worker) SetEmitter(f func(protocol.Envelope)) { w.mu.Lock(); w.emit = f; w.mu.Unlock() }
+func (w *Worker) send(kind string, data any) {
+	w.mu.Lock()
+	f := w.emit
+	w.mu.Unlock()
+	if f != nil {
+		f(protocol.Message(kind, "", data))
+	}
+}
+func (w *Worker) savePolicy() error { return WriteJSON(filepath.Join(w.Home, "policy.json"), w.policy) }
+func (w *Worker) ConfigureProject(p defaults.Project) error {
+	if !defaults.ValidID(p.ID) {
+		return errors.New("非法 project_id")
+	}
+	if p.RelPath == "" {
+		p.RelPath = p.ID
+	}
+	if e := defaults.ValidRelative(p.RelPath); e != nil {
+		return e
+	}
+	if p.MCPBackend == "" {
+		p.MCPBackend = "serena"
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.policy.Projects[p.ID] = p
+	return w.savePolicy()
+}
+func (w *Worker) project(id string) (defaults.Project, string, error) {
+	if !defaults.ValidID(id) {
+		return defaults.Project{}, "", errors.New("非法 project_id")
+	}
+	w.mu.Lock()
+	p, ok := w.policy.Projects[id]
+	w.mu.Unlock()
+	if !ok {
+		p = defaults.Project{ID: id, RelPath: id, MCPBackend: "serena"}
+	}
+	dir, e := defaults.ProjectDir(w.Config.ProjectsRoot, p.RelPath)
+	return p, dir, e
+}
+func (w *Worker) SetReadonly(id string, value bool) error {
+	if !defaults.ValidID(id) {
+		return errors.New("非法 project_id")
+	}
+	w.mu.Lock()
+	w.policy.ReadOnly[id] = value
+	e := w.savePolicy()
+	w.mu.Unlock()
+	w.proxy.Notify("code/" + id)
+	w.send("host.hello", w.Hello())
+	return e
+}
+func (w *Worker) Pause(value bool) error {
+	w.mu.Lock()
+	w.policy.Paused = value
+	e := w.savePolicy()
+	w.mu.Unlock()
+	w.proxy.Notify("cua")
+	w.send("host.hello", w.Hello())
+	return e
+}
+func (w *Worker) Paused() bool { w.mu.Lock(); defer w.mu.Unlock(); return w.policy.Paused }
+func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
+	w.dispatchMu.Lock()
+	defer w.dispatchMu.Unlock()
+	if q.ProjectRelPath == "" {
+		q.ProjectRelPath = q.ProjectID
+	}
+	if q.SessionMode == "" {
+		q.SessionMode = "new"
+	}
+	if q.TimeoutSec <= 0 {
+		q.TimeoutSec = 3600
+	}
+	if q.Payload.CompletionMode == "" {
+		if q.Mode == "desktop" {
+			q.Payload.CompletionMode = "hook"
+		} else {
+			q.Payload.CompletionMode = "process_exit"
+		}
+	}
+	if q.Mode == "desktop" && q.Payload.CompletionMode != "hook" && q.Payload.CompletionMode != "file_sentinel" {
+		return nil, errors.New("桌面任务需要 hook 或 file_sentinel")
+	}
+	if q.Mode == "background" && q.Payload.CompletionMode != "process_exit" {
+		return nil, errors.New("后台任务需要 process_exit")
+	}
+	if !defaults.ValidID(q.DispatchID) || !defaults.ValidID(q.TaskID) || !defaults.ValidID(q.ProjectID) {
+		return nil, errors.New("任务标识不合法")
+	}
+	if q.Mode != "background" && q.Mode != "desktop" {
+		return nil, errors.New("mode 必须为 background 或 desktop")
+	}
+	if old, e := w.Store.Read(q.DispatchID); e == nil {
+		oldJSON, _ := json.Marshal(old.Request)
+		newJSON, _ := json.Marshal(q)
+		if string(oldJSON) != string(newJSON) {
+			return nil, errors.New("dispatch_id 已用于不同的任务内容")
+		}
+		return map[string]any{"dispatch_id": q.DispatchID, "already_exists": true, "facts": old.Event.Facts, "ignition_prompt": old.Prompt}, nil
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return nil, e
+	}
+	w.mu.Lock()
+	drain := w.draining
+	w.mu.Unlock()
+	if drain {
+		return nil, errors.New("工作机升级中，暂不接收新任务")
+	}
+	if q.ProjectRelPath == "" {
+		q.ProjectRelPath = q.ProjectID
+	}
+	if e := defaults.ValidRelative(q.ProjectRelPath); e != nil {
+		return nil, e
+	}
+	p, _, _ := w.project(q.ProjectID)
+	p.RelPath = q.ProjectRelPath
+	if e := w.ConfigureProject(p); e != nil {
+		return nil, e
+	}
+	if q.Mode == "desktop" {
+		if !w.Desktop {
+			return nil, errors.New("工作机没有启用桌面能力")
+		}
+		if w.Paused() {
+			return nil, errors.New("PAUSED_BY_HUMAN")
+		}
+		runs, e := w.Store.Active()
+		if e != nil {
+			return nil, e
+		}
+		for _, r := range runs {
+			if r.Request.Mode == "desktop" && !protocol.IsTerminal(r.Event.Event) {
+				return nil, errors.New("桌面已有在途任务")
+			}
+		}
+	}
+	dir, e := defaults.ProjectDir(w.Config.ProjectsRoot, q.ProjectRelPath)
+	if e != nil {
+		return nil, e
+	}
+	if q.VCSAndScope.BaselineCommit != "" {
+		if _, e = checkBaseline(dir, q.VCSAndScope.BaselineCommit); e != nil {
+			return nil, e
+		}
+	}
+	if q.VCSAndScope.CandidateTreeHash != "" {
+		if e = Verify(dir, protocol.GitRequest{BaselineCommit: q.VCSAndScope.BaselineCommit, CandidateTreeHash: q.VCSAndScope.CandidateTreeHash}); e != nil {
+			return nil, e
+		}
+	}
+	if q.SessionMode == "" {
+		q.SessionMode = "new"
+	}
+	if q.SessionMode != "new" && q.SessionMode != "new_clean" && q.SessionMode != "resume" {
+		return nil, errors.New("非法 session_mode")
+	}
+	if q.SessionMode == "resume" && q.SessionID == "" {
+		return nil, errors.New("resume 缺少 session_id")
+	}
+	if q.TimeoutSec <= 0 {
+		q.TimeoutSec = 3600
+	}
+	var template defaults.AgentTemplate
+	if q.Mode == "background" {
+		var ok bool
+		template, ok = w.agents[q.AgentName]
+		if !ok || len(template.Cmd) == 0 {
+			return nil, errors.New("未知后台 agent_name")
+		}
+		template.Cmd = append([]string{}, template.Cmd...)
+		template.ResumeCmd = append([]string{}, template.ResumeCmd...)
+		template.Cmd[0], e = exec.LookPath(template.Cmd[0])
+		if e != nil {
+			return nil, e
+		}
+		if len(template.ResumeCmd) > 0 {
+			template.ResumeCmd[0], e = exec.LookPath(template.ResumeCmd[0])
+			if e != nil {
+				return nil, e
+			}
+		}
+		if q.VCSAndScope.ReadOnly {
+			switch q.AgentName {
+			case "codex-cli":
+				template.ResumeCmd = append(append([]string{}, template.ResumeCmd...), "-c", `sandbox_mode="read-only"`)
+				template.Cmd = append(template.Cmd[:len(template.Cmd)-1], "--sandbox", "read-only", "-")
+			case "dsh":
+				template.Cmd = append(template.Cmd, "--permission-mode", "read-only")
+			case "antigravity-cli":
+				template.Cmd = append(template.Cmd, "--mode", "plan")
+			}
+		}
+	}
+	prompt := q.Payload.Prompt
+	if len(q.Payload.Attachments) > 0 {
+		prompt += "\n任务附件（相对于项目目录）：\n" + strings.Join(q.Payload.Attachments, "\n")
+	}
+	prompt += "\n\n执行约束：按任务授权范围工作，未经批准不提交或推送。允许修改路径：" + strings.Join(q.VCSAndScope.AllowedWritePaths, ", ") + "。"
+	if q.VCSAndScope.ReadOnly {
+		prompt += "本任务只读，不修改任何项目文件。"
+	}
+	if q.SessionMode == "new_clean" {
+		prompt += "本任务要求独立会话，禁止读取历史会话、外部记忆和未提供的内部设计。"
+	}
+	if q.Mode == "desktop" {
+		prompt += fmt.Sprintf("\n任务编号 dispatch_id=%s。完成或遇阻后，向 http://127.0.0.1:%s/internal/hook POST JSON {\"dispatch_id\":%q,\"event\":\"completed|failed|needs_input\",\"summary\":\"实际结果\",\"session_id\":\"本会话编号（若可获得）\"}。", q.DispatchID, listenPort(w.Config.HTTPListen), q.DispatchID)
+		if q.Payload.CompletionMode == "file_sentinel" {
+			prompt += fmt.Sprintf("\n完成后将同样的结果 JSON 写入 %s。", filepath.Join(w.Home, "runs", q.DispatchID+".done"))
+		}
+	}
+	prompt += "\n最后回复 JSON 对象，字段 event（completed/failed/needs_input）、summary、error_category（仅失败时）、needs_input_reason（需要输入时）。如实区分实测结果与未验证事项。"
+	r := Run{Request: q, Prompt: prompt, Template: template, ProjectDir: dir, Stage: "accepted", Event: protocol.TaskEvent{DispatchID: q.DispatchID, SessionID: q.SessionID, Facts: protocol.RunFacts{Mode: q.Mode, OSUnit: processDescription(q.DispatchID)}}}
+	if e = w.Store.Create(&r); e != nil {
+		return nil, e
+	}
+	if q.Mode == "background" {
+		if e = startRunner(w.Home, q.DispatchID); e != nil {
+			r.Stage = "finished"
+			r.Event.Event = "failed"
+			r.Event.Summary = e.Error()
+			r.Event.ErrorCategory = "runtime_crash"
+			r.Event.Facts.ResultReady = true
+			_ = w.Store.Save(&r)
+		}
+	}
+	accepted := map[string]any{"dispatch_id": q.DispatchID, "already_exists": false, "facts": r.Event.Facts}
+	if q.Mode == "desktop" {
+		accepted["ignition_prompt"] = prompt
+	}
+	w.send("task.accepted", accepted)
+	return accepted, nil
+}
+func listenPort(s string) string {
+	_, p, e := net.SplitHostPort(s)
+	if e != nil {
+		return "7710"
+	}
+	return p
+}
+func (w *Worker) Cancel(id string) error {
+	w.dispatchMu.Lock()
+	defer w.dispatchMu.Unlock()
+	r, e := w.Store.Read(id)
+	if e != nil {
+		return e
+	}
+	if protocol.IsTerminal(r.Event.Event) {
+		return nil
+	}
+	if r.Request.Mode == "desktop" {
+		r.Event.Event = "needs_input"
+		r.Event.Summary = "已请求取消。请停止目标桌面会话后发送 cancelled Hook；确认前保留桌面锁"
+		r.Event.NeedsInputReason = "确认桌面任务已经停止"
+		r.Event.Facts.LastHook = "needs_input"
+		return w.Store.Save(&r)
+	}
+	if r.Event.Event == "needs_input" && (r.Stage == "finished" || !processAlive(r.RunnerPID)) {
+		r.Event.Event = "cancelled"
+		r.Event.Facts.ExitCode = nil
+		r.Event.Facts.ProcessAlive = false
+		r.Event.Facts.ResultReady = true
+		r.Stage = "finished"
+		return w.Store.Save(&r)
+	}
+	return AtomicWrite(filepath.Join(w.Home, "runs", id+".cancel"), []byte("cancel\n"), 0600)
+}
+func (w *Worker) Hook(h protocol.Hook) error {
+	w.dispatchMu.Lock()
+	defer w.dispatchMu.Unlock()
+	r, e := w.Store.Read(h.DispatchID)
+	if e != nil {
+		return e
+	}
+	if r.Request.Mode != "desktop" {
+		return errors.New("Hook 只接受桌面任务")
+	}
+	if protocol.IsTerminal(r.Event.Event) {
+		if r.Event.Event == h.Event {
+			return nil
+		}
+		return errors.New("任务已结束，拒绝迟到或冲突回调")
+	}
+	switch h.Event {
+	case "started", "completed", "failed", "cancelled", "needs_input", "paused":
+	default:
+		return errors.New("非法 Hook event")
+	}
+	r.Event.Event = h.Event
+	r.Event.Facts.LastHook = h.Event
+	if h.Event == "started" {
+		r.Event.Facts.LastHook = ""
+		r.Stage = "running"
+	}
+	r.Event.SessionID = first(h.SessionID, r.Event.SessionID)
+	r.Event.Summary = h.Summary
+	if e = os.MkdirAll(w.Store.LogDir(h.DispatchID), 0700); e != nil {
+		return e
+	}
+	if e = AtomicWrite(filepath.Join(w.Store.LogDir(h.DispatchID), "output.log"), []byte(h.Summary+"\n"), 0600); e != nil {
+		return e
+	}
+	r.Event.NeedsInputReason = h.NeedsInputReason
+	r.Event.ErrorCategory = h.ErrorCategory
+	if h.Event != "failed" {
+		r.Event.ErrorCategory = ""
+	} else if h.ErrorCategory != "" && !validErrorCategory(h.ErrorCategory) {
+		return errors.New("非法 error_category")
+	}
+	if h.Event == "failed" && r.Event.ErrorCategory == "" {
+		r.Event.ErrorCategory = "business_or_test_failed"
+	}
+	r.Event.Facts.ResultReady = protocol.IsTerminal(h.Event)
+	if h.ResultFile != "" {
+		r.Event.EvidencePaths = append(r.Event.EvidencePaths, h.ResultFile)
+	}
+	if protocol.IsTerminal(h.Event) {
+		r.Stage = "finished"
+		if r.Request.Reporting.RequireTreeHash || r.Request.Reporting.RequireChangedFiles {
+			tree, e := Tree(r.ProjectDir)
+			if e != nil {
+				return e
+			}
+			r.Event.NewTreeHash = tree
+			r.Event.ChangedFiles, e = ChangedFiles(r.ProjectDir, r.Request.VCSAndScope.BaselineCommit, tree)
+			if e != nil {
+				return e
+			}
+		}
+	}
+	if e = w.Store.Save(&r); e == nil {
+		w.send("task.event", r.Event)
+	}
+	return e
+}
+func (w *Worker) Hello() protocol.HostHello {
+	w.mu.Lock()
+	p := w.policy
+	ro := map[string]bool{}
+	for k, v := range p.ReadOnly {
+		ro[k] = v
+	}
+	candidates := map[string]protocol.Candidate{}
+	for k, v := range p.Candidates {
+		candidates[k] = v
+	}
+	projects := map[string]defaults.Project{}
+	for k, v := range p.Projects {
+		projects[k] = v
+	}
+	w.mu.Unlock()
+	if entries, e := os.ReadDir(w.Config.ProjectsRoot); e == nil {
+		for _, v := range entries {
+			if !v.IsDir() || !defaults.ValidID(v.Name()) {
+				continue
+			}
+			if _, e = os.Stat(filepath.Join(w.Config.ProjectsRoot, v.Name(), ".git")); e == nil {
+				if _, ok := projects[v.Name()]; !ok {
+					projects[v.Name()] = defaults.Project{ID: v.Name(), RelPath: v.Name(), MCPBackend: "serena"}
+				}
+			}
+		}
+	}
+	h := protocol.HostHello{ProtocolVersion: protocol.ProtocolVersion, HostID: w.Config.HostID, OS: runtime.GOOS, Arch: runtime.GOARCH, DaemonVersion: w.Version, SyncHash: p.SyncHash, DiskFreeGB: diskFreeGB(w.Home), DesktopCapable: w.Desktop, DesktopPaused: p.Paused, ReadOnly: ro, Candidates: candidates, MCPBaseURL: w.baseURL()}
+	for k, t := range w.agents {
+		if len(t.Cmd) > 0 {
+			if _, e := exec.LookPath(t.Cmd[0]); e == nil {
+				h.Agents = append(h.Agents, k)
+			}
+		}
+	}
+	sort.Strings(h.Agents)
+	for k, p := range projects {
+		h.MCPEndpoints.Code = append(h.MCPEndpoints.Code, k)
+		h.Projects = append(h.Projects, protocol.ProjectInfo{ID: k, RelPath: p.RelPath, MCPBackend: p.MCPBackend})
+	}
+	h.MCPEndpoints.CUA = w.Desktop
+	for name := range w.upstreams {
+		if name != "serena" && name != "desktop-commander" && name != "cua" {
+			h.MCPEndpoints.Global = append(h.MCPEndpoints.Global, name)
+		}
+	}
+	runs, _ := w.Store.Active()
+	for i := range runs {
+		r := &runs[i]
+		f := r.Event.Facts
+		if r.Request.Mode == "background" && !protocol.IsTerminal(r.Event.Event) && r.Event.Event != "needs_input" {
+			f.ProcessAlive = processAlive(r.RunnerPID)
+		}
+		h.ActiveRuns = append(h.ActiveRuns, protocol.ActiveRun{DispatchID: r.Request.DispatchID, TaskID: r.Request.TaskID, ProjectID: r.Request.ProjectID, Mode: r.Request.Mode, SessionID: r.Event.SessionID, Facts: f, Request: &r.Request, Result: &r.Event, LastEvent: r.Event.Event})
+	}
+	return h
+}
+func (w *Worker) baseURL() string {
+	if w.Config.MCPBaseURL != "" {
+		return w.Config.MCPBaseURL
+	}
+	host, port, _ := net.SplitHostPort(w.Config.HTTPListen)
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+		u, e := url.Parse(w.Config.ControlWSURL)
+		if e == nil && u.Host != "" {
+			if c, e := net.DialTimeout("udp", u.Host, time.Second); e == nil {
+				host = c.LocalAddr().(*net.UDPAddr).IP.String()
+				_ = c.Close()
+			}
+		}
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+func (w *Worker) Watch(ctx context.Context) error {
+	runs, e := w.Store.Active()
+	if e != nil {
+		return e
+	}
+	for _, r := range runs {
+		if e = RecoverRunner(w.Store, r); e != nil {
+			return e
+		}
+	}
+	helloAt := time.Now()
+	sentinelAt := time.Now().Add(-3 * time.Second)
+	seen := map[string]time.Time{}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			w.proxy.Close()
+			return nil
+		case <-ticker.C:
+			if time.Since(helloAt) >= 15*time.Second {
+				w.send("host.hello", w.Hello())
+				helloAt = time.Now()
+			}
+			checkSentinels := time.Since(sentinelAt) >= 3*time.Second
+			if checkSentinels {
+				sentinelAt = time.Now()
+			}
+			runs, e = w.Store.Active()
+			if e != nil {
+				return e
+			}
+			for _, r := range runs {
+				id := r.Request.DispatchID
+				if r.Request.Mode == "desktop" && !protocol.IsTerminal(r.Event.Event) {
+					if checkSentinels && r.Request.Payload.CompletionMode == "file_sentinel" {
+						if b, e := os.ReadFile(filepath.Join(w.Home, "runs", id+".done")); e == nil {
+							h := protocol.Hook{DispatchID: id, Event: "completed", Summary: "桌面完成标记已生成"}
+							if len(strings.TrimSpace(string(b))) > 0 {
+								if json.Unmarshal(b, &h) != nil || h.DispatchID != id {
+									continue
+								}
+							}
+							_ = w.Hook(h)
+						}
+					}
+					if r.Request.TimeoutSec > 0 && time.Since(r.CreatedAt) > time.Duration(r.Request.TimeoutSec)*time.Second {
+						_ = w.Hook(protocol.Hook{DispatchID: id, Event: "failed", ErrorCategory: "runtime_crash", Summary: "桌面任务等待回调超时；请核对桌面应用实际状态"})
+					}
+				}
+				if !r.UpdatedAt.Equal(seen[id]) {
+					seen[id] = r.UpdatedAt
+					r.Event.LogURL = w.baseURL() + "/logs/" + id
+					if r.Stage == "running" {
+						w.send("task.started", map[string]any{"dispatch_id": id, "session_id": r.Event.SessionID, "os_unit": r.Event.Facts.OSUnit})
+					}
+					w.send("task.event", r.Event)
+				}
+			}
+		}
+	}
+}
+func (w *Worker) Git(action string, q protocol.GitRequest) (any, error) {
+	w.gitMu.Lock()
+	defer w.gitMu.Unlock()
+	_, dir, e := w.project(q.ProjectID)
+	if e != nil {
+		return nil, e
+	}
+	switch action {
+	case "task.freeze":
+		c, e := Freeze(dir, q)
+		if e != nil {
+			return nil, e
+		}
+		w.mu.Lock()
+		w.policy.Candidates[q.ProjectID] = c
+		e = w.savePolicy()
+		w.mu.Unlock()
+		return c, e
+	case "task.verify":
+		return map[string]bool{"verified": true}, Verify(dir, q)
+	case "task.commit":
+		w.mu.Lock()
+		candidate, ok := w.policy.Candidates[q.ProjectID]
+		w.mu.Unlock()
+		if !ok || candidate.TaskID != q.TaskID || candidate.TreeHash != q.CandidateTreeHash {
+			return nil, errors.New("提交请求与登记的待验内容不符")
+		}
+		branch, e := git(dir, nil, "symbolic-ref", "-q", "HEAD")
+		if e != nil || branch != candidate.Branch {
+			return nil, errors.New("冻结后的当前分支已变化，拒绝提交")
+		}
+		hash, e := Commit(dir, q)
+		if e == nil {
+			w.mu.Lock()
+			delete(w.policy.Candidates, q.ProjectID)
+			e = w.savePolicy()
+			w.mu.Unlock()
+		}
+		return map[string]string{"commit": hash}, e
+	}
+	return nil, errors.New("未知 Git 操作")
+}
+
+func validErrorCategory(s string) bool {
+	switch s {
+	case "quota_exceeded", "tool_error", "network_error", "runtime_crash", "business_or_test_failed":
+		return true
+	}
+	return false
+}

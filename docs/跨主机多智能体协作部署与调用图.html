@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml">
+<title>dist-agent 跨主机多智能体协作部署与调用图</title>
+<style>
+  :root{
+    --bg:#f4f7fb; --panel:#ffffff; --panel-2:#eef3f9; --ink:#0f172a; --muted:#475569;
+    --line:#cbd5e1; --line-strong:#94a3b8;
+    --teal:#0e6b5e; --teal-bg:#e2f0ec;
+    --amber:#9a5b12; --amber-bg:#fbf0da;
+    --blue:#2563eb; --blue-bg:#e0ecff;
+    --rose:#8f3a4a; --rose-bg:#f9e7ea;
+    --shadow:0 1px 3px rgba(15,23,42,.08), 0 8px 24px rgba(15,23,42,.05);
+    --radius:14px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#0b1120; --panel:#131c2e; --panel-2:#1c2840; --ink:#e2e8f0; --muted:#94a3b8;
+      --line:#2b3a55; --line-strong:#475a7d;
+      --teal:#5ec2b2; --teal-bg:#14332f;
+      --amber:#e8b26a; --amber-bg:#3a2c14;
+      --blue:#60a5fa; --blue-bg:#172a4a;
+      --rose:#e79aa8; --rose-bg:#3d2229;
+      --shadow:0 1px 3px rgba(0,0,0,.45);
+    }
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  @media (prefers-reduced-motion: reduce){ html{scroll-behavior:auto} }
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+    line-height:1.65; font-size:16px;}
+  .wrap{max-width:1180px;margin:0 auto;padding:28px 18px 0}
+  .title-row{display:flex;align-items:center;gap:14px;margin-bottom:10px}
+  .title-logo{width:40px;height:40px;flex:none}
+  h1{font-size:clamp(22px,4.2vw,34px);line-height:1.25;margin:0;letter-spacing:.01em}
+  h2{font-size:20px;margin:0 0 12px;line-height:1.35}
+  h3{font-size:16px;margin:0 0 6px}
+  p{margin:0}
+  .lede{color:var(--muted);max-width:54em;font-size:16px}
+  .lede strong{color:var(--ink)}
+
+  /* ---------- 主图：内联 SVG，按宽度等比缩放 ---------- */
+  .diagram{margin-top:24px;background:var(--panel);
+    border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);
+    padding:18px 14px 10px}
+  .topo{width:100%;height:auto;display:block}
+  .topo text{font-family:inherit}
+  .host-box{fill:none;stroke:var(--line-strong);stroke-width:1.6;stroke-dasharray:8 6}
+  .host-box.control{stroke:var(--blue);stroke-width:2}
+  .host-title{font-size:17px;font-weight:700;fill:var(--ink)}
+  .host-title.blue{fill:var(--blue)}
+  .host-sub{font-size:12px;fill:var(--muted)}
+  .nd{fill:var(--panel);stroke:var(--line-strong);stroke-width:1.5}
+  .nd-user{fill:var(--panel);stroke:var(--ink);stroke-width:1.8}
+  .nd-daemon{fill:var(--teal-bg);stroke:var(--teal);stroke-width:2}
+  .nd-plugin{fill:var(--blue-bg);stroke:var(--blue);stroke-width:2}
+  .nd-acp{fill:var(--blue-bg);stroke:var(--blue);stroke-width:1.5}
+  .nd-cua{fill:var(--amber-bg);stroke:var(--amber);stroke-width:1.5}
+  .nd-local{fill:var(--panel-2);stroke:var(--line-strong);stroke-width:1.5}
+  .nd-file{fill:var(--panel-2);stroke:var(--ink);stroke-width:1.5;stroke-dasharray:5 4}
+  .nt{font-size:15px;font-weight:700;fill:var(--ink);text-anchor:middle}
+  .nt-big{font-size:17px}
+  .nt-teal{fill:var(--teal)} .nt-blue{fill:var(--blue)} .nt-amber{fill:var(--amber)}
+  .ns{font-size:12px;fill:var(--muted);text-anchor:middle}
+  .ns-ink{font-size:12px;fill:var(--ink);opacity:.82;text-anchor:middle}
+  .edge{fill:none;stroke-width:2;stroke-linecap:round}
+  .edge-thin{stroke-width:1.6}
+  .e-ticket{stroke:var(--teal)}
+  .e-web{stroke:var(--blue)}
+  .e-remote{stroke:var(--amber);stroke-dasharray:7 6}
+  .e-mcp{stroke:var(--rose);stroke-dasharray:6 4}
+  .e-ink{stroke:var(--ink)}
+  .e-local{stroke:var(--teal)}
+  .e-acp{stroke:var(--blue)}
+  .e-cua{stroke:var(--amber)}
+  .elabel{font-size:13px;font-weight:700;paint-order:stroke;stroke:var(--panel);stroke-width:5px;stroke-linejoin:round}
+  .elabel.teal{fill:var(--teal)} .elabel.blue{fill:var(--blue)}
+  .elabel.amber{fill:var(--amber)} .elabel.ink{fill:var(--ink)} .elabel.rose{fill:var(--rose)}
+  .badge-c{fill:var(--ink)}
+  .badge-t{fill:var(--bg);font-size:13px;font-weight:700;text-anchor:middle}
+  .m-teal path{fill:var(--teal)} .m-blue path{fill:var(--blue)}
+  .m-amber path{fill:var(--amber)} .m-ink path{fill:var(--ink)} .m-rose path{fill:var(--rose)}
+
+  /* ---------- 角色说明带 ---------- */
+  .roles{margin-top:16px;border:1.5px dashed var(--line-strong);border-radius:var(--radius);
+    padding:14px 18px;background:var(--panel-2)}
+  .roles h3{font-size:15.5px}
+  .roles p{color:var(--muted);font-size:14px;margin-top:4px}
+
+  /* ---------- 图下说明 ---------- */
+  .below{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:16px}
+  @media (max-width:820px){ .below{grid-template-columns:1fr} }
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+    padding:18px 20px;box-shadow:var(--shadow)}
+  .card p,.card li{color:var(--muted);font-size:14.5px}
+  .card ul{margin:6px 0 0;padding-left:18px}
+  .card li{margin:4px 0}
+  .card li strong{color:var(--ink)}
+  .plat-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:10px}
+  @media (max-width:640px){ .plat-grid{grid-template-columns:1fr} }
+  .plat{border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--panel-2)}
+  .plat h4{margin:0 0 3px;font-size:14px}
+  .plat p{font-size:13px;color:var(--muted)}
+
+  /* ---------- 图例：统一放页面底部 ---------- */
+  .badge{flex:none;width:24px;height:24px;border-radius:50%;background:var(--ink);color:var(--bg);
+    display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:13px}
+  .scenario-list{display:grid;grid-template-columns:1fr 1fr;gap:6px 26px;margin-top:8px}
+  @media (max-width:820px){ .scenario-list{grid-template-columns:1fr} }
+  .scenario-item{display:flex;gap:10px;align-items:flex-start;font-size:14px;color:var(--muted);padding:6px 0}
+  .scenario-item .badge{margin-top:1px}
+  .scenario-item strong{color:var(--ink)}
+  footer.legend{margin-top:26px;background:var(--panel);border-top:2px solid var(--line-strong);
+    border-radius:0;padding:22px 4px 34px}
+  footer.legend h2{font-size:17px}
+  .legend-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px 26px;margin-top:6px}
+  .legend-item{display:flex;gap:10px;align-items:flex-start;font-size:14px;color:var(--muted);padding:6px 0}
+  .legend-item strong{color:var(--ink)}
+  .swatch{flex:none;width:34px;height:0;margin-top:11px;border-top:3px solid var(--teal)}
+  .swatch.dash{border-top-style:dashed;border-color:var(--amber)}
+  .swatch.amber-solid{border-top-style:solid;border-color:var(--amber)}
+  .swatch.rose-dash{border-top-style:dashed;border-color:var(--rose)}
+  .swatch.blue{border-color:var(--blue)}
+  .swatch.box{height:16px;margin-top:4px;border:2px solid var(--teal);border-radius:5px;background:var(--teal-bg)}
+  .swatch.box-blue{height:16px;margin-top:4px;border:2px solid var(--blue);border-radius:5px;background:var(--blue-bg)}
+  .swatch.box2{height:16px;margin-top:4px;border:1.5px dashed var(--line-strong);border-radius:5px;background:var(--panel-2)}
+  .swatch.thin{border-top-width:2px;border-color:var(--ink)}
+  .swatch.box3{height:16px;margin-top:4px;border:1.5px dashed var(--ink);border-radius:5px;background:var(--panel-2)}
+  .foot-note{color:var(--muted);font-size:13px;margin-top:14px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="title-row">
+    <svg class="title-logo" viewBox="0 0 64 64" aria-hidden="true">
+      <defs>
+        <linearGradient id="daGrad" x1="8" y1="8" x2="56" y2="56" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#38BDF8"/>
+          <stop offset="55%" stop-color="#2563EB"/>
+          <stop offset="100%" stop-color="#1D4ED8"/>
+        </linearGradient>
+      </defs>
+      <path d="M32 14 L15 47 M32 14 L49 47 M15 47 L49 47" stroke="url(#daGrad)" stroke-width="3.5" stroke-linecap="round" opacity="0.85"/>
+      <circle cx="32" cy="14" r="6.5" fill="url(#daGrad)"/>
+      <circle cx="15" cy="47" r="6" fill="url(#daGrad)"/>
+      <circle cx="49" cy="47" r="6" fill="url(#daGrad)"/>
+      <path d="M32 23 C33.2 29.8 34.2 30.8 41 32 C34.2 33.2 33.2 34.2 32 41 C30.8 34.2 29.8 33.2 23 32 C29.8 30.8 30.8 29.8 32 23 Z" fill="#38BDF8"/>
+    </svg>
+    <h1><code>dist-agent</code> 跨主机多智能体协作：部署与调用图（v1 定稿）</h1>
+  </div>
+  <p class="lede">这张图按<strong>多台电脑的协作拓扑</strong>来画：每个<strong>虚线大框</strong>代表一台独立电脑，框内是纯 Go 单二进制 <strong><code>dist-agent</code></strong>（主控为 <code>control</code> 模式、工作机为 <code>worker</code> 模式）和各类干活的智能助手；用户在框外。跨机通讯收敛为<strong>两平面</strong>：绿色实线是 <strong>WebSocket 控制面</strong>（派活、事件、同步与升级），洋红虚线是工作机托管转发的 <strong>MCP 工具面</strong>（代码 MCP 与桌面 CUA 点火）。图上<strong>编号 1–6</strong> 标出了一次完整开发流程的六个典型示例场景。</p>
+
+  <section class="diagram" aria-label="dist-agent 部署与调用拓扑图">
+    <svg class="topo" viewBox="0 0 1400 1180" role="img" aria-label="dist-agent 跨主机拓扑：用户在框外，主控、Windows、Linux、macOS 四个主机框，通过 WebSocket 控制面、MCP 工具面、Web 界面与远程桌面互联">
+      <defs>
+        <marker id="arTeal" class="m-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="arBlue" class="m-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="arAmber" class="m-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="arInk" class="m-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="arRose" class="m-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
+      </defs>
+
+      <!-- ============ 主机框（虚线边界） ============ -->
+      <rect class="host-box control" x="364" y="84" width="672" height="416" rx="16"/>
+      <rect class="host-box" x="36" y="596" width="400" height="530" rx="16"/>
+      <rect class="host-box" x="472" y="596" width="460" height="530" rx="16"/>
+      <rect class="host-box" x="968" y="596" width="400" height="530" rx="16"/>
+
+      <text class="host-title blue" x="390" y="120">主控主机（control）</text>
+      <text class="host-sub" x="1010" y="120" text-anchor="end">固定供电 · 有线常开 · 锚点目录仅存 MCP 配置</text>
+      <text class="host-title" x="76" y="632">Windows 工作机</text>
+      <text class="host-sub" x="76" y="656">worker --tray（mygo 托盘 · 开机自启）</text>
+      <text class="host-title" x="498" y="632">Linux 主工作机 · 无头</text>
+      <text class="host-sub" x="498" y="656">worker --headless（user systemd）</text>
+      <text class="host-title" x="994" y="632">macOS 桌面走查机</text>
+      <text class="host-sub" x="994" y="656">worker --tray（launchd + mygo 菜单栏）</text>
+
+      <!-- ============ 跨主机边 ============ -->
+      <!-- 用户 -> 主控：Web 界面 -->
+      <path class="edge e-web" d="M236,146 L614,158" marker-end="url(#arBlue)"/>
+      <text class="elabel blue" x="282" y="132" text-anchor="middle">Web 界面</text>
+
+      <!-- 用户 -> 本机 Antigravity App：远程桌面 -->
+      <path class="edge e-remote" d="M232,196 C300,320 540,372 660,405" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="372" y="282" text-anchor="middle">远程桌面</text>
+
+      <!-- 用户 -> macOS ChatGPT Desktop：远程桌面 -->
+      <path class="edge e-remote" d="M186,104 C460,26 940,22 1180,72 C1312,100 1370,270 1356,480 C1348,600 1322,695 1296,772 C1280,812 1258,822 1240,826" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="760" y="36" text-anchor="middle">远程桌面</text>
+
+      <!-- 用户 -> Windows ChatGPT Desktop：远程桌面 -->
+      <path class="edge e-remote" d="M86,204 C56,380 52,560 60,700 C66,790 110,818 150,826" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="100" y="440" text-anchor="middle">远程桌面</text>
+
+      <!-- control -> 各 worker：控制面 WebSocket（双向，worker 出站）+ 桌面 /mcp/cua 点火 -->
+      <path class="edge e-ticket" d="M618,290 C540,340 460,420 428,500 C408,548 372,622 338,682 C330,694 324,702 320,708" marker-end="url(#arTeal)"/>
+      <text class="elabel teal" x="386" y="470" text-anchor="middle">WS 控制面 + /mcp/cua</text>
+      <path class="edge e-ticket" d="M708,308 C705,430 690,540 688,610 C687,650 640,690 600,712" marker-end="url(#arTeal)"/>
+      <text class="elabel teal" x="742" y="440" text-anchor="middle">WS 控制面</text>
+      <path class="edge e-ticket" d="M768,308 C880,350 1010,430 1090,540 C1128,592 1148,650 1152,708" marker-end="url(#arTeal)"/>
+      <text class="elabel teal" x="1010" y="428" text-anchor="middle">WS 控制面 + /mcp/cua</text>
+
+      <!-- 场景 1、2：主控本机工具 -> Linux worker MCP 网关：远程代码 MCP -->
+      <path class="edge e-mcp" d="M514,442 C530,565 552,650 568,708" marker-end="url(#arRose)"/>
+      <text class="elabel rose" x="518" y="548" text-anchor="middle">远程代码 MCP</text>
+      <path class="edge e-mcp" d="M784,442 C780,550 670,630 626,708" marker-end="url(#arRose)"/>
+      <text class="elabel rose" x="802" y="548" text-anchor="middle">远程代码 MCP（读代码/少量写文档）</text>
+
+      <!-- ============ 主控框内边 ============ -->
+      <path class="edge edge-thin e-ink" d="M708,190 L708,234" marker-end="url(#arInk)"/>
+      <text class="elabel ink" x="718" y="216">本机免鉴权桥接</text>
+      <path class="edge edge-thin e-local" d="M668,308 C610,330 562,348 538,368" marker-end="url(#arTeal)"/>
+      <text class="elabel teal" x="520" y="326" text-anchor="middle">内置 worker · 后台模式</text>
+      <path class="edge edge-thin e-cua" d="M742,308 C758,330 772,348 780,368" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="872" y="330" text-anchor="middle">CUA 点火 + Hook 回收</text>
+
+      <!-- ============ Windows 框内边 ============ -->
+      <path class="edge edge-thin e-cua" d="M212,780 L212,826" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="212" y="806" text-anchor="middle">CUA 点火 + Hook/文件回收</text>
+      <path class="edge edge-thin e-acp" d="M322,748 L404,748 L404,980 L366,980" marker-end="url(#arBlue)"/>
+      <text class="elabel blue" transform="rotate(90 404 846)" x="404" y="846" text-anchor="middle">后台模式（CLI/ACP）</text>
+
+      <!-- ============ Linux 框内边 ============ -->
+      <path class="edge edge-thin e-local" d="M592,780 L592,866" marker-end="url(#arTeal)"/>
+      <text class="elabel teal" x="566" y="828" text-anchor="middle">后台模式（CLI）</text>
+      <path class="edge edge-thin e-acp" d="M652,780 L652,840 L792,840 L792,866" marker-end="url(#arBlue)"/>
+      <text class="elabel blue" x="722" y="832" text-anchor="middle">后台模式（ACP）</text>
+      <path class="edge edge-thin e-ink" d="M692,748 L738,748" marker-end="url(#arInk)"/>
+      <text class="elabel ink" x="715" y="738" text-anchor="middle">MCP 托管</text>
+      <path class="edge edge-thin e-ink" d="M832,870 L832,784" marker-end="url(#arInk)"/>
+      <text class="elabel ink" x="832" y="828" text-anchor="middle">本地读写</text>
+      <path class="edge edge-thin e-ink" d="M642,866 C675,832 725,805 772,784" marker-end="url(#arInk)"/>
+      <text class="elabel ink" x="636" y="840" text-anchor="end">本地读写</text>
+
+      <!-- ============ macOS 框内边 ============ -->
+      <path class="edge edge-thin e-cua" d="M1166,780 L1166,826" marker-end="url(#arAmber)"/>
+      <text class="elabel amber" x="1166" y="806" text-anchor="middle">CUA 点火 + Hook/复制回收</text>
+      <path class="edge edge-thin e-acp" d="M1276,748 L1326,748 L1326,980 L1282,980" marker-end="url(#arBlue)"/>
+      <text class="elabel blue" transform="rotate(90 1326 846)" x="1326" y="846" text-anchor="middle">后台模式（CLI/ACP）</text>
+
+      <!-- ============ 节点：用户（框外） ============ -->
+      <rect class="nd-user" x="36" y="104" width="200" height="100" rx="12"/>
+      <text class="nt nt-big" x="136" y="127">用户</text>
+      <text class="ns" x="136" y="151">提需求 · 看进度 · 拍板验收</text>
+      <text class="ns" x="136" y="169">人工看代码走 VS Code SSH</text>
+
+      <!-- ============ 节点：主控框内 ============ -->
+      <rect class="nd" x="608" y="132" width="200" height="58" rx="10"/>
+      <text class="nt" x="708" y="159">DSH 主控（原生预设）</text>
+      <text class="ns" x="708" y="178">统筹对话 · cua_ignite 子代理</text>
+
+      <rect class="nd-plugin" x="588" y="238" width="240" height="70" rx="10"/>
+      <text class="nt nt-blue" x="708" y="264">dsh-dist-agent + control</text>
+      <text class="ns-ink" x="708" y="283">极薄插件拉起纯 Go control</text>
+      <text class="ns-ink" x="708" y="298">纯内存台账 · 自动生成锚点 MCP</text>
+
+      <rect class="nd-local" x="424" y="372" width="180" height="70" rx="10"/>
+      <text class="nt" x="514" y="401">本机 Codex CLI</text>
+      <text class="ns" x="514" y="422">示例：概要设计</text>
+
+      <rect class="nd-cua" x="664" y="372" width="240" height="70" rx="10"/>
+      <text class="nt nt-amber" x="784" y="401">本机 Antigravity App</text>
+      <text class="ns-ink" x="784" y="422">示例：交互打磨 · 用内置浏览器</text>
+
+      <!-- ============ 节点：Windows 框内 ============ -->
+      <rect class="nd-daemon" x="82" y="716" width="260" height="64" rx="10"/>
+      <text class="nt nt-teal" x="212" y="745">dist-agent worker</text>
+      <text class="ns-ink" x="212" y="764">接任务 · /mcp/cua 网关 · Hook 回调</text>
+
+      <rect class="nd-cua" x="62" y="830" width="300" height="72" rx="10"/>
+      <text class="nt nt-amber" x="212" y="860">ChatGPT Desktop</text>
+      <text class="ns-ink" x="212" y="881">示例：Windows 客户端开发（自带能力优先）</text>
+
+      <rect class="nd-acp" x="62" y="950" width="300" height="60" rx="10"/>
+      <text class="nt nt-blue" x="212" y="977">后台智能体（CLI / ACP）</text>
+      <text class="ns-ink" x="212" y="996">不需要界面的活走这里</text>
+
+      <text class="ns" x="212" y="1096">Windows 客户端正式副本在本机 · 跨组件汇合只走 Git</text>
+
+      <!-- ============ 节点：Linux 框内 ============ -->
+      <rect class="nd-daemon" x="502" y="716" width="190" height="64" rx="10"/>
+      <text class="nt nt-teal" x="597" y="745">dist-agent worker</text>
+      <text class="ns-ink" x="597" y="764">接任务 · Serena/FS MCP 网关</text>
+
+      <rect class="nd-file" x="742" y="716" width="160" height="64" rx="10"/>
+      <text class="nt" x="822" y="745">项目文件</text>
+      <text class="ns" x="822" y="764">正式副本 · 树哈希定格</text>
+
+      <rect class="nd-local" x="512" y="870" width="170" height="72" rx="10"/>
+      <text class="nt" x="597" y="900">Codex CLI</text>
+      <text class="ns" x="597" y="921">示例：后端服务开发</text>
+
+      <rect class="nd-acp" x="712" y="870" width="190" height="72" rx="10"/>
+      <text class="nt nt-blue" x="807" y="900">Antigravity CLI</text>
+      <text class="ns-ink" x="807" y="921">示例：Web 界面开发</text>
+
+      <text class="ns" x="702" y="1096">文件就在本机 · 编译、测试、分离式长任务都在本机跑</text>
+
+      <!-- ============ 节点：macOS 框内 ============ -->
+      <rect class="nd-daemon" x="1036" y="716" width="260" height="64" rx="10"/>
+      <text class="nt nt-teal" x="1166" y="745">dist-agent worker</text>
+      <text class="ns-ink" x="1166" y="764">接任务 · /mcp/cua 网关 · 零剧透隔离</text>
+
+      <rect class="nd-cua" x="978" y="830" width="300" height="72" rx="10"/>
+      <text class="nt nt-amber" x="1128" y="860">ChatGPT Desktop</text>
+      <text class="ns-ink" x="1128" y="881">示例：Web 界面测试（用自带能力、不改文件）</text>
+
+      <rect class="nd-acp" x="978" y="950" width="300" height="60" rx="10"/>
+      <text class="nt nt-blue" x="1128" y="977">后台智能体（CLI / ACP）</text>
+      <text class="ns-ink" x="1128" y="996">非界面类独立走查可走这里</text>
+
+      <text class="ns" x="1168" y="1096">独立用户走查（界面类示例）在这台机器上做</text>
+
+      <!-- ============ 场景编号徽章 1–6 ============ -->
+      <g><circle class="badge-c" cx="428" cy="376" r="13"/><text class="badge-t" x="428" y="381">1</text></g>
+      <g><circle class="badge-c" cx="668" cy="376" r="13"/><text class="badge-t" x="668" y="381">2</text></g>
+      <g><circle class="badge-c" cx="516" cy="874" r="13"/><text class="badge-t" x="516" y="879">3</text></g>
+      <g><circle class="badge-c" cx="716" cy="874" r="13"/><text class="badge-t" x="716" y="879">4</text></g>
+      <g><circle class="badge-c" cx="66" cy="834" r="13"/><text class="badge-t" x="66" y="839">5</text></g>
+      <g><circle class="badge-c" cx="982" cy="834" r="13"/><text class="badge-t" x="982" y="839">6</text></g>
+    </svg>
+  </section>
+
+  <!-- 被调用方说明带 -->
+  <div class="roles">
+    <h3>图中工具都是示例，具体用哪款智能助手按偏好自由选</h3>
+    <p>图里的 Codex CLI、Antigravity App/CLI、ChatGPT Desktop 都是<strong>典型示例</strong>，系统不绑定某一款工具（<code>headless DSH</code> 也是平等可选项之一）；需要长会话上下文的任务优先选长上下文能力强的助手。95% 的系统逻辑集中在一个纯 Go 双模式单二进制 <code>dist-agent</code> 里，<code>dsh-dist-agent</code> 只是一层极薄的胶水插件。</p>
+  </div>
+
+  <div class="below">
+    <section class="card">
+      <h2>v1 架构最核心的四件事</h2>
+      <ul>
+        <li><strong>两平面极简通讯。</strong>1 条工作机出站 WebSocket 跑完所有控制信令（派单、事件、对账、升级、全局同步）；工作机开 1 个 HTTP 端口统一提供 MCP 网关与本机免鉴权 Hook 回调。</li>
+        <li><strong>代码访问走 MCP 网关，不靠网盘挂载。</strong>Linux <code>worker</code> 托管过滤转发 Serena / DesktopCommanderMCP（屏蔽终端命令、支持审查期一键只读），主控本地只保留放配置的轻量锚点；人工看代码走 VS Code Remote-SSH。</li>
+        <li><strong>桌面端自带能力优先，外部 CUA 只做“点火”。</strong>由主控 DSH 的 <code>cua_ignite</code> 子代理经 <code>/mcp/cua</code> 粘贴发任务后立刻释放；桌面端用自带浏览器/操作能力干活，干完触发本机 Hook 通知 <code>worker</code> 回报，零空等轮询。</li>
+        <li><strong>约定优于配置 + 纯内存台账。</strong>零 SQLite，<code>worker.yaml</code> 仅 3 行必填，<code>projects.yaml</code> 可选覆盖；<code>control</code> 纯内存重建全局状态，<code>worker</code> 归档自动裁剪（30 条 / 7 天）。</li>
+      </ul>
+    </section>
+    <section class="card">
+      <h2>工作机 <code>worker</code> 的两种执行模式</h2>
+      <ul>
+        <li><strong>后台模式（<code>background</code>）—— 叫 CLI / ACP 干活。</strong>不需要图形界面的编码、构建、测试全走这里；按内置默认模板脱离进程树托管运行，重启 <code>worker</code> 不打断在途任务。</li>
+        <li><strong>桌面模式（<code>desktop</code>）—— 驱动带界面的桌面软件。</strong>针对必须用内置浏览器或界面交互的任务；<code>worker</code> 负责锁桌面、托盘人工避让（<code>mygo</code>）和接收本机免鉴权 Hook 回调。</li>
+      </ul>
+      <div class="plat-grid">
+        <div class="plat"><h4>纯 Go + mygo 托盘</h4><p>零 CGO 交叉编译；Windows、macOS 与 Linux 桌面配托盘指示与一键暂停，Linux 无头机纯后台。</p></div>
+        <div class="plat"><h4>验收前零提交</h4><p>用临时 Git 索引算代码树哈希（内容编号）定格待验状态，复验核对防漂移，验收后直接生成正式提交。</p></div>
+        <div class="plat"><h4>外部工具零耦合</h4><p>版本不一致仅软告警不断连；与外部记忆系统（如 Hindsight）完全解耦，按需独立搭配。</p></div>
+      </div>
+    </section>
+  </div>
+
+  <!-- 图例统一放在页面底部 -->
+  <footer class="legend">
+    <h2>图例</h2>
+    <div class="legend-grid">
+      <div class="legend-item"><span class="swatch box2"></span><p><strong>虚线大框 — 一台独立电脑。</strong>框顶写着机器角色与 <code>dist-agent</code> 常驻方式；跨框的线代表跨主机通讯。</p></div>
+      <div class="legend-item"><span class="swatch"></span><p><strong>绿色实线 — WS 控制面（+ 桌面 <code>/mcp/cua</code>）。</strong>工作机主动出站连主控的 WebSocket 通道，承载派单、事件、对账、配置同步与升级；桌面机同时经 <code>/mcp/cua</code> 接收主控点火。</p></div>
+      <div class="legend-item"><span class="swatch rose-dash"></span><p><strong>洋红虚线 — 远程代码 MCP。</strong>主控工具按锚点配置直连 Linux <code>worker</code> 转发的 Serena / DesktopCommanderMCP，高效读代码并允许写入少量设计文档。</p></div>
+      <div class="legend-item"><span class="swatch blue"></span><p><strong>蓝色实线 — Web 界面 / 后台模式。</strong>用户经 Web 与主控对话；框内蓝线表示 <code>worker</code> 以后台模式（ACP/CLI）拉起本地智能体。</p></div>
+      <div class="legend-item"><span class="swatch dash"></span><p><strong>黄色虚线 — 远程桌面。</strong>用户亲自接管某台电脑的桌面应用时走的路，点托盘暂停即可让智能体避让。</p></div>
+      <div class="legend-item"><span class="swatch amber-solid"></span><p><strong>黄色块 / 黄色实线 — 桌面模式（CUA 点火 + Hook 回收）。</strong>主控子智能体点火发起，桌面端用自带能力干活，完成后通过本机 Hook 通知 <code>worker</code>。</p></div>
+      <div class="legend-item"><span class="swatch box-blue"></span><p><strong>蓝色框 — <code>dsh-dist-agent + control</code>。</strong>主控侧由极薄 DSH 插件拉起的纯 Go <code>control</code> 模式总控台。</p></div>
+      <div class="legend-item"><span class="swatch box"></span><p><strong>绿色框 — <code>dist-agent worker</code>。</strong>每台工作机上的纯 Go 常驻程序（兼任任务执行与 MCP 网关）。</p></div>
+      <div class="legend-item"><span class="swatch box3"></span><p><strong>小虚线框 — 项目文件。</strong>项目正式代码副本所在位置（Linux 主工作机已画出；Windows 客户端正式副本同样在 Windows 本机）。</p></div>
+      <div class="legend-item"><span class="swatch thin"></span><p><strong>黑色 / 绿色细实线 — 本机内部调用。</strong>主控本机免鉴权桥接、本地后台调用、MCP 托管与本地文件读写。</p></div>
+      <div class="legend-item"><span class="swatch" style="border-color:var(--ink);border-top-width:0;font-weight:700;color:var(--ink);width:auto;margin-top:2px">1–6</span><p><strong>带圈数字 1–6 — 典型开发场景示例。</strong>按开发先后顺序标在实际被调用的工具上，详见下方说明。</p></div>
+    </div>
+
+    <h2 style="margin-top:24px">六个典型开发场景示例（对应图上编号 1–6）</h2>
+    <div class="scenario-list">
+      <div class="scenario-item"><span class="badge">1</span><p><strong>概要设计（主控本机 · 后台模式）。</strong>主控通过内置 <code>worker</code> 调用本机 Codex CLI 做方案设计；经 Linux <code>worker</code> 转发的远程代码 MCP 查代码并写入少量设计文档。</p></div>
+      <div class="scenario-item"><span class="badge">2</span><p><strong>用户交互打磨（主控本机 · 桌面模式）。</strong>主控 <code>cua_ignite</code> 子代理触发本机 Antigravity App，由其用自带内置浏览器打磨交互原型，完成后经本机 Hook 回报；读代码同样走远程代码 MCP。</p></div>
+      <div class="scenario-item"><span class="badge">3</span><p><strong>后端服务开发（Linux 主工作机 · 后台模式）。</strong>主控经 WebSocket 派单给 Linux <code>worker</code>，在代码所在地本地调用 Codex CLI 完成编码、编译和测试。</p></div>
+      <div class="scenario-item"><span class="badge">4</span><p><strong>Web 界面开发（Linux 主工作机 · 后台模式）。</strong>主控经 Linux <code>worker</code> 以 ACP/CLI 方式调用 Antigravity CLI，与场景 3 共用 Linux 本机的同一份正式代码副本。</p></div>
+      <div class="scenario-item"><span class="badge">5</span><p><strong>Windows 客户端开发（Windows 工作机 · 桌面模式）。</strong>主控经 Windows <code>worker</code> 登记任务并由 CUA 点火触发 ChatGPT Desktop，由其用自带能力开发客户端；正式副本就在 Windows 本机，跨组件汇合只在验收通过后走 Git。</p></div>
+      <div class="scenario-item"><span class="badge">6</span><p><strong>独立用户走查示例：Web 界面测试（macOS 桌面机 · 桌面模式）。</strong>主控经 macOS <code>worker</code> 锁桌面并由 CUA 点火触发无记忆的 ChatGPT Desktop，由其用自带能力从真实用户视角体验界面（只用界面、不改代码）。注：独立用户走查本身不限于图形界面，非界面产品可走后台模式。</p></div>
+    </div>
+    <p class="foot-note">读图顺序：先看四个虚线大框（四台电脑），再看跨框连线（用户经 Web 找主控派活、看代码走 VS Code SSH；主控与各机走绿色 WebSocket 控制面与洋红远程代码 MCP），最后看框内连线（各机 <code>worker</code> 按后台或桌面模式执行并经事件/Hook 回报）。注：流程里的「独立技术审查」通过新开只读会话复用现有智能助手并在 MCP 网关层开启只读门控完成，不单独占用一个独立工具框。</p>
+  </footer>
+
+</div>
+</body>
+</html>

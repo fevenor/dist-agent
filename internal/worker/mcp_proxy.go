@@ -1,0 +1,706 @@
+package worker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"dist-agent/internal/defaults"
+	"dist-agent/internal/protocol"
+)
+
+type RPCError struct {
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+func (e *RPCError) Error() string { return e.Message }
+
+type RPC struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
+func rpcError(id json.RawMessage, code int, message string) RPC {
+	return RPC{JSONRPC: "2.0", ID: id, Error: &RPCError{Code: code, Message: message}}
+}
+func rpcResult(id json.RawMessage, v any) RPC {
+	b, _ := json.Marshal(v)
+	return RPC{JSONRPC: "2.0", ID: id, Result: b}
+}
+
+type upstream struct {
+	cmd         *exec.Cmd
+	input       io.WriteCloser
+	mu          sync.Mutex
+	writeMu     sync.Mutex
+	initMu      sync.Mutex
+	pending     map[string]chan RPC
+	counter     atomic.Uint64
+	dead        bool
+	last        time.Time
+	calls       int
+	initialized bool
+	initialize  json.RawMessage
+	notify      func(RPC)
+}
+
+func startUpstream(cmdline []string, dir, logPath string, notify func(RPC)) (*upstream, error) {
+	if len(cmdline) == 0 {
+		return nil, errors.New("MCP 上游启动命令为空")
+	}
+	cmd := exec.Command(cmdline[0], cmdline[1:]...)
+	cmd.Dir = dir
+	prepareCommand(cmd)
+	stdin, e := cmd.StdinPipe()
+	if e != nil {
+		return nil, e
+	}
+	stdout, e := cmd.StdoutPipe()
+	if e != nil {
+		return nil, e
+	}
+	if e = os.MkdirAll(filepath.Dir(logPath), 0700); e != nil {
+		return nil, e
+	}
+	log, e := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if e != nil {
+		return nil, e
+	}
+	cmd.Stderr = log
+	if e = cmd.Start(); e != nil {
+		_ = log.Close()
+		return nil, e
+	}
+	u := &upstream{cmd: cmd, input: stdin, pending: map[string]chan RPC{}, last: time.Now(), notify: notify}
+	go func() {
+		defer log.Close()
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 65536), 8<<20)
+		for scanner.Scan() {
+			var m RPC
+			if e = json.Unmarshal(scanner.Bytes(), &m); e != nil {
+				break
+			}
+			if len(m.ID) > 0 && m.Method == "" {
+				u.mu.Lock()
+				ch := u.pending[string(m.ID)]
+				u.mu.Unlock()
+				if ch != nil {
+					select {
+					case ch <- m:
+					default:
+					}
+				}
+			} else if m.Method != "" && len(m.ID) > 0 {
+				_ = u.send(rpcError(m.ID, -32601, "client capability not advertised"))
+			} else if m.Method != "" {
+				notify(m)
+			}
+		}
+		u.stop()
+		_ = cmd.Wait()
+	}()
+	return u, nil
+}
+func (u *upstream) send(m RPC) error {
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	return json.NewEncoder(u.input).Encode(m)
+}
+func (u *upstream) call(ctx context.Context, method string, params json.RawMessage) (RPC, error) {
+	id := strconv.FormatUint(u.counter.Add(1), 10)
+	ch := make(chan RPC, 1)
+	u.mu.Lock()
+	if u.dead {
+		u.mu.Unlock()
+		return RPC{}, errors.New("MCP 上游已停止；请重新初始化会话")
+	}
+	u.pending[id] = ch
+	u.calls++
+	u.last = time.Now()
+	u.mu.Unlock()
+	defer func() { u.mu.Lock(); delete(u.pending, id); u.calls--; u.last = time.Now(); u.mu.Unlock() }()
+	if e := u.send(RPC{JSONRPC: "2.0", ID: json.RawMessage(id), Method: method, Params: params}); e != nil {
+		return RPC{}, e
+	}
+	select {
+	case m := <-ch:
+		return m, nil
+	case <-ctx.Done():
+		p, _ := json.Marshal(map[string]any{"requestId": json.RawMessage(id), "reason": "HTTP request cancelled"})
+		_ = u.send(RPC{JSONRPC: "2.0", Method: "notifications/cancelled", Params: p})
+		return RPC{}, ctx.Err()
+	}
+}
+func (u *upstream) init(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
+	u.initMu.Lock()
+	defer u.initMu.Unlock()
+	if u.initialized {
+		return u.initialize, nil
+	}
+	var request map[string]any
+	if e := json.Unmarshal(params, &request); e != nil {
+		return nil, e
+	}
+	request["capabilities"] = map[string]any{}
+	b, _ := json.Marshal(request)
+	m, e := u.call(ctx, "initialize", b)
+	if e != nil {
+		return nil, e
+	}
+	if m.Error != nil {
+		return nil, m.Error
+	}
+	var result map[string]any
+	if e = json.Unmarshal(m.Result, &result); e != nil {
+		return nil, e
+	}
+	result["capabilities"] = map[string]any{"tools": map[string]any{"listChanged": true}}
+	u.initialize, _ = json.Marshal(result)
+	u.initialized = true
+	_ = u.send(RPC{JSONRPC: "2.0", Method: "notifications/initialized"})
+	return u.initialize, nil
+}
+func (u *upstream) stop() {
+	u.mu.Lock()
+	if u.dead {
+		u.mu.Unlock()
+		return
+	}
+	u.dead = true
+	for id, ch := range u.pending {
+		select {
+		case ch <- rpcError(json.RawMessage(id), -32000, "MCP upstream closed"):
+		default:
+		}
+	}
+	u.mu.Unlock()
+	_ = u.input.Close()
+	_ = killCommand(u.cmd)
+}
+
+type mcpSession struct {
+	id, key, dispatch, version string
+	proc                       *upstream
+	ready                      bool
+	last                       time.Time
+	events                     chan RPC
+}
+type Proxy struct {
+	w         *Worker
+	mu        sync.Mutex
+	processes map[string]*upstream
+	sessions  map[string]*mcpSession
+	stop      chan struct{}
+	once      sync.Once
+}
+
+func NewProxy(w *Worker) *Proxy {
+	p := &Proxy{w: w, processes: map[string]*upstream{}, sessions: map[string]*mcpSession{}, stop: make(chan struct{})}
+	go p.reap()
+	return p
+}
+func (p *Proxy) Close() {
+	p.once.Do(func() {
+		close(p.stop)
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, u := range p.processes {
+			u.stop()
+		}
+		p.sessions = map[string]*mcpSession{}
+	})
+}
+func (p *Proxy) Notify(key string) {
+	p.broadcast(key, RPC{JSONRPC: "2.0", Method: "notifications/tools/list_changed"})
+}
+func (p *Proxy) broadcast(key string, m RPC) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range p.sessions {
+		if s.key == key {
+			select {
+			case s.events <- m:
+			default:
+			}
+		}
+	}
+}
+func (p *Proxy) reap() {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-t.C:
+			p.mu.Lock()
+			for key, u := range p.processes {
+				u.mu.Lock()
+				idle := time.Since(u.last)
+				calls := u.calls
+				dead := u.dead
+				u.mu.Unlock()
+				_, _, cfg, e := p.resolve(key)
+				limit := time.Duration(cfg.IdleTimeoutMin) * time.Minute
+				if limit <= 0 {
+					limit = 30 * time.Minute
+				}
+				if dead || (e == nil && calls == 0 && idle > limit) {
+					u.stop()
+					delete(p.processes, key)
+					for id, s := range p.sessions {
+						if s.proc == u {
+							delete(p.sessions, id)
+						}
+					}
+				}
+			}
+			for id, s := range p.sessions {
+				if time.Since(s.last) > 30*time.Minute {
+					delete(p.sessions, id)
+				}
+			}
+			p.mu.Unlock()
+		}
+	}
+}
+func (p *Proxy) resolve(key string) (string, string, defaults.MCPUpstream, error) {
+	kind, id, _ := strings.Cut(key, "/")
+	switch kind {
+	case "code":
+		project, dir, e := p.w.project(id)
+		if e != nil {
+			return "", "", defaults.MCPUpstream{}, e
+		}
+		if project.MCPBackend == "none" {
+			return "", "", defaults.MCPUpstream{}, errors.New("此项目未配置代码 MCP")
+		}
+		cfg, ok := p.w.upstreams[project.MCPBackend]
+		if !ok {
+			return "", "", cfg, errors.New("未知 MCP backend")
+		}
+		return dir, id, cfg, nil
+	case "cua":
+		if !p.w.Desktop {
+			return "", "", defaults.MCPUpstream{}, errors.New("桌面能力未启用")
+		}
+		return p.w.Home, "cua", p.w.upstreams["cua"], nil
+	case "global":
+		if !defaults.ValidID(id) || id == "cua" || id == "serena" || id == "desktop-commander" {
+			return "", "", defaults.MCPUpstream{}, errors.New("非法全局 MCP")
+		}
+		cfg, ok := p.w.upstreams[id]
+		if !ok {
+			return "", "", cfg, errors.New("全局 MCP 不存在")
+		}
+		return p.w.Home, id, cfg, nil
+	}
+	return "", "", defaults.MCPUpstream{}, errors.New("未知 MCP 端点")
+}
+func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage) (*upstream, json.RawMessage, error) {
+	dir, id, cfg, e := p.resolve(key)
+	if e != nil {
+		return nil, nil, e
+	}
+	p.mu.Lock()
+	u := p.processes[key]
+	if u != nil {
+		u.mu.Lock()
+		dead := u.dead
+		u.mu.Unlock()
+		if dead {
+			u = nil
+		}
+	}
+	if u == nil {
+		args := append([]string{}, cfg.Cmd...)
+		for i := range args {
+			args[i] = strings.ReplaceAll(args[i], "{{project_dir}}", dir)
+		}
+		u, e = startUpstream(args, dir, filepath.Join(p.w.Home, "logs", "mcp-"+id+".log"), func(m RPC) { p.broadcast(key, m) })
+		if e == nil {
+			p.processes[key] = u
+		}
+	}
+	p.mu.Unlock()
+	if e != nil {
+		return nil, nil, e
+	}
+	init, e := u.init(ctx, params)
+	return u, init, e
+}
+func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
+	id := r.Header.Get("Mcp-Session-Id")
+	p.mu.Lock()
+	s := p.sessions[id]
+	if s != nil {
+		s.last = time.Now()
+	}
+	p.mu.Unlock()
+	if s != nil && s.key != key {
+		http.Error(w, "MCP session endpoint mismatch", 404)
+		return
+	}
+	if r.Method == "DELETE" {
+		if s == nil {
+			http.Error(w, "unknown MCP session", 404)
+			return
+		}
+		p.mu.Lock()
+		delete(p.sessions, id)
+		p.mu.Unlock()
+		w.WriteHeader(204)
+		return
+	}
+	if r.Method == "GET" {
+		if s == nil {
+			http.Error(w, "unknown MCP session", 404)
+			return
+		}
+		if !strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			http.Error(w, "Accept text/event-stream required", 406)
+			return
+		}
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "stream unavailable", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, ": connected\n\n")
+		flusher.Flush()
+		tick := time.NewTicker(15 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-p.stop:
+				return
+			case m := <-s.events:
+				b, _ := json.Marshal(m)
+				_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", b)
+				flusher.Flush()
+			case <-tick.C:
+				_, _ = io.WriteString(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
+		}
+	}
+	if r.Method != "POST" {
+		w.Header().Set("Allow", "GET, POST, DELETE")
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "Content-Type application/json required", 415)
+		return
+	}
+	var m RPC
+	if e := protocol.Decode(w, r, &m); e != nil || m.JSONRPC != "2.0" || m.Method == "" {
+		protocol.JSON(w, 400, rpcError(nil, -32600, "invalid JSON-RPC request"))
+		return
+	}
+	if m.Method == "initialize" {
+		if key == "cua" {
+			if err := p.desktopAllowed(r.URL.Query().Get("dispatch_id")); err != nil {
+				protocol.JSON(w, 200, rpcError(m.ID, -32002, err.Error()))
+				return
+			}
+		}
+		if len(m.ID) == 0 {
+			http.Error(w, "initialize needs id", 400)
+			return
+		}
+		var params struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(m.Params, &params) != nil {
+			protocol.JSON(w, 400, rpcError(m.ID, -32602, "invalid initialize params"))
+			return
+		}
+		switch params.ProtocolVersion {
+		case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+		default:
+			params.ProtocolVersion = "2025-11-25"
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		u, result, e := p.process(ctx, key, m.Params)
+		if e != nil {
+			var upstreamErr *RPCError
+			if errors.As(e, &upstreamErr) {
+				protocol.JSON(w, 200, RPC{JSONRPC: "2.0", ID: m.ID, Error: upstreamErr})
+			} else {
+				protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+			}
+			return
+		}
+		var negotiated struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(result, &negotiated) == nil && negotiated.ProtocolVersion != "" {
+			params.ProtocolVersion = negotiated.ProtocolVersion
+		}
+		sid := protocol.ID()
+		s = &mcpSession{id: sid, key: key, dispatch: r.URL.Query().Get("dispatch_id"), proc: u, version: params.ProtocolVersion, last: time.Now(), events: make(chan RPC, 64)}
+		p.mu.Lock()
+		if len(p.sessions) >= 1024 {
+			p.mu.Unlock()
+			http.Error(w, "too many sessions", 503)
+			return
+		}
+		p.sessions[sid] = s
+		p.mu.Unlock()
+		w.Header().Set("Mcp-Session-Id", sid)
+		protocol.JSON(w, 200, RPC{JSONRPC: "2.0", ID: m.ID, Result: result})
+		return
+	}
+	if s == nil {
+		http.Error(w, "unknown MCP session; initialize again", 404)
+		return
+	}
+	s.proc.mu.Lock()
+	dead := s.proc.dead
+	s.proc.mu.Unlock()
+	if dead {
+		http.Error(w, "upstream stopped; initialize again", 404)
+		return
+	}
+	if v := r.Header.Get("MCP-Protocol-Version"); v != "" && v != s.version {
+		http.Error(w, "MCP protocol version mismatch", 400)
+		return
+	}
+	if len(m.ID) == 0 {
+		if m.Method == "notifications/initialized" {
+			p.mu.Lock()
+			s.ready = true
+			p.mu.Unlock()
+		}
+		w.WriteHeader(202)
+		return
+	}
+	p.mu.Lock()
+	ready := s.ready
+	p.mu.Unlock()
+	if !ready {
+		protocol.JSON(w, 200, rpcError(m.ID, -32000, "session not initialized"))
+		return
+	}
+	switch m.Method {
+	case "ping":
+		protocol.JSON(w, 200, rpcResult(m.ID, map[string]any{}))
+		return
+	case "tools/list", "tools/call":
+	default:
+		protocol.JSON(w, 200, rpcError(m.ID, -32601, "method not supported by dist-agent gateway"))
+		return
+	}
+	dir, project, cfg, e := p.resolve(key)
+	if e != nil {
+		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+		return
+	}
+	if m.Method == "tools/call" {
+		var args struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
+		}
+		if json.Unmarshal(m.Params, &args) != nil {
+			protocol.JSON(w, 200, rpcError(m.ID, -32602, "invalid tools/call"))
+			return
+		}
+		if key == "cua" {
+			if e = p.desktopAllowed(s.dispatch); e != nil {
+				code := -32001
+				if e.Error() == "PAUSED_BY_HUMAN" {
+					code = -32002
+				}
+				protocol.JSON(w, 200, rpcError(m.ID, code, e.Error()))
+				return
+			}
+			if args.Name == "dist_set_clipboard" || args.Name == "dist_get_clipboard" {
+				protocol.JSON(w, 200, p.clipboard(m.ID, args.Name, args.Arguments))
+				return
+			}
+		}
+		if !p.allowed(key, project, cfg, args.Name) {
+			protocol.JSON(w, 200, rpcError(m.ID, -32001, "tool blocked by dist-agent gateway policy"))
+			return
+		}
+		if strings.HasPrefix(key, "code/") {
+			if e = checkToolPaths(dir, args.Arguments); e != nil {
+				protocol.JSON(w, 200, rpcError(m.ID, -32001, e.Error()))
+				return
+			}
+		}
+	}
+	result, e := s.proc.call(r.Context(), m.Method, m.Params)
+	if e != nil {
+		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+		return
+	}
+	result.ID = m.ID
+	if m.Method == "tools/list" && result.Error == nil {
+		var list map[string]json.RawMessage
+		if json.Unmarshal(result.Result, &list) == nil {
+			var tools []map[string]any
+			if json.Unmarshal(list["tools"], &tools) == nil {
+				filtered := []map[string]any{}
+				for _, tool := range tools {
+					name, _ := tool["name"].(string)
+					if p.allowed(key, project, cfg, name) {
+						filtered = append(filtered, tool)
+					}
+				}
+				if key == "cua" {
+					filtered = append(filtered, clipboardTools()...)
+				}
+				list["tools"], _ = json.Marshal(filtered)
+				result.Result, _ = json.Marshal(list)
+			}
+		}
+	}
+	protocol.JSON(w, 200, result)
+}
+func contains(a []string, v string) bool {
+	for _, s := range a {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+func (p *Proxy) allowed(key, project string, cfg defaults.MCPUpstream, name string) bool {
+	if contains(cfg.DenyTools, name) {
+		return false
+	}
+	if !strings.HasPrefix(key, "code/") {
+		return true
+	}
+	p.w.mu.Lock()
+	ro := p.w.policy.ReadOnly[project]
+	p.w.mu.Unlock()
+	if ro {
+		return contains(cfg.ReadTools, name)
+	}
+	return contains(cfg.ReadTools, name) || contains(cfg.WriteTools, name)
+}
+func (p *Proxy) desktopAllowed(id string) error {
+	if p.w.Paused() {
+		return errors.New("PAUSED_BY_HUMAN")
+	}
+	if id == "" {
+		return errors.New("CUA 需要 dispatch_id 关联当前桌面任务")
+	}
+	r, e := p.w.Store.Read(id)
+	if e != nil {
+		return e
+	}
+	if r.Request.Mode != "desktop" || protocol.IsTerminal(r.Event.Event) {
+		return errors.New("桌面任务不在运行中")
+	}
+	return nil
+}
+func (p *Proxy) clipboard(id json.RawMessage, name string, args map[string]any) RPC {
+	var text string
+	var e error
+	if name == "dist_set_clipboard" {
+		var ok bool
+		text, ok = args["text"].(string)
+		if !ok {
+			return rpcError(id, -32602, "text must be a string")
+		}
+		if p.w.ClipboardWrite == nil {
+			return rpcError(id, -32000, "clipboard requires desktop event loop")
+		}
+		e = p.w.ClipboardWrite(text)
+		text = "剪贴板已写入"
+	} else {
+		if p.w.ClipboardRead == nil {
+			return rpcError(id, -32000, "clipboard requires desktop event loop")
+		}
+		text, e = p.w.ClipboardRead()
+	}
+	if e != nil {
+		return rpcError(id, -32000, e.Error())
+	}
+	return rpcResult(id, map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}})
+}
+func clipboardTools() []map[string]any {
+	return []map[string]any{{"name": "dist_set_clipboard", "description": "写入目标机剪贴板", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{"text": map[string]string{"type": "string"}}, "required": []string{"text"}}}, {"name": "dist_get_clipboard", "description": "读取目标机剪贴板", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}}}
+}
+func checkToolPaths(root string, args map[string]any) error {
+	for key, v := range args {
+		switch key {
+		case "path", "file_path", "relative_path", "source", "destination", "source_path", "destination_path":
+			if s, ok := v.(string); ok {
+				if e := withinPath(root, s); e != nil {
+					return e
+				}
+			}
+		case "paths":
+			if a, ok := v.([]any); ok {
+				for _, v := range a {
+					if s, ok := v.(string); ok {
+						if e := withinPath(root, s); e != nil {
+							return e
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+func withinPath(root, path string) error {
+	if path == "" {
+		return nil
+	}
+	p := path
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(root, p)
+	}
+	check := p
+	for {
+		real, e := filepath.EvalSymlinks(check)
+		if e == nil {
+			rel, e := filepath.Rel(root, real)
+			if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("tool path outside project")
+			}
+			break
+		}
+		parent := filepath.Dir(check)
+		if parent == check {
+			return e
+		}
+		check = parent
+	}
+	rel, e := filepath.Rel(root, p)
+	if e != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("tool path outside project")
+	}
+	return nil
+}

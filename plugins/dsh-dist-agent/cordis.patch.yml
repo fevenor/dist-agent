@@ -1,0 +1,18 @@
+# dsh-dist-agent profile bundle patch
+# 注意：不为统筹主会话新建/fork Agent Preset，用户继续使用 standard / ptc 等原生预设。
+# 此处仅在 profile 层挂载极薄桥接插件（拉起 dist-agent control、注册 dist_* 工具、挂载侧边栏）
+# 以及专用的 cua_ignite 委派工具。
+- insert:
+    - id: dist-agent-bridge
+      name: "dsh-dist-agent"
+      config:
+        controlApiUrl: "http://127.0.0.1:7701"
+        autoStartControl: true
+
+    - id: tool-cua-ignite
+      name: "@deepseek-ai/dsh-tool-subagent"
+      config:
+        provider: "spawn"
+        toolName: "cua_ignite"
+        agentPreset: "dist-cua-igniter"
+        maxDepth: 1

@@ -1,0 +1,20 @@
+projects_root: "~/projects"
+control_listen: "0.0.0.0:7700"
+local_api: "127.0.0.1:7701"
+auth_token: "replace-with-strong-lan-token"
+default_primary_host: "linux-main"
+default_mcp_backend: "serena" # serena | desktop-commander | none
+
+# 全局固定主机元数据（未登记的主机上线时默认以 host_id 展示并归为 dev 同步组）
+hosts:
+  control-local:
+    display_name: "主控本机"
+  linux-main:
+    display_name: "Linux 主开发机"
+    sync_bundle: "dev"
+  win-dev:
+    display_name: "Windows 开发机"
+    sync_bundle: "dev"
+  mac-walk:
+    display_name: "macOS 走查机"
+    sync_bundle: "walkthrough"

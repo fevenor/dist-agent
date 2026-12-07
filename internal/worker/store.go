@@ -1,0 +1,173 @@
+package worker
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"dist-agent/internal/defaults"
+	"dist-agent/internal/protocol"
+)
+
+// Run 是执行端的恢复事实；执行进程负责后台任务的最终落盘。
+type Run struct {
+	Request    protocol.TaskDispatch  `json:"request"`
+	Prompt     string                 `json:"prompt,omitempty"`
+	Template   defaults.AgentTemplate `json:"template,omitempty"`
+	ProjectDir string                 `json:"project_dir"`
+	CreatedAt  time.Time              `json:"created_at"`
+	UpdatedAt  time.Time              `json:"updated_at"`
+	RunnerPID  int                    `json:"runner_pid,omitempty"`
+	ProcessPID int                    `json:"process_pid,omitempty"`
+	Stage      string                 `json:"stage"`
+	Event      protocol.TaskEvent     `json:"event"`
+}
+type Store struct{ Home string }
+
+func (s Store) Path(id string) string   { return filepath.Join(s.Home, "runs", id+".json") }
+func (s Store) LogDir(id string) string { return filepath.Join(s.Home, "logs", id) }
+func (s Store) Read(id string) (Run, error) {
+	var r Run
+	if !defaults.ValidID(id) {
+		return r, errors.New("非法 dispatch_id")
+	}
+	b, e := os.ReadFile(s.Path(id))
+	if errors.Is(e, os.ErrNotExist) {
+		b, e = os.ReadFile(filepath.Join(s.Home, "runs", "archive", id+".json"))
+	}
+	if e == nil {
+		e = json.Unmarshal(b, &r)
+	}
+	return r, e
+}
+func (s Store) Save(r *Run) error {
+	r.UpdatedAt = time.Now().UTC()
+	return WriteJSON(s.Path(r.Request.DispatchID), r)
+}
+func (s Store) Create(r *Run) error {
+	r.CreatedAt = time.Now().UTC()
+	r.UpdatedAt = r.CreatedAt
+	b, e := json.MarshalIndent(r, "", "  ")
+	if e != nil {
+		return e
+	}
+	return writeAtomic(s.Path(r.Request.DispatchID), b, 0600, true)
+}
+func (s Store) Active() ([]Run, error) {
+	files, e := filepath.Glob(filepath.Join(s.Home, "runs", "*.json"))
+	if e != nil {
+		return nil, e
+	}
+	out := make([]Run, 0, len(files))
+	for _, f := range files {
+		b, e := os.ReadFile(f)
+		if errors.Is(e, os.ErrNotExist) {
+			continue
+		}
+		if e != nil {
+			return nil, e
+		}
+		var r Run
+		if e = json.Unmarshal(b, &r); e != nil {
+			return nil, fmt.Errorf("损坏的任务文件 %s: %w", f, e)
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+func (s Store) Ack(id string) error {
+	r, e := s.Read(id)
+	if e != nil {
+		return e
+	}
+	if !protocol.IsTerminal(r.Event.Event) {
+		return errors.New("非终态任务不能归档")
+	}
+	dir := filepath.Join(s.Home, "runs", "archive")
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	if e = os.Rename(s.Path(id), filepath.Join(dir, id+".json")); e != nil && !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	_ = os.RemoveAll(filepath.Join(s.Home, "runs", id+".claim"))
+	_ = os.Remove(filepath.Join(s.Home, "runs", id+".cancel"))
+	_ = os.Remove(filepath.Join(s.Home, "runs", id+".done"))
+	return s.Cleanup(time.Now())
+}
+func (s Store) Cleanup(now time.Time) error {
+	dir := filepath.Join(s.Home, "runs", "archive")
+	if e := os.MkdirAll(dir, 0700); e != nil {
+		return e
+	}
+	entries, e := os.ReadDir(dir)
+	if e != nil {
+		return e
+	}
+	var files []os.FileInfo
+	for _, v := range entries {
+		if v.IsDir() || filepath.Ext(v.Name()) != ".json" {
+			continue
+		}
+		i, e := v.Info()
+		if e != nil {
+			return e
+		}
+		files = append(files, i)
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().After(files[j].ModTime()) })
+	for i, f := range files {
+		if i < defaults.ArchiveMaxCount && now.Sub(f.ModTime()) <= defaults.ArchiveMaxAge {
+			continue
+		}
+		if e = os.Remove(filepath.Join(dir, f.Name())); e != nil {
+			return e
+		}
+		id := f.Name()[:len(f.Name())-5]
+		if defaults.ValidID(id) {
+			_ = os.RemoveAll(s.LogDir(id))
+		}
+	}
+	return nil
+}
+func WriteJSON(path string, v any) error {
+	b, e := json.MarshalIndent(v, "", "  ")
+	if e != nil {
+		return e
+	}
+	return AtomicWrite(path, b, 0600)
+}
+func AtomicWrite(path string, b []byte, mode os.FileMode) error {
+	return writeAtomic(path, b, mode, false)
+}
+func writeAtomic(path string, b []byte, mode os.FileMode, exclusive bool) error {
+	if e := os.MkdirAll(filepath.Dir(path), 0700); e != nil {
+		return e
+	}
+	f, e := os.CreateTemp(filepath.Dir(path), ".dist-agent-*.tmp")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	if e = f.Chmod(mode); e == nil {
+		_, e = f.Write(b)
+	}
+	if e == nil {
+		e = f.Sync()
+	}
+	ce := f.Close()
+	if e == nil {
+		e = ce
+	}
+	if e != nil {
+		return e
+	}
+	if exclusive {
+		return os.Link(f.Name(), path)
+	}
+	return os.Rename(f.Name(), path)
+}

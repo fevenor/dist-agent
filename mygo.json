@@ -1,0 +1,8 @@
+{
+  "name": "dist-agent",
+  "identifier": "com.dist-agent.worker",
+  "version": "dev",
+  "main": "./cmd/dist-agent",
+  "icon": "assets/logo.png",
+  "windows": { "displayName": "跨机协作 (dist-agent)" }
+}

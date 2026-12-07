@@ -1,0 +1,6 @@
+# 可选项目覆盖配置（默认文件可不存在；90% 按默认约定运作的项目无需填写）
+projects:
+  - id: demo-b
+    rel_path: apps/demo-b
+    primary_host: win-dev
+    mcp_backend: desktop-commander

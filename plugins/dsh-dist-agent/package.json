@@ -1,0 +1,70 @@
+{
+  "name": "dsh-dist-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "跨主机任务协作：会话标签页、右侧栏、任务调度与桌面点火",
+  "type": "module",
+  "main": "./src/index.js",
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml",
+        "./presets/dist-cua-igniter.patch.yml"
+      ]
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ],
+      "platform": "web"
+    }
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./cua": "./src/cua.js",
+    "./client": "./dist/client.js",
+    "./typert": "./src/typert.js",
+    "./remote": "./src/remote-info.js",
+    "./package.json": "./package.json",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./cua/icon": "./icon.svg",
+    "./cua/locale/*.json": "./locale/cua/*.json"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-mcp-client": "0.2.3-alpha.2",
+    "@deepseek-ai/dsh-typert-protocol": "0.2.3-alpha.2",
+    "@deepseek-ai/schemastery": "~3.20.0-alpha.1",
+    "react": "^18.2.0",
+    "zod": "^4.0.0",
+    "@deepseek-ai/cordis": "~4.2.0-alpha.1"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node --check src/index.js && node --check src/client.js && node --check src/cua.js",
+    "build": "node build.mjs",
+    "prepare": "npm run build"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/dsh-typert-loader": "0.2.3-alpha.2",
+    "esbuild": "0.28.2"
+  },
+  "files": [
+    "src",
+    "dist",
+    "cordis.patch.yml",
+    "presets",
+    "build.mjs",
+    "README.md",
+    "locale",
+    "icon.svg"
+  ],
+  "icon": "icon.svg"
+}
