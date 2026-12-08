@@ -15,16 +15,18 @@ import (
 
 // Run 是执行端的恢复事实；执行进程负责后台任务的最终落盘。
 type Run struct {
-	Request    protocol.TaskDispatch  `json:"request"`
-	Prompt     string                 `json:"prompt,omitempty"`
-	Template   defaults.AgentTemplate `json:"template,omitempty"`
-	ProjectDir string                 `json:"project_dir"`
-	CreatedAt  time.Time              `json:"created_at"`
-	UpdatedAt  time.Time              `json:"updated_at"`
-	RunnerPID  int                    `json:"runner_pid,omitempty"`
-	ProcessPID int                    `json:"process_pid,omitempty"`
-	Stage      string                 `json:"stage"`
-	Event      protocol.TaskEvent     `json:"event"`
+	RuntimeEnv  []string               `json:"runtime_env,omitempty"`
+	Request     protocol.TaskDispatch  `json:"request"`
+	Prompt      string                 `json:"prompt,omitempty"`
+	Template    defaults.AgentTemplate `json:"template,omitempty"`
+	ProjectDir  string                 `json:"project_dir"`
+	PreTreeHash string                 `json:"pre_tree_hash,omitempty"` // 本派单启动瞬间的工作树快照，用于计算单次派单的增量改动。
+	CreatedAt   time.Time              `json:"created_at"`
+	UpdatedAt   time.Time              `json:"updated_at"`
+	RunnerPID   int                    `json:"runner_pid,omitempty"`
+	ProcessPID  int                    `json:"process_pid,omitempty"`
+	Stage       string                 `json:"stage"`
+	Event       protocol.TaskEvent     `json:"event"`
 }
 type Store struct{ Home string }
 
@@ -79,6 +81,43 @@ func (s Store) Active() ([]Run, error) {
 	}
 	return out, nil
 }
+
+// RecentArchived 复用有界归档；损坏或删除中的文件不阻断主机上线。
+func (s Store) RecentArchived(now time.Time) ([]Run, error) {
+	files, err := filepath.Glob(filepath.Join(s.Home, "runs", "archive", "*.json"))
+	if err != nil {
+		return nil, err
+	}
+	runs := []Run{}
+	for _, name := range files {
+		info, err := os.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		b, err := os.ReadFile(name)
+		var r Run
+		if err != nil || json.Unmarshal(b, &r) != nil || !protocol.IsTerminal(r.Event.Event) || !defaults.ValidID(r.Request.DispatchID) {
+			continue
+		}
+		if r.UpdatedAt.IsZero() {
+			r.UpdatedAt = info.ModTime().UTC()
+		}
+		if now.Sub(r.UpdatedAt) > defaults.ArchiveMaxAge {
+			continue
+		}
+		runs = append(runs, r)
+	}
+	sort.Slice(runs, func(i, j int) bool {
+		if runs[i].UpdatedAt.Equal(runs[j].UpdatedAt) {
+			return runs[i].Request.DispatchID < runs[j].Request.DispatchID
+		}
+		return runs[i].UpdatedAt.After(runs[j].UpdatedAt)
+	})
+	if len(runs) > defaults.ArchiveMaxCount {
+		runs = runs[:defaults.ArchiveMaxCount]
+	}
+	return runs, nil
+}
 func (s Store) Ack(id string) error {
 	r, e := s.Read(id)
 	if e != nil {
@@ -130,6 +169,7 @@ func (s Store) Cleanup(now time.Time) error {
 		id := f.Name()[:len(f.Name())-5]
 		if defaults.ValidID(id) {
 			_ = os.RemoveAll(s.LogDir(id))
+			_ = os.RemoveAll(filepath.Join(s.Home, "runtime", "runs", id))
 		}
 	}
 	return nil

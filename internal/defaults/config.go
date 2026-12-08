@@ -24,6 +24,8 @@ type Project struct {
 	MCPBackend  string `yaml:"mcp_backend" json:"mcp_backend"`
 }
 type ControlConfig struct {
+	// 空串表示关闭，序列化时不得省略为默认值。
+	SyncCron           string          `yaml:"sync_cron"`
 	ProjectsRoot       string          `yaml:"projects_root"`
 	ControlListen      string          `yaml:"control_listen"`
 	LocalAPI           string          `yaml:"local_api"`
@@ -64,7 +66,7 @@ func Expand(s string) string {
 	return filepath.Clean(s)
 }
 func LoadControl(path string) (ControlConfig, error) {
-	c := ControlConfig{ProjectsRoot: Expand("~/projects"), ControlListen: "0.0.0.0:7700", LocalAPI: "127.0.0.1:7701", DefaultMCPBackend: "serena", Hosts: map[string]Host{}}
+	c := ControlConfig{SyncCron: "0 9,21 * * *", ProjectsRoot: Expand("~/projects"), ControlListen: "0.0.0.0:7700", LocalAPI: "127.0.0.1:7701", DefaultMCPBackend: "serena", Hosts: map[string]Host{}}
 	if err := readYAML(path, &c); err != nil {
 		return c, err
 	}

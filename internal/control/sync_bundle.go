@@ -19,8 +19,9 @@ import (
 )
 
 type Bundle struct {
-	Hash string
-	Data []byte
+	Hash  string
+	Data  []byte
+	Files []string
 }
 
 func Hash(b []byte) string { h := sha256.Sum256(b); return "sha256:" + hex.EncodeToString(h[:]) }
@@ -29,6 +30,7 @@ func BuildBundle(root, bundle string) (Bundle, error) {
 	z := gzip.NewWriter(&out)
 	tw := tar.NewWriter(z)
 	count := 0
+	files := []string{}
 	e := filepath.WalkDir(root, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -62,6 +64,7 @@ func BuildBundle(root, bundle string) (Bundle, error) {
 		}
 		_, e = tw.Write(b)
 		count++
+		files = append(files, rel)
 		return e
 	})
 	if e != nil {
@@ -76,7 +79,7 @@ func BuildBundle(root, bundle string) (Bundle, error) {
 	if e = z.Close(); e != nil {
 		return Bundle{}, e
 	}
-	return Bundle{Hash: Hash(out.Bytes()), Data: out.Bytes()}, nil
+	return Bundle{Hash: Hash(out.Bytes()), Data: out.Bytes(), Files: files}, nil
 }
 func (s *Control) BuildBundles() error {
 	for _, name := range []string{"dev", "walkthrough"} {
@@ -86,6 +89,9 @@ func (s *Control) BuildBundles() error {
 		}
 		b, e := BuildBundle(filepath.Join(s.Home, dir), name)
 		if errors.Is(e, os.ErrNotExist) {
+			s.mu.Lock()
+			delete(s.bundles, name)
+			s.mu.Unlock()
 			continue
 		}
 		if e != nil {
@@ -110,6 +116,6 @@ func (s *Control) syncHost(ctx context.Context, host string, force bool) error {
 	}
 	ctx, c := context.WithTimeout(ctx, 2*time.Minute)
 	defer c()
-	_, e := s.Call(ctx, host, "sync.trigger", worker.SyncRequest{Bundle: h.SyncBundle, SyncHash: bundle.Hash, BundleURL: s.downloadBase(host) + "/v1/sync/" + h.SyncBundle + ".tar.gz?hash=" + url.QueryEscape(bundle.Hash)})
+	_, e := s.Call(ctx, host, "sync.trigger", worker.SyncRequest{Bundle: h.SyncBundle, SyncHash: bundle.Hash, BundleURL: s.downloadURLFor(host, "/v1/sync/"+h.SyncBundle+".tar.gz?hash="+url.QueryEscape(bundle.Hash))})
 	return e
 }

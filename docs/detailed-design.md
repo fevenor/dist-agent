@@ -1,4 +1,4 @@
-# `dist-agent` 详细设计文档（v1 实施规范）
+# `dist-agent` 详细设计文档（工程实施规范）
 
 > **文档定位**
 > 本文档是 `implementation.md`（概要设计）的工程实施版，旨在让编码智能体或开发者**无需猜测、无偏差地直接实现整套 `dist-agent`（Go 核心）与 `dsh-dist-agent`（DSH 极薄胶水插件）**。
@@ -20,6 +20,7 @@
 ```text
 dist-agent/
 ├── README.md                       # 项目总览、架构简介、快速启动与构建命令
+├── CHANGELOG.md                    # 独立维护的变更历史记录
 ├── AGENTS.md                       # 面向编码智能体的项目级开发纪律、红线与版本规范
 ├── Makefile                        # 三端 CGO_ENABLED=0 交叉编译与发布打包命令
 ├── go.mod
@@ -46,25 +47,37 @@ dist-agent/
 │   ├── control/                    # 主控模式逻辑
 │   │   ├── server.go               # WebSocket Server + 本地管理/插件 API + 发布包/同步包下载
 │   │   ├── registry.go             # 纯内存 hosts / dispatches 管理 + control.yaml / projects.yaml 加载
-│   │   ├── anchor.go               # 自动生成主控锚点 .agents/mcp_config.json, .codex/config.toml, AGENTS.md
+│   │   ├── anchor.go               # 自动生成主控锚点（只读共享底座链接 + 可写 tmp/ + 多端 MCP 锚点）
+│   │   ├── mcp_proxy.go            # 127.0.0.1:7701/local/mcp/code/{project_id} 本机免鉴权反代
+│   │   ├── workflow.go             # ~/.dist-agent/workflows/ 轻量流程分级（L1/L2/L3）台账
+│   │   ├── cron.go                 # 标准 5 段 Cron 解析与差异定时同步调度（纯标准库，零新依赖）
 │   │   └── sync_bundle.go          # 计算 global-sync / walkthrough-sync 哈希并打包 tar.gz
 │   ├── worker/                     # 工作机模式逻辑（control 亦可同进程复用）
 │   │   ├── client.go               # 出站 WebSocket 客户端 + 重连 + 自动对账
-│   │   ├── runner.go               # 后台任务拉起（脱离进程树）、runs/<id>.json 读写、archive 自动裁剪
+│   │   ├── runner.go               # 后台任务拉起（脱离进程树）、增量日志读取、runs/<id>.json 读写、archive 自动裁剪
+│   │   ├── runtime_env.go          # 零污染运行时层组装（dsh --patch / 隔离 CODEX_HOME / agy --settings / Hook 隔离）
 │   │   ├── git_freeze.go           # 临时索引 write-tree、私有 ref 管理、commit-tree、越界核对
-│   │   ├── mcp_gateway.go          # 单 HTTP 端口路由: /mcp/code/*, /mcp/cua, /mcp/global/*, /logs/*, /internal/hook
 │   │   ├── mcp_proxy.go            # stdio <-> Streamable HTTP 转发 + 工具白名单裁剪 + 只读/桌面暂停门控
-│   │   ├── sync_apply.go           # 拉取同步包 + merge 写入各工具全局配置目录
-│   │   └── upgrade.go              # SHA-256 校验 + Unix 原子替换 / Windows .old 重命名替换
+│   │   ├── openspec_tool.go        # 受控规划 CLI 白名单工具（dist_openspec，固定参数数组，无 shell）
+│   │   ├── sync_apply.go           # 拉取同步包至 ~/.dist-agent/synced/<bundle>/（不覆盖用户原生配置）
+│   │   └── upgrade.go              # SHA-256 校验 + Unix 原子替换 / Windows .old 先清理再替换
 │   └── tray/                       # 可选桌面托盘（mygo 封装）
 │       ├── tray_desktop.go         # //go:build !headless  调用 egoist/mygo NewTray + Clipboard
 │       └── tray_stub.go            # //go:build headless   空实现（Linux 无头二进制零 GUI 依赖）
 └── plugins/
-    └── dsh-dist-agent/             # 极薄 DSH 胶水插件
-        ├── package.json            # 声明 dsh.bundle.patch
-        ├── cordis.patch.yml        # 注册工具、侧边栏面板与 cua_ignite 委派工具
+    └── dsh-dist-agent/             # 极薄 DSH 胶水插件（Host 注册 + Client UI）
+        ├── package.json            # 声明 dsh.bundle.patch 与 client inject
+        ├── cordis.patch.yml        # 注册桥接/工作区/MCP 工具与纯 Host 目录浏览器、cua_ignite 委派工具
         ├── presets/
         │   └── dist-cua-igniter.patch.yml  # 极简 CUA 点火子代理预设（order: 99）
+        ├── src/
+        │   ├── index.js            # Host 桥接、工具注册、dsh-mcp-manager 动态挂接、workspaceRegistry 绑定
+        │   ├── client.js           # 侧边栏接线层（当前 / 总览 / 设置 三 Tab 的状态、轮询与 Remote 调用）与 directoryFlow 双 Tab 接管
+        │   ├── views.js            # 纯展示组件（主 Tab 栏、工作区上下文条、流程卡、任务卡、日志抽屉、总览分区、设置页）
+        │   ├── modals.js           # 添加工作区向导（本地 | 跨机）、添加主机向导、资产预览与逐机升级预览弹窗
+        │   ├── styles.js           # 基于 --dsw-alias-* 主题 Token 的响应式样式
+        │   ├── utils.js            # Cron 校验/预览、范围自适应逻辑、版本指纹分类
+        │   └── icons.js            # 轻量线性 SVG 图标
         └── README.md
 ```
 
@@ -91,7 +104,7 @@ dist-agent/
 | 节点 | 监听地址 | 暴露路径 | 鉴权方式 |
 |---|---|---|---|
 | **主控 `dist-agent control`** | `0.0.0.0:7700`（局域网） | `GET /v1/ws`（WebSocket 控制面）<br>`GET /v1/releases/{os}-{arch}`（升级二进制）<br>`GET /v1/sync/{bundle}.tar.gz`（全局配置包） | `Authorization: Bearer <auth_token>` |
-| **主控 `dist-agent control`（仅本机）** | `127.0.0.1:7701` | `POST /local/dispatch`, `GET /local/state`, `POST /local/projects`, `POST /local/upgrade`, `POST /local/sync`, `POST /local/mcp/readonly`, `POST /local/cancel`, `POST /local/freeze`, `POST /local/verify`, `POST /local/commit`, `POST /local/desktop/event` | **免鉴权**（仅监听 `127.0.0.1`，供 `dsh-dist-agent` 与本机 CLI 调用） |
+| **主控 `dist-agent control`（仅本机）** | `127.0.0.1:7701` | `POST /local/dispatch`, `GET /local/state`, `GET /local/wait`, `GET /local/events`, `GET /local/logs`, `POST /local/cancel`, `POST /local/mcp/readonly`, `POST /local/freeze`, `POST /local/verify`, `POST /local/commit`, `POST /local/diff`, `POST /local/git-status`, `POST /local/workflow`, `POST /local/projects`, `POST /local/browse`, `POST /local/workspace/attach`, `POST /local/workspace/refresh`, `POST /local/workspace/clean-tmp`, `POST /local/files/{list\|stat\|read\|read-bytes\|search}`, `GET /local/assets`, `POST /local/hosts`, `GET /local/host-onboarding`, `GET /local/releases/{platform}`, `POST /local/upgrade`, `POST /local/sync`, `POST /local/settings`, `POST /local/desktop/event`, `POST /local/cua/tools`, `POST /local/cua/call`, `ALL /local/mcp/code/{project_id}` | **免鉴权**（仅监听 `127.0.0.1`，供 `dsh-dist-agent` 与本机锚点/CLI 调用） |
 | **工作机 `dist-agent worker`** | `0.0.0.0:7710`（局域网） | `POST/GET /mcp/code/{project_id}`（代码 MCP）<br>`POST/GET /mcp/cua`（桌面点火 MCP）<br>`POST/GET /mcp/global/{name}`（可选全局 MCP）<br>`GET /logs/{dispatch_id}`（日志/截图拉取） | `Authorization: Bearer <auth_token>` |
 | **工作机 `worker` 本机专属路由** | 同 `7710` 端口（代码硬校验 `RemoteAddr` 必须为 `127.0.0.1` / `::1`） | `POST /internal/hook`（桌面端 Hook 回调）<br>`POST /local/desktop/pause`, `POST /local/desktop/resume`（托盘控制） | **免鉴权**（仅校验环回地址，不引入 `hook.secret` 或 `X-Hook-Secret`） |
 
@@ -122,6 +135,9 @@ dist-agent/
   "os": "linux",
   "arch": "amd64",
   "daemon_version": "dev",
+  "binary_hash": "566b20ee",
+  "instance_id": "process-example-id",
+  "build_time": "2026-12-07T15:48:00+08:00",
   "sync_hash": "sha256:9f86d0...",
   "disk_free_gb": 142.5,
   "desktop_capable": false,
@@ -151,12 +167,12 @@ dist-agent/
   ]
 }
 ```
-> `active_runs` 实现还包含可选 `request`（原任务单）、`result`（最新结果）、`last_event`，以及主机级 `read_only`、`candidates`、`projects`。它们用于重建主会话归属、任务约束、待验内容和未确认结果；协议号仍为 `1`。
+> `active_runs` 实现还包含可选 `request`（原任务单）、`result`（最新结果）、`last_event`，以及主机级 `read_only`、`candidates`、`projects`、`binary_hash`（当前可执行文件 SHA-256 前 8 位）、`build_time`（可执行文件修改时间，UTC RFC3339）、可选 `instance_id`（Worker 实例创建时生成，生命周期内不变，重启更换）。它们用于重建主会话归属、任务约束、待验内容、未确认结果与构建指纹识别；协议号仍为 `1`。
 
 > **关键机制**：`host.hello` 自带 `active_runs`（读取自工作机 `~/.dist-agent/runs/*.json` 并实时探测进程存活状态）。`control` 收到后**一步完成上线注册、内存视图重建、断线对账、版本巡检和 `sync_hash` 比对**，无需单独的对账 REST 接口。
 
 #### 2. `task.accepted` / `task.started` / `task.event`
-- `task.accepted`：`{"dispatch_id": "...", "already_exists": false}`（幂等键已落盘，若重复收到同一 `dispatch_id` 则 `already_exists: true` 并附带当前 `facts`，不重复启动）。
+- `task.accepted`：`{"dispatch_id": "...", "already_exists": false, "event": "accepted", "facts": {...}}`（幂等键已落盘，若重复收到同一 `dispatch_id` 则 `already_exists: true` 并附带当前 `event/facts`，不重复启动；同步执行器启动失败时应答携带 `failed` 和结果事实）。
 - `task.started`：`{"dispatch_id": "...", "session_id": "...", "os_unit": "..."}`。
 - `task.event`（覆盖 `needs_input` / `paused` / `completed` / `failed` / `cancelled`）：
 
@@ -168,6 +184,8 @@ dist-agent/
   "summary": "后端登录限流实现完毕，单测全部通过",
   "structured_result": {},
   "changed_files": ["backend/auth/ratelimit.go", "tests/auth_test.go"],
+  "task_changed_files": ["tests/auth_test.go"],
+  "task_changed_files_known": true,
   "new_tree_hash": "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
   "evidence_paths": ["logs/test-report.txt"],
   "log_url": "http://192.168.1.20:7710/logs/dsp_20261205_001",
@@ -186,6 +204,10 @@ dist-agent/
 **`error_category` 强制枚举**（仅 `event == "failed"` 时非空）：
 `quota_exceeded` | `tool_error` | `network_error` | `runtime_crash` | `business_or_test_failed`
 
+后台任务失败且执行代理未给出分类时，`worker` 按输出文本归类：含配额、限流语义（`quota`、`rate limit`、`too many requests`、`使用上限`）归为 `quota_exceeded`；`429` 仅在与限流或 HTTP 语义词（`too many` / `requests` / `rate` / `limit` / `quota` / `上限` / `http`）共现时才归为 `quota_exceeded`，避免行号、提交哈希或断言数值中的 `429` 被误判；连接或网络词汇归为 `network_error`，权限或工具错误归为 `tool_error`，其余归为 `business_or_test_failed`。
+
+`changed_files` 始终是 `baseline_commit → new_tree_hash` 的全量改动；`task_changed_files` 是本派单相对启动瞬间工作树快照（`pre_tree_hash`）的增量改动，`task_changed_files_known` 为真时空数组表示本轮零改动，旧版 Worker 未上报时 Control 回退 `changed_files` 判定越界（协议号仍为 `1`，均为可选字段）。
+
 ### 4.2 Control → Worker 下行消息
 
 #### 1. `task.dispatch`（统一任务信封，仅 2 种执行模式）
@@ -193,6 +215,7 @@ dist-agent/
 {
   "dispatch_id": "dsp_20261205_001",
   "task_id": "tsk_login",
+  "title": "登录限流实现",
   "host_id": "linux-main",
   "owner_session_id": "main_session_abc",
   "phase": "implement",
@@ -232,12 +255,12 @@ dist-agent/
 - `task.cancel`：`{"dispatch_id": "..."}`。后台任务由独立执行进程终止子进程树后回报 `cancelled`；已退出的等待输入任务直接取消。桌面任务先回报 `needs_input` 并保留桌面锁，明确确认应用已停止后通过 `cancelled` Hook/桌面事件收尾。
 - `task.ack_done`：`{"dispatch_id": "..."}`（`control` 确认收妥终态结果后下发，`worker` 随即把 `runs/<dispatch_id>.json` 移入归档并触发自动清理）
 - `mcp.set_readonly`：`{"project_id": "start-a", "read_only": true}`（审查期一键在 MCP 网关层屏蔽写工具）
-- `sync.trigger`：`{"bundle": "dev", "sync_hash": "...", "bundle_url": "http://<control>:7700/v1/sync/dev.tar.gz"}`（`bundle` 取值 `dev` 或 `walkthrough`）
-- `upgrade.trigger`：`{"version": "v0.2.0", "download_url": "http://<control>:7700/v1/releases/linux-amd64", "sha256": "..."}`
+- `sync.trigger`：`{"bundle": "dev", "sync_hash": "...", "bundle_url": "/v1/sync/dev.tar.gz?hash=..."}`（`bundle` 取值 `dev` 或 `walkthrough`；`worker` 下载时以自身 `control_ws_url` 派生 HTTP/HTTPS 基址并兼容绝对 URL 解析路径，确保跨域名/mDNS/多网卡不误拦截）
+- `upgrade.trigger`：`{"version": "v0.2.0", "download_url": "/v1/releases/linux-amd64", "sha256": "..."}`（同样由 `worker` 基于 `control_ws_url` 拼接基址，兼容绝对 URL）
 
 控制命令复用同一信封 `id` 关联应答 `command.result`：`{"data": <JSON结果>}` 或 `{"error": "明确错误"}`。超时/断联不自动重派。
 
-补齐的同通道操作：`project.configure`（项目相对路径与 MCP 上游），`task.freeze` / `task.verify` / `task.commit`（字段为 `project_id`、`task_id`、`baseline_commit`、`candidate_tree_hash`，提交另带 `message`），`task.desktop_event`（点火结果）。它们由本机管理 API 发起，不开放反向派活。主机状态变化与周期性事实快照复用 `host.hello`。
+补齐的同通道操作：`project.configure`（项目相对路径与 MCP 上游）、`project.meta_pull`（仅拉取远端项目的 `AGENTS.md` 与 `.agents/skills/` / `.dsh/skills/` 只读元数据及 OpenSpec 等工作流存在性探测，绝不拉取业务源码或 `.git`）、`fs.browse`（在 `worker.projects_root` 内只读列目录并探测 Git/AGENTS/Skills/推荐后端）、`fs.project_{list,stat,read,read_bytes,search}`（已登记跨机项目的只读工作区文件透传）、`git.status`（只读返回远端项目 `HEAD`、分支、脏文件、未跟踪文件与最近提交，不刷新索引）、`task.diff`（计算 `baseline_commit` 与 `candidate_tree_hash` 差异文本，供主控只读审查）、`task.freeze` / `task.verify` / `task.commit`（字段为 `project_id`、`task_id`、`baseline_commit`、`candidate_tree_hash`，提交另带 `message`）、`task.desktop_event`（点火结果）。它们由本机管理 API 发起，不开放反向派活。主机状态变化与周期性事实快照复用 `host.hello`。
 
 ## 5. 状态机与确定性事实推导算法
 
@@ -246,6 +269,8 @@ dist-agent/
 - `online` ↔ 存在 `state == running` 的在途任务 → `busy`
 - `online` / `busy` → WebSocket 断开或 45s 无 Pong → `unreachable`（**硬规则**：立即将该主机上所有 `running` 任务置为 `unknown`，绝不标记为 `failed`）
 - `unreachable` → 重连收到新 `host.hello` → 按 `active_runs` 逐条执行 `DeriveTaskState()` 还原任务状态，主机恢复 `online` / `busy`
+
+已接受但尚未上报启动的任务通过 `accepted` 推导为 `running`。Control 在派单成功应答后立即更新任务与主机状态；接受回执不得覆盖较新的 started、待输入、暂停或终态事实。Control 的终态任务视图最多保留 30 条、最长 7 天，按更新时间淘汰旧终态，同时间按 dispatch_id 排序；非终态和未知任务不参与裁剪。任务的实时状态迁移同步写入 Control 的任务事件流（`GET /local/events`，见 7.1）：仅实时变更产生事件，`host.hello` 历史回填不产生事件，失联重连时仅对 Control 已跟踪且回填后状态发生变化、进入终态/待输入/暂停的任务补发。
 
 ### 5.2 7 种任务状态与确定性推导函数
 
@@ -271,7 +296,7 @@ func DeriveTaskState(hostState HostState, f RunFacts, lastEvent string) TaskStat
 	if f.LastHook == "needs_input" || (f.ExitCode != nil && *f.ExitCode == ExitCodeNeedsInput) || lastEvent == "needs_input" {
 		return StateWaitingInput
 	}
-	if f.ProcessAlive || (f.Mode == "desktop" && !f.ResultReady && f.LastHook == "") {
+	if (!f.ResultReady && lastEvent == "accepted") || f.ProcessAlive || (f.Mode == "desktop" && !f.ResultReady && f.LastHook == "") {
 		return StateRunning
 	}
 	return StateUnknown
@@ -293,6 +318,7 @@ local_api: "127.0.0.1:7701"
 auth_token: "replace-with-strong-lan-token"
 default_primary_host: "linux-main"     # 未在 projects.yaml 覆盖的项目默认归属此主工作机
 default_mcp_backend: "serena"          # serena | desktop-commander | none
+sync_cron: "0 9,21 * * *"              # 兜底差异定时同步（标准 5 段 Cron；空串表示关闭，每天 1-2 次）
 
 # 全局固定主机元数据（供侧边栏友好展示与同步隔离；未登记的主机上线时默认以 host_id 展示并归为 dev 同步组）
 hosts:
@@ -310,7 +336,7 @@ hosts:
 ```
 
 ### 6.2 可选项目覆盖配置 `~/.dist-agent/projects.yaml`（默认可不存在）
-90% 的项目无需在此登记：默认按项目目录名（如 `start-a`）推导 `rel_path: start-a`、`primary_host: control.yaml.default_primary_host`、`mcp_backend: control.yaml.default_mcp_backend`。仅当特定项目需要覆盖默认值时，才在 `projects.yaml` 中添加条目（严禁耦合 `hindsight_bank` 等外部记忆系统字段）：
+90% 的项目无需在此登记：默认按项目目录名（如 `start-a`）推导 `rel_path: start-a`、`primary_host: control.yaml.default_primary_host`、`mcp_backend: control.yaml.default_mcp_backend`。仅当特定项目需要覆盖默认值时，才在 `projects.yaml` 中添加条目（严禁耦合 `hindsight_bank` 等外部记忆系统字段）。通过远端工作区挂载接口登记的 `project_id` 须匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,24}$`，最多 25 字符，为 `remote-` MCP 前缀预留 7 字符；Host 对历史非法或注册失败的条目逐项告警并继续处理其余项目：
 
 ```yaml
 # 仅填写需要覆盖默认约定的例外项目
@@ -322,33 +348,24 @@ projects:
 ```
 
 ### 6.3 主控锚点目录自动生成模板（`internal/control/anchor.go`）
-当主控为某项目初始化锚点或收到其 `primary_host` 的 `host.hello` 后，自动在主控 `~/projects/<rel_path>` 下写入以下 3 个文件（绝不放源码与 `.git/`）：
+当主控为某项目初始化锚点或收到其 `primary_host` 的 `host.hello`（以及执行 `/local/workspace/attach` / `/local/workspace/refresh`）时，合并主控登记与 Worker 上报的归属项目，按项目 ID 去重排序，自动在主控 `~/projects/<rel_path>` 下维护轻量锚点（绝不放业务源码与 `.git/`），实现**“插件/daemon 集中只读同步 + 项目本机扩展共存 + 隔离 `tmp/` 自动清”**：
 
-1. **`.agents/mcp_config.json`**（供 `Antigravity App / CLI` 自动加载）：
-```json
-{
-  "mcpServers": {
-    "remote-project": {
-      "url": "http://192.168.1.20:7710/mcp/code/start-a",
-      "headers": {
-        "Authorization": "Bearer <auth_token>"
-      }
-    }
-  }
-}
-```
-2. **`.codex/config.toml`**（供 `Codex CLI / ChatGPT Desktop` 自动加载）：
-```toml
-[mcp_servers.remote_project]
-url = "http://192.168.1.20:7710/mcp/code/start-a"
-bearer_token_env_var = "DIST_AGENT_TOKEN"
-```
-3. **`AGENTS.md`**（防止模型下意识查本地空目录）：
-```markdown
-# 远端项目锚点提示
-本目录为主控配置锚点，不包含业务源码。
-所有读取代码、搜索符号、查看 Git 状态以及写入少量设计文档的操作，请直接调用已配置的 `remote-project` MCP 工具完成，不要对本地空目录执行文件查找。
-```
+1. **集中只读共享底座（`~/.dist-agent/anchor-shared/`）**：
+   - 存放集中维护的锚点基础 `AGENTS.md` 及托管的只读协作 Skills（如 `dist-orchestrator`、`dist-workflow`），文件权限设 `0444`。主控启动或插件/软件更新时自动刷新共享底座及全部已挂载锚点。
+2. **映射目录权限与隔离可写 `tmp/`**：
+   - 映射目录本身设 `0555`、所有托管配置与链接文件设 `0444`，防止工具或模型在空锚点目录误建源码文件；
+   - 唯独 `~/projects/<rel_path>/tmp/` 设 `0700` 可写，用于暂存当前任务过程文件（建议按 `tmp/<workflow_id>/` 隔离）。
+   - **`tmp/` 自动清理 3 条确定性规则**：① 每当某项任务/流程结案或关闭时，检查该工作区是否还有其他活跃进行中任务，**若无则全量清空整个 `tmp/`**；② 若存在并行任务，仅精准清理已结束任务的 `tmp/<workflow_id>/` 子目录（待最后一个任务结束触发规则 ① 全清）；③ `control` 启动与 Cron 巡检时对无活跃任务关联、修改时间超 24 小时的孤儿临时项自动清理，且面板提供一键「清空 `tmp/`」。
+3. **规则与 Skills 挂载（保留本机扩展位）**：
+   - **`AGENTS.md`**：软链接（`symlink`）指向 `~/.dist-agent/anchor-shared/AGENTS.md`（若平台不支持软链则落只读副本并随底座同步更新）。
+   - **`AGENTS.local.md`**：记录 3 行项目身份（`project_id` / `primary_host` / `远端相对路径`）、远端仓库只读能力索引（如检测到 `openspec/` 与 `.agents/skills/openspec-*` 时，提示“提案与文档由主控经 `dist_openspec` + 代码 MCP 完成，实施/测试/归档命令须经 `dist_dispatch` 派发至工作机执行，禁止在主控本地执行 CLI”），以及底部保留「本机补充」区（不被自动刷新覆盖）。
+   - **`.agents/skills/`**：保持为普通目录，仅将托管的 `dist-*` Skill 作为子目录软链接挂入；允许用户在该目录下放置本机该项目独有 Skill（托管刷新绝不触碰非托管子目录）。**不把依赖远端 CLI 的项目级 Skill（如 `openspec-*`）镜像为主控本地可执行 Skill**，避免模型误在主控空目录跑本地命令。
+4. **多端 MCP 锚点（统一经本机免鉴权反代，不落盘局域网明文 Token）**：
+   - 所有本地 Agent 配置全部指向 `http://<local_api>/local/mcp/code/<project_id>`（`local_api` 默认 `127.0.0.1:7701`，使用实际配置端口）（由 `control` 透明转发至目标工作机 `/mcp/code/<project_id>` 并附加局域网 Bearer Token，彻底免去 Codex 的 `DIST_AGENT_TOKEN` 环境变量依赖，工作机换 IP 亦无需改写锚点）：
+   - **DSH**：由 `dsh-dist-agent` Host 通过 `ctx.mcpManager.register('remote-' + project_id, ...)` 运行时动态挂接（`toolLoading: 'on-demand'`），无需写盘或改 `cordis.patch.yml`；
+   - **Antigravity**：写入 `.agents/plugins/dist-agent-remote/plugin.json` 与 `mcp_config.json`（由 Antigravity 插件发现机制自动加载）；
+   - **Codex CLI / ChatGPT Desktop**：写入 `.codex/config.toml`（仅含 `[mcp_servers.remote_project]\nurl = "http://127.0.0.1:7701/local/mcp/code/<project_id>"\n`）；
+   - **通用兼容**：写入根目录 `.mcp.json`（兼容 Claude Code / Cursor 等读取 `.mcp.json` 的客户端）。
 
 ### 6.4 极简工作机配置 `~/.dist-agent/worker.yaml`（仅 3 行必填）
 不再要求手工维护几十行 `agent_templates` 与 `mcp_upstreams`，也不再存在 `profile` 字段：
@@ -372,15 +389,21 @@ auth_token: "replace-with-strong-lan-token"
 #       idle_timeout_min: 60
 ```
 
+`overrides.agent_templates` 可使用自定义入口别名。可选 `runtime` 字段优先指定 `codex` / `dsh` / `agy` 引擎家族，或 `custom` 保留完全自定义行为；未指定时先按内置入口名，再按 `cmd[0]` 基名识别（忽略大小写与 `.exe`）。别名继承对应只读参数、隔离运行时与 stdin 编码策略；配置 `cmd: []` 可隐藏未配置入口，能力上报不列出且派单明确拒绝。具体模型路由只配置在主机运行文件中，不进入仓库默认值。
+
 **内置默认规则（`internal/defaults/defaults.go`）**：
-- `agent_templates` 默认内置 `codex-cli`、`antigravity-cli`、`dsh` 的标准启动与对应续接模板（当前基线：`codex exec --json` / `codex exec resume`、`agy --print --output-format stream-json` / `--conversation`、`dsh headless --json` / `--session-id`；Codex/DSH 提示词由标准输入传入）；启动时自动通过 `exec.LookPath` 探测本机已安装项并上报至 `host.hello.agents`。
+- `agent_templates` 默认内置 `codex-cli`、`antigravity-cli`、`dsh` 的标准启动与对应续接模板，确保全部非交互模式及参数顺序正确：
+  - `codex-cli`：`codex exec --json --cd {{project_dir}} --sandbox workspace-write -` / 续跑 `codex exec resume --json {{session_id}} -`（只读模式下 `-c sandbox_mode="read-only"` 置於位置参数 `{{session_id}} -` 之前）；
+  - `dsh`：`dsh --profile headless --json --approval-policy never -` / 续跑与只读参数（`--session-id {{session_id}}`、`--permission-mode read-only`）均置于 `-` 之前（`stdin` 传入提示词）；
+  - `antigravity-cli`：`agy --input-format stream-json --output-format stream-json --mode accept-edits`（只读 `--mode plan`），stdin 每行发送 `{"event":"user","message":{"content":"提示词"}}`；读取 `conversation_id` 与 `result.status/response/denied_actions`。`--print` 需要提示词值，不使用 `--print=-` 传长文本；
+  - 启动时自动通过 `exec.LookPath` 探测本机已安装项并上报至 `host.hello.agents`。
 - `mcp_upstreams` 默认内置：
   - `serena`：`["serena", "start-mcp-server", "--project", "{{project_dir}}", "--agent-interface", "tools", "--open-web-dashboard", "false"]`，空闲 30 分钟回收，默认 `deny_tools: ["execute_shell_command", "write_memory", "read_memory", "delete_memory", "edit_memory", "rename_memory", "onboarding", "switch_modes", "activate_project"]`，默认 `write_tools: ["replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "replace_content", "create_text_file", "rename_symbol", "delete_lines", "replace_lines", "insert_at_line"]`。
   - `desktop-commander`：`["npx", "-y", "@wonderwhy-er/desktop-commander"]`，空闲 30 分钟回收，默认 `deny_tools: ["start_process", "interact_with_process", "kill_process", "list_processes", "execute_command"]`，默认 `write_tools: ["write_file", "edit_block", "create_directory", "move_file"]`。
   - `cua`：`["cua-driver", "mcp"]`（桌面模式 `--tray` 下若探测到 `cua-driver` 默认启用）。
 
 ### 6.5 工作机在途临时文件与 `runs/archive/` 自动清理规范
-- 每次收到 `task.dispatch` 时，**先原子写入 `~/.dist-agent/runs/<dispatch_id>.json`（先写 `.tmp` 再 `os.Rename`），再拉起进程**。
+- 每次收到 `task.dispatch` 时，**先原子写入 `~/.dist-agent/runs/<dispatch_id>.json`（先写 `.tmp` 再 `os.Rename`），再拉起进程**。后台任务若要求汇报 Git 结果，创建记录前先计算一次工作树快照 `pre_tree_hash`（启动瞬间的内容编号；执行进程启动时发现缺失则补拍），用于结束时计算本派单的增量改动；快照失败不拒绝派单，留空并回退基线全量比对。
 - 独立执行进程采用同二进制内部 `_run --home ... --id ...` 入口；Linux 优先 `systemd-run --user`、macOS 使用 `launchctl submit`、Windows 使用分离进程。执行进程负责日志、退出码与终态文件，Worker 只观察和转发。无可用 Linux 用户服务时使用新会话分离进程。
 - 同一任务以独占 claim 防重复启动；只有尚未创建 claim 的已接受任务可在恢复时启动。已认领但缺少存活进程和终态证据时保留 `unknown`，不重放。归档保留期内也检查 `dispatch_id`，清理后的旧 ID 不应再次使用。
 - 收到 `control` 的 `task.ack_done` 后，将该文件移入 `~/.dist-agent/runs/archive/`，并**立即同步执行归档清理**（严禁永久保留）：
@@ -388,16 +411,41 @@ auth_token: "replace-with-strong-lan-token"
   - **时间上限**：超过 **7 天** 的归档文件一律删除。
   - 启动 `worker` 时也顺手执行一次清理检查，防止异常退出残留堆积。
 
+- 独立执行进程在读 `output.log` 提取 `session_id` 时采用增量 `offset` 读取（严禁运行期每秒从头重读 8MB）；最终持久化的 `TaskEvent.summary` 限 16 KiB（含截断标记），按 UTF-8 字符边界截断，完整输出继续保留在 `output.log`。要求代理末尾 JSON 的 summary 为字符串；runner 用最小 `unmarshalHook` 兼容 result.json 和末尾 JSON 中的对象/数组 summary，将其紧凑序列化为单行文本，保留 event 等字段，对外 Hook 结构不变；主控 `workflows/` 轻量 JSON 台账记录每个流程任务的级别（`L1/L2/L3`）、多轮调级历史与阶段状态，结案归档受同一「最多 30 条 + 最长 7 天」裁剪策略约束。
+
+### 6.6 流程台账 `~/.dist-agent/workflows/`（L1/L2/L3 轻量 JSON）
+- `dist_workflow(init)` 只接受已登记的跨机项目，未登记或 `primary_host == "control-local"` 时拒绝并列出可用项目，避免纯本地工作区建出游离流程；`advance` / `reclassify` / `close` 不受此限。
+- 每条流程记录 `session_id`（首建会话）与 `session_ids`（参与过流程的全部会话，按首次出现顺序去重）；其他会话 `advance` / `reclassify` 时自动追加，使跨会话接力的工作在「当前」视图仍能匹配到该流程。`reclassify` 传入非空 `title` 时更新流程目标名称。
+- `current_stage` 的选择：`advance` 到 `in_progress` / `waiting_user` 的阶段直接成为当前阶段；其余情况依次回退到第一个 `in_progress`、`waiting_user`、`pending` 阶段，避免遗留的待确认阶段掩盖进行中的阶段。
+- 结案归档与 `runs/archive/` 同周期裁剪（最多 30 条、最长 7 天），不引入数据库。
+
 ## 7. `dsh-dist-agent` 插件详细设计（对齐 DeepSeek Harness 真实机制）
 
-基于 DeepSeek Harness（`deepseek-ai/deepseek-harness`）的 Cordis 插件与子代理架构，`dsh-dist-agent` 保持极薄（约 5% 代码量），具体落位如下：
+基于 DeepSeek Harness（`deepseek-ai/deepseek-harness`）的 Cordis 插件与子代理架构，`dsh-dist-agent` 保持极薄胶水层（核心调度与控制状态机留在 Go 二进制中），具体落位如下：
 
-### 7.1 主控统筹会话：不新建独立 Agent Preset
+### 7.1 主控统筹会话、工作区接管与运行时 MCP
 - DSH 的 `@deepseek-ai/dsh-agent-preset` 不支持 `extends` 继承，且浏览器端 UI 不能放在 preset 内部。因此**主控统筹会话不 fork 独立预设**，用户继续使用自己习惯的 `standard` 或 `ptc` 预设即可。
-- `dsh-dist-agent` 在 profile bundle 层（`cordis.patch.yml`）直接完成三件事：
+- `dsh-dist-agent` 在 profile bundle 层（`cordis.patch.yml`）完成四件事：
   1. 启动/保活本机 `dist-agent control`（监听 `127.0.0.1:7701`）；
-  2. 注册面向主代理的跨主机调度工具：`dist_hosts`、`dist_dispatch`、`dist_status`、`dist_cancel`、`dist_mcp_readonly`、`dist_freeze`、`dist_commit`；
-  3. 挂载侧边栏面板 UI，并通过 `AGENTS.md` / Skill 注入统筹协作纪律。
+  2. 注册面向主代理的跨主机调度与流程工具：`dist_hosts`、`dist_git_status`（只读查询远端项目 Git 状态）、`dist_dispatch`（可选 `title` 为面向用户的简短中文任务标题）、`dist_wait`、`dist_status`（支持 `dispatch_id` 精确过滤，自动过滤 `null`/`undefined`/空串参数，仅返回 `tasks/workflows/candidates/hosts`，主机摘要包含 `instance_id`；模型任务视图去掉 `request.payload.prompt` 原文，非空时保留 `prompt_chars`，Remote UI 保持原始内容）、`dist_logs`、`dist_cancel`、`dist_mcp_readonly`、`dist_freeze`、`dist_verify`、`dist_diff`、`dist_commit`、`dist_workflow`（记录 L1/L2/L3 评估、阶段推进与多轮动态调级）；所有工具字段提供中文说明、合法枚举和无条件必填约束，按 action/mode 才必填的字段仅在说明中明确条件；`dist_hosts`、`dist_git_status`、`dist_status`、`dist_wait`、`dist_logs`、`dist_diff` 为并发安全工具；
+  3. 挂载基于 `ctx.mcpManager` 的按项目动态代码 MCP（`remote-<project_id>`，指向 `http://127.0.0.1:7701/local/mcp/code/<project_id>`，`toolLoading: 'on-demand'`），并在 `agent/created` 时按会话 `cwd` 触发 `ctx.tools.restrict()`，确保每个跨机工作区会话仅暴露其归属项目的远端代码 MCP；未映射本地目录或缺少 `cwd` 的会话隐藏并拒绝全部远端代码工具。Host 在主机由非在线恢复在线/忙碌或在线构建指纹或 `instance_id` 变化时，重启对应已注册的 MCP 连接；新注册或已移除的条目不重复重启；
+  4. 禁用 `dsh-host-directory-picker-auto`、插入纯 Host `@deepseek-ai/dsh-host-directory-picker-browse`，在 Client 端接管 `directoryFlow` 三个槽位（`sidebar.workspaces.directoryFlow`、`conversation.hero.workspace.directoryFlow`、`workspace.picker.directoryFlow`），使左侧工作区 `headerActions` 原生 **`+`** 按钮直接弹出 **「本地目录 ｜ 跨机工作区」双 Tab 选择器**；选定跨机项目后调用 `POST /local/workspace/attach` 生成只读本地锚点，并由 Host 调用 `ctx.workspaceRegistry.create(anchorDir, title)` 注册为 DSH 标准工作区。
+
+**跨机工作区隔离**：只有会话 `cwd` 落在已挂载跨机项目锚点内（项目已登记，且 `primary_host` 存在并非 `control-local`）的会话才获得跨机协作能力；纯本地目录、未映射目录、缺少 `cwd` 的会话以及由主控本机执行的项目一律按普通会话处理。隔离由三处共同保证：
+
+- **提示词按会话注入**：`dist-agent-workflow` 上下文只在 `agent/created`（以及工具列表变化、项目映射刷新）时，为跨机项目会话经 `agent.ctx` 注册到该 agent 的作用域；工作区归属变为非跨机时立即注销。非跨机会话收不到跨机协作提示与本机统筹补充。
+- **工具可见性与执行拦截**：非跨机会话的 `tools.restrict()` deny 列表包含全部 `dist_*`、`cua_ignite` 与 `mcp__remote-*`；执行期 `tools.guard` 无条件拦截 `dist_*` 与 `cua_ignite`，返回「dist_* 与跨机协作工具仅在已挂载的跨机工作区内可用」。`restrict` 只接受已登记的全局工具名，懒注册的 `cua_ignite` 在 `tools/change` 后补入 deny，在此之前由 guard 兜底。
+- **控制面校验**：`POST /local/workflow`（`init`）、`/local/freeze`、`/local/verify`、`/local/commit`、`/local/diff` 与 `/local/git-status` 只接受已登记的跨机项目，未登记或 `primary_host == "control-local"` 时明确拒绝，纯本地项目无法建出游离流程，也不会对本地代码定格或提交。
+
+DSH Host 的 `dist-agent-workflow` 每次同步装配提示词时热读取可选 `<dist-agent-home>/orchestrator.local.md`；数据目录按插件 `home`、`DIST_AGENT_HOME`、默认 `~/.dist-agent` 的优先级定位。不存在、空白或读取失败时忽略；非空内容附加为本机统筹补充，正文最多 16 KiB，按 UTF-8 字符边界截断并注明。文件仅存本机，不入仓；编辑后下一轮生效，无需重启或重新打包。
+
+只读检索源码、看目录或读文件优先使用所属项目代码 MCP；简单问答不直接派发后台 CLI。查找项目内样本、数据或产物文件（含 `data/`、`tmp/` 等 Git 忽略目录）时，先用代码 MCP `list_dir(".")` 核对顶层目录，调用 `find_file` 必须显式传 `skip_ignored_files: false`（Serena 的 `find_file` 默认 `false`，而 `search_for_pattern` 默认 `true`，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。需核对运行时输出（如解析原因码、算法指标）且工作机沙箱禁止监听端口时，直接派发工作机只读任务运行离线脚本或定向测试获取完整结构化输出，不得要求用户手工从前端界面「详细信息」抄录。严禁通过 `dist_dispatch` + `dist_logs`（如 `git archive | base64` 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本；需要运行代码就在工作机上派单运行。开工前查询远端 `HEAD`、分支、脏文件、未跟踪文件与最近提交一律使用只读工具 `dist_git_status`（`POST /local/git-status`），严禁为此派发一次性 CLI 代理。派单填写简明中文 `title`；派发到非 `primary_host` 之前先确认该主机存在目标项目目录。等待后台或桌面任务优先用 `dist_wait`：预计 2 分钟内完成的短任务最多调用 1–2 次；超过 2 分钟的长耗时任务在 `dist_dispatch` 成功并用 `dist_workflow` 记录后，可直接告知用户「已派发在途」并结束本轮回复，由任务事件回调自动唤醒续接，禁止用相同参数连续循环调用 `dist_wait`（会触发宿主防死循环提醒）。严禁用 `bash: sleep` 或 `wait_agent` 当 sleep 循环，未确认卡死前不提前取消。
+
+- **阻塞等待**：`GET /local/wait?dispatch_id=...&timeout_sec=...` 与并发安全工具 `dist_wait` 默认等待 120 秒，上限 150 秒；非整数超时报 400，非正数使用默认。仅在任务 running 时通过 Control 的单一 `waitCh` 广播通道等待，任务结束、失联、暂停或需输入立即返回状态及 task；客户端取消结束请求。总计时器不因广播重置，仍运行的超时返回 `timed_out: true`，并尽力附加最多 4096 字节 output.log 尾部；日志失败不阻断状态返回。仅模型工具裁剪 prompt，UI 原始数据不变。模型工具 `dist_wait` 在任务仍为 `running` 时于返回中附带 `hint`，提示长耗时任务直接结束本轮、等待自动回调，勿用相同参数循环调用；终态与待输入、暂停结果不带 `hint`，其 `timeout_sec` 说明同样引导长任务收尾等待回调。
+
+- **任务事件回调（自动唤醒）**：Control 用内存有界环形队列（最近 200 条）记录任务状态迁移事件：仅在实时运行变更（`host.hello` 历史回填不产生事件）且任务进入 `completed` / `failed` / `cancelled` / `waiting_input` / `paused` 时追加，同一 `(dispatch_id, state)` 只产生一次；事件字段为 `seq`、`dispatch_id`、`owner_session_id`、`project_id`、`workflow_id`、`title`、`phase`、`role`、`state`、`event`、截断到 2 KiB 的 `summary`、`new_tree_hash`、`session_id`、`needs_input_reason`、`error_category`、`out_of_scope_count` 与 `updated_at`。`GET /local/events` 不带 `since`（或 `since=-1`）时立即返回 `{ latest_seq, events: [] }`，供插件启动时同步水位，避免重放历史任务；带 `since` 时长轮询，直到出现 `seq > since` 的事件、`timeout_sec`（默认 25 秒，上限 30 秒）到期或请求取消，`since` 超前于最新序号（如 control 重启后序号回退）时立即返回。插件在后台循环长轮询：启动先同步水位，失败按 2 秒起倍增、上限 15 秒退避，不阻塞插件启动。拉到的事件先按 `owner_session_id` 缓冲（同一 `dispatch_id` 按 `seq` 保留最新），经 300 毫秒去抖收拢同一时刻到达的一批终态；若该会话有在途的 `dist_wait`，或存活 agent 处于运行态，则等本轮结束（`agent.whenIdle()`，与插件停用信号竞态，不设硬截断；无 `whenIdle` 时每 500 毫秒复查、最长 60 秒）再判定，以免模型已在当前轮内消费该任务结果后又被多唤醒一轮。判定依据是消费确认：`dist_wait` 返回、`dist_status` 读到本会话任务进入回调态、`dist_cancel` 取消成功，都会登记 `会话:派单:状态`（取消登记通配 `会话:派单:*`），已登记的事件直接跳过、零唤醒；其余事件再经 `(dispatch_id, state)` 去重。剩余 1 条时投递单条通知，2 条及以上合并为一条批量通知（逐项列出 `dispatch_id`、`title`、`role/phase`、`state`、`agent_session_id`、`out_of_scope_count` 与截断摘要），同一会话只唤醒一次；随后经 `sessionController.resolveAgent` 取得或激活原统筹会话的 agent，用 `agent.followup()` 投递一条 user 角色的自动通知（`source.kind` 为 `dist-agent`、`form` 为 `notice`，正文声明并非用户输入，列出事件事实并提示先 `dist_status` 核对、按需 `dist_logs`，再决定 `resume` / `dist_freeze` / 继续推进 `dist_workflow`），随后 `sessions.flush()` 持久化。agent 空闲时立即开新一轮，运行中则在回合边界接续；会话已删除或无权恢复时仅记录告警，不影响其他事件与插件功能。
+
+- **日志查询**：Worker `GET /logs/{dispatch_id}` 可选 `tail_bytes`，正整数最多 1 MiB，省略或非正数仍完整读取；取尾部时跳过被窗口切开的 UTF-8 前导续字节，并返回 `X-Log-Total-Bytes` / `X-Log-Truncated`。Control `GET /local/logs` 默认及最大取尾部 1 MiB，返回 `text/truncated/total_bytes`；模型工具 `dist_logs` 默认 32 KiB，可显式调整至上限。面板 Remote 接口保持完整状态 JSON 和较大日志的默认读取方式。常规结论可先看 task event.summary；runner.log 只在回退启动器路径有相应输出时可用，result.json 只由显式写入结果文件的任务生成，缺失返回对应的友好说明，不应盲查。
 
 ### 7.2 CUA 点火子代理（`cua-igniter`）：精简 Preset + 独立委派工具
 - `cua-igniter` 需要调用视觉模型看截图并操作 `/mcp/cua`，采用 DSH 原生进程内子代理路径：
@@ -405,34 +453,44 @@ auth_token: "replace-with-strong-lan-token"
   2. 在 `cordis.patch.yml` 中挂载 `@deepseek-ai/dsh-tool-subagent`（`provider: spawn`，`toolName: cua_ignite`，`agentPreset: dist-cua-igniter`，`maxDepth: 1`）。
 - 已知约束：DSH 当前未提供「隐藏预设」字段，`dist-cua-igniter` 会在新建对话选择器末尾可见，在 `description` 中注明「由 `dsh-dist-agent` 自动调用（桌面点火专用）」。
 
-### 7.3 右侧栏与会话标签页 UI（任务/主会话维度 vs. 全局维度）
+### 7.3 右侧栏与会话标签页 UI（当前 / 总览 / 设置）
 
-2026-12-07 用户明确：入口参考 `dsh-context`，放在右侧栏及会话顶部标签页，不占左侧导航底部。Client 注册 `conversation.view` 与 `sidebarRightTabs`，正文/标题分别使用 `sidebar.right.pane.tab` / `.title`；会话身份由宿主 slot 的 `sessionId` 提供。同一视图适配两种位置，右侧标签隐藏时停止轮询。
+面板入口放在右侧栏及会话顶部标签页，不占左侧导航底部。Client 注册 `conversation.view` 与 `sidebarRightTabs`，正文/标题分别使用 `sidebar.right.pane.tab` / `.title`；会话身份由宿主 slot 的 `sessionId` 提供。同一视图适配两种位置，右侧标签隐藏时停止轮询。
 
-面板左上角展示 `assets/logo.svg` 与连接状态，使用宿主主题 token 和 locale，严格拆分为上下两区：
+面板左上角展示 `assets/logo.svg` 与连接状态，严格采用宿主 `--dsw-alias-*` 语义色与表面层级 Token 及 locale。渲染分为两层：`views.js` 只含纯展示组件（`PanelHeader`、`MainTabBar`、`WorkspaceContextBar`、`WorkflowCard`、`TaskCard`、`LogDrawer`、`OverviewTaskTreeSection`、`OverviewHostsSection`、`OverviewAssetsSection`、`SettingsView`），`client.js` 负责状态、轮询、Remote 调用、弹窗与日志抽屉的接线。布局按容器查询自适应：面板宽度 ≥ 640px 时任务卡双栏，≤ 440px 时收紧内边距、单列排布键值栅格。范围切换收口为顶部三个主 Tab，不再提供手动 Scope 切换或项目下拉：
 
-1. **上区：当前项目 / 当前主会话维度**
-   - **在途任务卡片列表**：展示归属当前会话/项目的 `dispatch_id`、目标主机（`display_name`）、执行模式（`background` / `desktop`）、实时状态徽章（7 种状态）、越界告警红标（`out_of_scope_warning`）及快捷「查看日志 / 取消」按钮。
-   - **项目审查只读开关（`mcp.set_readonly`）**：一键切换当前项目在 MCP 网关层的写工具门控（用于独立技术审查期，防止任何助手误写代码）。
-   - **待验定格状态条**：只读展示当前项目的 `candidate_tree_hash`（内容编号短哈希）与 `baseline_commit`；复验与验收提交动作由统筹对话按流程纪律确认后调用 `dist_freeze` / `dist_commit` 完成，不在侧边栏放置易误触的一键提交按钮。
-2. **下区：全局维度（跨会话共享）**
-   - **主机状态总览**：列出所有已注册主机（`display_name` + `host_id`）、在线/忙碌/失联/离线状态、剩余磁盘、`desktop_paused` 人工接管状态，以及版本不一致软告警徽章。
-   - **全局运维快捷动作**：「触发全局规则同步（`POST /local/sync`）」、「检查/触发统一升级（`POST /local/upgrade`）」。
+1. **`当前`（聚焦当前会话；新会话自动回退当前工作区）**：
+    - **智能默认范围**：当前会话已有流程或派单记录时展示「当前会话」范围；新会话尚无活动且能按会话 `cwd` 定位所属跨机工作区时，自动展示该工作区的任务、流程与项目上下文并给出自动回退提示横幅，待本会话产生首个流程/派单后回到会话范围。流程归属同时匹配首发会话 `session_id`、归属会话 `owner_session_id` 与接力会话列表 `session_ids`；任务始终按派单时的 `request.owner_session_id` 过滤。
+    - **Tab 角标**：仅在有运行中任务（「运行中 N」）或含待确认阶段的流程（「待确认 N」，运行中优先）时点亮。
+    - **工作区上下文条**（会话范围与工作区范围下均展示当前会话所属的工作区，不随会话产生派单而消失；全局视角不展示）：归属项目、主工作机显示名、家目录相对路径（`~/projects/<rel_path>`）、**项目审查只读开关（`mcp.set_readonly`）**、**待验定格条**（`baseline_commit` 与 `tree_hash` 短哈希 + 复制）、一键清空 `tmp/`，以及统一的 `Skills (N)` / `MCP (N)` / `AGENTS (N)` 资产入口（点击直接打开资产弹窗的对应 Tab）。不展示 OpenSpec 数量、MCP 后端名等零散标签。
+    - **流程进度卡**：任务级别胶囊（`L1 / L2 / L3`）、多轮动态调级记录（如 `L1 → L2` 及理由）、与 `workflow.md` 对齐的阶段进度条；卡片聚焦 `current_stage`（进行中阶段优先于待确认阶段），主体突出当前阶段与一句话进展或待拍板事项。
+    - **任务卡片**：标题取派单 `title`，缺省时由关联流程标题与阶段/角色组合，再退回事件摘要的首个非探针行；展示发起会话、目标主机（`display_name`）、执行入口（`agent_name`）、发起时间与耗时（起止时间见日志头部）、实时状态胶囊（7 种语义状态）、会话方式标签（`新建` / `续接 #会话短哈希` / `独立 #会话短哈希`）、关联流程、`dispatch_id`、失败类别、摘要预览、越界告警展开清单（`out_of_scope_files`）及快捷操作（支持 `output.log / runner.log` 切换的日志抽屉、复制编号、取消）。
+2. **`总览`（全局视角，跨会话共享）**：
+    - **任务树**：按 `工作区 → 会话 → 任务` 三级展示全部任务并标注关联流程（会话短标识去掉固定的 `session-` 前缀后取 8 位，完整编号见悬停提示）；Tab 角标只反映告警，按 失联主机 > 可升级主机 > 运行中任务 的优先级取其一（如「1 失联」），不展示静态主机数量。
+    - **主机与升级**：顶部发布概览展示主控 `version + #binary_hash` 与各平台发布包就绪度；每台主机卡片显式展示 `daemon_version + #binary_hash`、版本状态徽章（最新 / 可升级 / 缺发布包 / 版本不一致软告警）、磁盘、`agents` 列表、`desktop_paused` 及单机同步/升级入口；「统一升级…」打开**逐机版本对比与勾选确认弹窗**（取代原生 `confirm`）。「添加主机」向导填写 `host_id`、显示名与同步分组，按所选平台（`linux-amd64` / `darwin-arm64` / `darwin-amd64` / `windows-amd64.exe`）提供安装命令（脱敏 / 含 Token）、`worker.yaml` 预览与安装包直接下载链接（经 DSH 宿主鉴权路由 `/api/dist-agent/releases/<platform>`，发布包未就绪时给出提示）。
+    - **资产**：主控集中只读共享底座（`AGENTS.md`、托管 `dist-*` Skills、各端 MCP 挂载健康度）与下发至工作机的 `dev` / `walkthrough` 同步包状态的统一入口，可跳转到 `Skills` / `MCP` / `AGENTS` 只读预览弹窗。
+3. **`设置`（基础配置与全局维护）**：Cron 定时同步（快捷预设 `0 9,21 * * *` / `0 9 * * *` / 关闭 + 自定义 5 段 Cron 实时校验与下次检查时间预览）、默认主工作机与默认代码 MCP 后端（经 `/local/settings` 持久化至 `control.yaml`）、刷新全部映射、全量同步与清理无活跃任务的 `tmp/`。跨机工作区的添加与单项目管理收口在左侧工作区列表原生 `+`（见 7.1），设置 Tab 不再重复维护工作区大列表。
 
 ## 8. MCP 网关转发器详细规则（`internal/worker/mcp_proxy.go`）
 
-`worker` 的 HTTP 服务器直接承载 **Streamable HTTP MCP**，内部将请求转发给本地 `stdio` 上游子进程，必须严格遵守以下 5 条实现规则：
+`worker` 的 HTTP 服务器直接承载 **Streamable HTTP MCP**，内部将请求转发给本地 `stdio` 上游子进程，必须严格遵守以下实现规则：
 
-0. **MCP 会话**：实现初始化、`notifications/initialized`、`Mcp-Session-Id`、JSON POST、GET SSE 通知和 DELETE 关闭；上游 stdio 请求通过独立 ID 映射复用。仅声明工具能力，不假装提供未实现的 resources/prompts。上游退出后旧会话返回重新初始化提示，未完成调用不静默重试。
-1. **按需拉起与空闲回收**：首个命中 `/mcp/code/{project_id}` 的请求触发拉起对应项目的上游 MCP 子进程（工作目录锁定在 `~/projects/<rel_path>`）；记录 `last_active_at`，超过 `idle_timeout_min` 无请求且没有在途调用时关闭上游并回收会话。
+0. **MCP 会话**：实现初始化、`notifications/initialized`、`Mcp-Session-Id`、JSON POST、GET SSE 通知和 DELETE 关闭；上游 stdio 请求通过独立 ID 映射复用。仅声明工具能力，不假装提供未实现的 resources/prompts。会话保存初始化参数；上游被回收或退出时保留 HTTP 会话，下一次 `ping/tools/list/tools/call` 在发送前透明重建上游并初始化，预算 90 秒，同一端点并发恢复共用一个上游。初始化失败即停止并删除失败进程；已发送的失败调用不重放。
+1. **按需拉起与空闲回收**：首个命中 `/mcp/code/{project_id}` 的请求触发拉起对应项目的上游 MCP 子进程（工作目录锁定在 `~/projects/<rel_path>`）；记录 `last_active_at`，超过 `idle_timeout_min` 无请求且没有在途调用时关闭上游并清空相关会话的进程引用，保留会话 ID。SSE 事件与 keepalive 刷新会话活动时间；会话自身超过 24 小时无活动才淘汰。淘汰、DELETE 和网关关闭统一关闭会话 `done`，立即结束其 SSE。
 2. **`tools/list` 过滤**：代码 MCP 仅放行内置/覆盖配置明确列出的 `read_tools` 与 `write_tools`，始终剔除 `deny_tools`；只读时仅放行 `read_tools`，新增未知工具不会自动获得写权限。
 3. **`tools/call` 门控**：
    - 若调用的工具未被上述清单允许，或当前 `read_only == true` 且不属于 `read_tools`，直接返回标准 JSON-RPC 错误（`code: -32001, message: "tool blocked by dist-agent gateway policy"`），绝不转发给上游。
    - 针对 `/mcp/cua?dispatch_id=<id>`：MCP 初始化绑定桌面任务；额外检查**本机桌面互斥锁**与 **`desktop_paused`（托盘人工接管开关）**；若 `desktop_paused == true`，立即返回 `code: -32002, message: "PAUSED_BY_HUMAN"`。
-4. **严禁静默重试 & 原样透传错误码**：任何上游 MCP 调用失败均原样透传 JSON-RPC 错误码和 `data`，绝不在代理层自动重试。
+4. **严禁静默重试 & 原样透传错误码**：已发送的上游 MCP 调用失败原样透传 JSON-RPC 错误码和 `data`，不在代理层自动重试。仅 Control 的 CUA `RemoteMCP` 在已有会话明确收到 HTTP 404 时，清除会话并重新 `initialize` / `notifications/initialized` 后重试当前 RPC 一次；网络错误、HTTP 5xx、RPC 业务错误和第二次 404 均直接返回。
 5. **`/mcp/cua` 附加剪贴板工具**：在 `/mcp/cua` 端点中，由 `worker` 本地直接注入两个虚拟 MCP 工具（不转发给 `cua-driver`），直接调用 `mygo` 的 `Clipboard` 实现：
    - `dist_set_clipboard(text: string)`：将长 Prompt 写入目标机系统剪贴板
    - `dist_get_clipboard() -> string`：读取目标机剪贴板内容（用于无 Hook 场景回收回复）
+6. **受控规划 CLI 虚拟工具白名单（禁止开放任意 Shell）**：
+   - 当项目目录存在 `openspec/` 时，`/mcp/code/{project_id}` 额外注入虚拟工具 `dist_openspec`（纳入 `ReadTools` / `WriteTools` 权限体系），使主控 Agent 可直接担任 OpenSpec 方案设计者撰写并校验提案/设计/任务文档；
+   - 底层仅通过固定参数数组 `exec.Command("openspec", ...)` 调用受控子命令（绝不经过 `/bin/sh` 解释，工作目录锁定在 `project_dir`）：
+     - **只读子命令**（在 `read_only == true` 时仍放行）：`context`、`schemas`、`list`、`show`、`status`、`instructions`、`validate`。允许 `--json/--strict/--specs/--changes/--all/--archived`，以及带值的 `--change/--schema/--type`；`--sort` 仅 `recent/name`，`--report` 仅 `full/findings`；
+     - **写子命令**（受 `read_only == true` 门控拦截返回 `-32001`）：`new change <kebab-name>`，之后仅可追加 `--schema <kebab-name>` 与 `--json`；
+     - 其他子命令（如 `archive`）或含路径穿越的参数直接拒绝；代码实施与 `openspec apply/archive` 仍经 `dist_dispatch` 派发至 `worker` 本地执行。
 
 ## 9. 桌面端 CUA 点火 + Hook 回调闭环
 
@@ -453,7 +511,7 @@ curl -s -X POST "http://127.0.0.1:7710/internal/hook" \
   -d "{\"dispatch_id\":\"$DIST_DISPATCH_ID\",\"event\":\"completed\",\"summary\":\"...\",\"result_file\":\"/path/to/result.md\"}"
 ```
 
-6. `worker` 校验 `RemoteAddr` 为环回地址和任务编号，更新 `runs/<dispatch_id>.json`，立即推送 `task.event`；仅终态释放桌面锁，`needs_input` / `paused` 保留锁。同终态重复回调幂等，冲突/迟到回调拒绝。
+6. 对于不能自行回调的纯聊天桌面应用，回收方只有明确确认最终回复后才可用 `dist_cua_report(event: completed)` 正式收尾并释放桌面锁；started 仍在点火后立即报告。`worker` 校验 `RemoteAddr` 为环回地址和任务编号，更新 `runs/<dispatch_id>.json`，立即推送 `task.event`；仅终态释放桌面锁，`needs_input` / `paused` 保留锁。Hook 摘要与后台摘要统一限制 16 KiB，按 UTF-8 安全截断，output.log 保留完整文本。同终态重复回调幂等，冲突/迟到回调拒绝。
 7. **无 Hook 桌面端兜底**：若 `payload.completion_mode == "file_sentinel"`，点火 Prompt 末尾自动附加指令要求桌面端完成后将同样的结果 JSON 写入 `~/.dist-agent/runs/<dispatch_id>.done`，由 `worker` 用极低开销的 `os.Stat` 轮询（每 3 秒查一次本地文件，零模型 Token 消耗）感知完成并回推。
 
 ## 10. 内容编号定格与越界文件核对（`internal/worker/git_freeze.go`）
@@ -486,28 +544,34 @@ curl -s -X POST "http://127.0.0.1:7710/internal/hook" \
    git reset --mixed HEAD
    git update-ref -d "refs/dist-agent/candidates/${TASK_ID}"
    ```
-5. **零成本越界文件核对**：任务结束时对 `baseline_commit` 与本次树运行 `git diff --no-renames --name-only -z`，得到完整变更路径列表 `changed_files`（包含新文件、删除和改名前后路径）；`control` 使用 `doublestar.Match` 逐条匹配 `allowed_write_paths`，若存在任何未匹配路径，将该任务单的 `out_of_scope_warning` 置为 `true` 并把越界文件列表标红展示给统筹与用户。
+5. **零成本越界文件核对**：任务结束时对 `baseline_commit` 与本次树运行 `git diff --no-renames --name-only -z`，得到完整变更路径列表 `changed_files`（包含新文件、删除和改名前后路径）；同时以派单启动瞬间的工作树快照 `pre_tree_hash` 为基准计算本派单增量 `task_changed_files` 并置 `task_changed_files_known`。`control` 判定越界时优先使用 `task_changed_files`（空列表表示本轮零改动，不越界），仅旧版 Worker 未上报时回退 `changed_files`；用 `doublestar.Match` 逐条匹配 `allowed_write_paths`，若存在任何未匹配路径，将该任务单的 `out_of_scope_warning` 置为 `true` 并把越界文件列表标红展示给统筹与用户。
 
-## 11. 全局配置自动同步与轻量统一升级
+## 11. 全局配置同步与零污染运行时加载、轻量统一升级
 
-### 11.1 全局配置自动同步
-- **主控目录结构**：
+### 11.1 `worker` 零污染运行时加载与 3 路同步机制
+- **主控同步源目录结构**：
   - `~/.dist-agent/global-sync/`（供 `sync_bundle: dev` 主机）：包含 `AGENTS.md`、`skills/**`、`global-mcp.yaml`（只写环境变量占位符或局域网 `/mcp/global/...` URL，严禁明文 API Key）。
   - `~/.dist-agent/walkthrough-sync/`（供 `sync_bundle: walkthrough` 走查机）：仅含极简 `AGENTS.md`（如“请始终使用中文回复”），绝不含开发规范与内部 Skills。
-- **同步流转**：`control` 启动或收到 `/local/sync` 时对两个目录分别计算 `sha256` 总哈希并打包 `tar.gz`。`worker` 上线 `host.hello` 携带本地 `sync_hash`，`control` 按 `control.yaml` 中该主机的 `sync_bundle` 比对哈希，不一致或收到 `sync.trigger` 时立即拉取压缩包解压至 `~/.dist-agent/synced/`：
-  - 以 `~/.agents/AGENTS.md` 为规则主入口，保留已有入口软链接；无链接的工具规则文件只添加托管区块，保留原内容。Skills 按文件合并，不覆盖不同内容的非托管 Skill；
-  - 将 `global-mcp.yaml` 的 `mcpServers` 映射以 **`merge` 模式**合并进 Codex TOML、Antigravity JSON 和 DSH MCP client patch（仅新增/更新同名键，保留本机特有 MCP，绝不触碰 `~/projects/` 下的任何文件）。
-
-同步包下载核对 SHA-256，拒绝路径穿越、链接和非约定文件；写入前备份全部受影响文件。同步后发生本机改动时返回冲突并保留现场。走查账户已有非托管规则时拒绝自动改写。
+- **3 种同步触发方式结合**：
+  1. **主控主动推送**：面板或 CLI 调用 `/local/sync` 时下发 `sync.trigger`；
+  2. **`worker` 上线拉取**：`host.hello` 携带本地 `sync_hash`，不一致时立刻触发拉取；
+  3. **Cron 差异定时同步**：`control` 按 `control.yaml.sync_cron`（默认 `"0 9,21 * * *"`，每天 2 次）重新计算源包哈希，**仅当与在线主机上报的 `sync_hash` 存在差异时**下发同步，无差异零开销。
+- **`worker` 落盘与按次零污染注入（不污染工作机原生用户配置）**：
+  - 同步包下载核对 SHA-256，拒绝路径穿越、链接和非约定文件，**仅解包写入 `~/.dist-agent/synced/<bundle>/`**，不覆盖工作机用户原有的 `~/.agents`、`~/.codex`、`~/.gemini`、`~/.dsh` 全局配置，消灭配置冲突与走查剧透风险。
+  - 执行后台任务拉起子进程时，由 `internal/worker/runtime_env.go` 根据主机 `sync_bundle`（`dev` vs `walkthrough`）与 `session_mode`（`new` vs `new_clean`）按次组装运行时隔离环境：
+    - **`dsh`**：动态生成 `~/.dist-agent/runtime/runs/<dispatch_id>/dsh-patch.yml`，通过 `--patch` 配置 `skill-filesystem.customSkillDirs`、全局 `dsh-mcp-client`；`--patch` 是 `dsh` 外层启动器自己的选项（可重复），启动器从第一个应用参数（`--json`、`--permission-mode`、`--approval-policy`、`--add-dir`、`--session-id`、`-` 等）起原样透传其后全部参数，因此运行期 `--patch` 必须插在该位置之前，排在模板自带的启动器参数（`--profile`、`--from-default-profile`、模板级 `--patch`）之后；放在应用参数之后会被内层应用以 `unknown option '--patch'` 拒绝。`worker` 对 `dsh` 家族入口按此规则插入（`codex` / `agy` 等仍把运行期选项插在 stdin 标记或会话位置参数之前）；`--permission-mode read-only` 属于应用参数，只读任务由模板原地替换其值，不受插入位置影响；同步 `AGENTS.md` 经 `PromptPrefix` 原文加入任务提示词，不作为 persona 模板解析，避免 `{{...}}` 文档示例触发严格插值；`walkthrough` / `new_clean` 根据实际配置树禁用外部插件、MCP 与全局指令/Skill 发现；
+    - **`codex-cli`**：准备隔离 `CODEX_HOME=~/.dist-agent/runtime/codex/<bundle>-<mode>/`，软链接复用工作机原生 `auth.json` 与 `sessions/`（保留登录态与 `resume`），按分组合成独立 `config.toml`、`AGENTS.md` 与 `skills/`，保留原生 `model_catalog_json` 并将其中 `~/` 路径展开为用户目录下的绝对路径（`walkthrough` / `new_clean` 禁用记忆和 Hook、项目指令与自动 Skill 目录提示，不信任项目级配置；仅注入走查组语言偏好）；
+    - **`antigravity-cli`**：通过 `--settings <runtime.json>` 注入有效的 `agentMode` / `permissions` 设置，规则作为当前提示词前缀传入。当前 CLI 的 `--settings` 不支持 `hooks`、MCP 或自定义配置根；遇到 `new_clean` / `walkthrough` 或同步包包含需注入的 MCP/Skills 时明确拒绝派单，不能声称已隔离。需要这些能力的任务使用支持隔离的入口，Antigravity 的完整零污染装配仍受 CLI 能力限制；
+    - **`desktop` 模式**：桌面 GUI 为提前打开的常驻进程，无法在派单时替换进程环境变量，由 `ignition_prompt` 显式注入任务约束与 `new_clean` 要求，不自动改写桌面客户端全局配置文件。
 
 ### 11.2 轻量统一升级（`internal/worker/upgrade.go`）
-1. 主控本地打包三端二进制至 `~/.dist-agent/releases/`（`linux-amd64`、`darwin-arm64`、`windows-amd64.exe`）并生成 `SHA-256`。
-2. 用户执行 `dist-agent upgrade --all`（或 `--host <id>`），`control` 下发 `upgrade.trigger`。
+1. 主控本地打包三端二进制至 `~/.dist-agent/releases/`（`linux-amd64`、`darwin-arm64`、`windows-amd64.exe`）并生成 `SHA-256`，`/local/state` 暴露 `release` 各平台就绪状态与 `binary_hash`。
+2. 用户执行 `dist-agent upgrade --all`（或 `--host <id>`）或通过面板升级预览弹窗勾选主机后，`control` 下发 `upgrade.trigger`；全量远端升级跳过 `control-local`，显式指定它时提示随主控进程升级，不调用其远端下载接口。工作机基于自身 `control_ws_url` 派生下载地址（兼容域名/mDNS）。
 3. `worker` 标记 `draining = true`，拒接新单；所有后台任务已由独立执行进程托管，桌面任务通过落盘事实恢复。
 4. 下载新版二进制至同目录临时文件 `dist-agent.new`，校验 `SHA-256` 匹配，并运行候选二进制 `version` 核对版本/协议：
    - **Linux / macOS**：`os.Chmod(0755)` → `os.Rename("dist-agent.new", exePath)` → 关闭监听器并退出（由 `systemd` / `launchd` 或 DSH 插件保活拉起新版）。
-   - **Windows**：`os.Rename(exePath, exePath+".old")` → `os.Rename("dist-agent.new", exePath)` → 关闭旧监听器 → 拉起新进程 `exec.Command(exePath, os.Args[1:]...).Start()` → 退出；新版启动时若发现 `exePath+".old"` 自动删除。
-5. 新版上线后发 `host.hello` 自动完成对账；`cua-driver` 独立维护，不参与此升级流程。
+   - **Windows**：先尝试 `os.Remove(exePath+".old")` 清理残留（仍被占锁再明确报错）→ `os.Rename(exePath, exePath+".old")` → `os.Rename("dist-agent.new", exePath)` → 关闭旧监听器 → 拉起新进程 `exec.Command(exePath, os.Args[1:]...).Start()` → 退出；新版启动时若发现 `exePath+".old"` 自动删除。
+5. 新版上线后发 `host.hello`（携带新 `binary_hash`）自动完成对账；`cua-driver` 独立维护，不参与此升级流程。
 
 ## 12. 桌面托盘与三端常驻模板
 
@@ -552,24 +616,10 @@ curl -s -X POST "http://127.0.0.1:7710/internal/hook" \
 3. **MCP 网关与锚点验收**：主控 `Codex CLI` 与 `Antigravity App` 打开锚点目录 `~/projects/start-a`，成功通过 `/mcp/code/start-a` 检索远端代码；尝试调用被禁的 shell 工具被网关拦截；`control` 下发 `mcp.set_readonly=true` 后，写文档工具立刻被拦截。
 4. **CUA 点火 + 免鉴权本机 Hook 回收 + 托盘避让验收**：主控 `cua_ignite` 子智能体经 `/mcp/cua` 成功向桌面端粘贴发送任务并立即释放；桌面端执行完毕触发 `127.0.0.1:7710/internal/hook` 回调，`control` 实时收到 `completed`；在工作机托盘点击“人工接管/暂停”后，再次调 `/mcp/cua` 立即收到 `PAUSED_BY_HUMAN`。
 5. **内容编号与越界核对验收**：代码修改后执行冻结，确认 `git log` 无新增 commit；悄悄修改一个文件后触发复验，确认被树哈希漂移检查拦截；改动 `allowed_write_paths` 之外的文件触发 `out_of_scope_warning: true`；最终验收后通过 `commit-tree` 生成正式提交并清理私有 ref。
-6. **全局同步、版本软告警与统一升级验收**：修改主控 `global-sync/AGENTS.md` 并触发同步，确认开发机全局配置自动更新、走查机未收到开发规范；模拟 `worker` 版本号不一致确认不断连且侧边栏正常软告警；从 `control` 触发全网升级，确认 Linux/macOS/Windows 三端均无报错替换重启。
+6. **全局同步、版本软告警与统一升级验收**：修改主控 `global-sync/AGENTS.md` 并触发同步，确认开发机仅更新 `synced/dev/` 并由运行时加载、原生全局配置保持原样，走查机未收到开发规范；模拟 `worker` 版本号不一致确认不断连且侧边栏正常软告警；从 `control` 触发全网升级，确认 Linux/macOS/Windows 三端均无报错替换重启。
 
 
-## 14. 实施与验证记录
-
-首版实现保持 `Version = "dev"`、`ProtocolVersion = 1`、零 CGO 和四个直接 Go 依赖。以下记录只汇总可复用结果；真实主机路径、账号、地址、凭据及原始部署证据不纳入仓库。
-
-- `make test`、`go vet`、`make build-all`：协议事实推导、任务恢复、归档、目录边界、MCP 策略、Git 定格/漂移、同步冲突和跨平台编译通过。
-- `tests/integration.py`：隔离 Worker/Control 真实进程、重复派单、断线对账、分离任务、结果归档、定格/复验和取消验证；`DIST_AGENT_TEST_NATIVE=1` 额外验证 Linux 用户服务。
-- 实机补验：真实 Serena MCP 检索和只读过滤、Linux/Windows 原子升级、DSH 插件热加载、右侧栏/会话标签/中英元数据与主题检查。
-- Linux/macOS 登录自启开关已验证关闭/开启不改变现有任务进程；Windows Startup 快捷方式真实往返通过。PowerShell 查询仅解析标准输出，进度信息不混入 JSON。三端下次登录自动拉起仍待验收。
-- macOS 已验证官方 CuaDriver.app 的签名、辅助功能和录屏授权，以及实际截图/托盘点击。官方签名身份稳定时授权通常保留；本地 ad-hoc 构建更新可能需重新确认系统本地网络授权。静态权限检查不代替实际捕获与输入验收。
-- 原生 GNOME Wayland 需要可用的 WinRects 和相应 portal 能力；扩展 ACTIVE 不等于具体应用的捕获/输入已验收。
-- Windows 便携版：无参数双击 EXE 使用同目录配置和 runtime；缺少配置时显示原生引导，Token 遮蔽，取消不写入，独占创建保护既有配置。中文/空格路径、参数保持、保存/取消、原生控件、图标及文件元数据已验证。完整首次接入与实际桌面点火仍需用户环境验证。
-
-仍待完整验收：真实模型任务及续接、桌面客户端无记忆会话、视觉点火与 Hook 全链路、跨平台异常恢复、完整同步与独立用户走查。实际部署前后须备份，并按第 13 节记录已测和未测项。
-
-## 15. Windows 便携分发与首次配置
+## 14. Windows 便携分发与首次配置
 
 - `make build-windows-tray` 复用锁定的 mygo 构建 CLI，嵌入项目图标、中文产品信息与 manifest；不生成安装器。`assets/logo.png` 为 SVG 的打包导出。
 - 直接双击 `dist-agent.exe` 启动。缺少 `worker.yaml` 时填写主控地址、Token 和预填的主机标识，保存后继续启动；`start-tray.cmd` 仅作可选兼容入口。

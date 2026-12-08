@@ -44,6 +44,14 @@ func TestDesktopControlMCPHookAndReconnect(t *testing.T) {
 		t.Skip("python3 fixture unavailable")
 	}
 	home := t.TempDir()
+	t.Cleanup(func() {
+		_ = filepath.WalkDir(home, func(p string, d os.DirEntry, e error) error {
+			if e == nil && d.IsDir() {
+				_ = os.Chmod(p, 0700)
+			}
+			return nil
+		})
+	})
 	root := filepath.Join(home, "projects")
 	_ = os.MkdirAll(filepath.Join(root, "demo"), 0700)
 	script := filepath.Join(home, "desktop-mcp.py")
@@ -162,23 +170,25 @@ for line in sys.stdin:
 }
 func TestAnchorPreservesOtherConfig(t *testing.T) {
 	home := t.TempDir()
-	s := &Control{Config: defaults.ControlConfig{ProjectsRoot: home, AuthToken: "test-token"}}
+	s := &Control{Home: filepath.Join(home, "daemon"), Config: defaults.ControlConfig{ProjectsRoot: home, AuthToken: "test-token"}}
 	dir := filepath.Join(home, "demo")
 	_ = os.MkdirAll(filepath.Join(dir, ".codex"), 0700)
 	_ = os.WriteFile(filepath.Join(dir, ".codex", "config.toml"), []byte("model = \"user-model\"\n"), 0600)
 	p := defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote", MCPBackend: "serena"}
-	if e := s.Anchor(p, "http://127.0.0.1:7710"); e != nil {
+	if e := s.Anchor(p, nil); e != nil {
 		t.Fatal(e)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, ".codex", "config.toml"))
-	if !bytes.Contains(b, []byte("user-model")) || !bytes.Contains(b, []byte("DIST_AGENT_TOKEN")) {
+	if !bytes.Contains(b, []byte("user-model")) || bytes.Contains(b, []byte("DIST_AGENT_TOKEN")) || !bytes.Contains(b, []byte("127.0.0.1:7701/local/mcp/code/demo")) {
 		t.Fatal(string(b))
 	}
-	if e := s.Anchor(p, "http://127.0.0.1:7711"); e != nil {
+	if e := s.Anchor(p, nil); e != nil {
 		t.Fatal(e)
 	}
+	_ = os.Chmod(dir, 0700)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
 	_ = os.Mkdir(filepath.Join(dir, ".git"), 0700)
-	if e := s.Anchor(p, "http://127.0.0.1:7710"); e == nil {
+	if e := s.Anchor(p, nil); e == nil {
 		t.Fatal("overwrote real working copy")
 	}
 }

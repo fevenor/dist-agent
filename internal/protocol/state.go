@@ -48,7 +48,7 @@ func DeriveTaskState(hostState HostState, f RunFacts, lastEvent string) TaskStat
 	if f.LastHook == "needs_input" || (f.ExitCode != nil && *f.ExitCode == ExitCodeNeedsInput) || lastEvent == "needs_input" {
 		return StateWaitingInput
 	}
-	if f.ProcessAlive || (f.Mode == "desktop" && !f.ResultReady && f.LastHook == "") {
+	if (!f.ResultReady && lastEvent == "accepted") || f.ProcessAlive || (f.Mode == "desktop" && !f.ResultReady && f.LastHook == "") {
 		return StateRunning
 	}
 	return StateUnknown

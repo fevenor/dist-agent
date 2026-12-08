@@ -1,3 +1,13 @@
+# 仅保留 Host 目录浏览能力；冻结 Client 接管 directoryFlow 槽位。
+- id: directory-picker
+  name: "@deepseek-ai/dsh-host-directory-picker-auto"
+  disabled: true
+- insert:
+    - id: dist-directory-picker-browse
+      name: "@deepseek-ai/dsh-host-directory-picker-browse"
+      config:
+        maxEntries: 1000
+
 # dsh-dist-agent profile bundle patch
 # 注意：不为统筹主会话新建/fork Agent Preset，用户继续使用 standard / ptc 等原生预设。
 # 此处仅在 profile 层挂载极薄桥接插件（拉起 dist-agent control、注册 dist_* 工具、挂载侧边栏）

@@ -153,12 +153,27 @@ func (u *upstream) call(ctx context.Context, method string, params json.RawMessa
 func (u *upstream) init(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
 	u.initMu.Lock()
 	defer u.initMu.Unlock()
+	u.mu.Lock()
+	dead := u.dead
+	u.mu.Unlock()
+	if dead {
+		return nil, errors.New("MCP 上游已停止")
+	}
+	// 初始化失败即停止该代进程，其他等待初始化的请求不能复用半成品。
+	defer func() {
+		if !u.initialized {
+			u.stop()
+		}
+	}()
 	if u.initialized {
 		return u.initialize, nil
 	}
 	var request map[string]any
 	if e := json.Unmarshal(params, &request); e != nil {
 		return nil, e
+	}
+	if request == nil {
+		return nil, errors.New("MCP initialize 参数必须为对象")
 	}
 	request["capabilities"] = map[string]any{}
 	b, _ := json.Marshal(request)
@@ -173,10 +188,15 @@ func (u *upstream) init(ctx context.Context, params json.RawMessage) (json.RawMe
 	if e = json.Unmarshal(m.Result, &result); e != nil {
 		return nil, e
 	}
+	if result == nil {
+		return nil, errors.New("MCP initialize 响应必须为对象")
+	}
 	result["capabilities"] = map[string]any{"tools": map[string]any{"listChanged": true}}
 	u.initialize, _ = json.Marshal(result)
+	if e = u.send(RPC{JSONRPC: "2.0", Method: "notifications/initialized"}); e != nil {
+		return nil, e
+	}
 	u.initialized = true
-	_ = u.send(RPC{JSONRPC: "2.0", Method: "notifications/initialized"})
 	return u.initialize, nil
 }
 func (u *upstream) stop() {
@@ -203,7 +223,15 @@ type mcpSession struct {
 	ready                      bool
 	last                       time.Time
 	events                     chan RPC
+	initParams                 json.RawMessage
+	done                       chan struct{}
+	closeOnce                  sync.Once
 }
+
+func (s *mcpSession) close() { s.closeOnce.Do(func() { close(s.done) }) }
+
+const mcpInitTimeout = 90 * time.Second
+
 type Proxy struct {
 	w         *Worker
 	mu        sync.Mutex
@@ -226,7 +254,11 @@ func (p *Proxy) Close() {
 		for _, u := range p.processes {
 			u.stop()
 		}
+		for _, s := range p.sessions {
+			s.close()
+		}
 		p.sessions = map[string]*mcpSession{}
+		p.processes = map[string]*upstream{}
 	})
 }
 func (p *Proxy) Notify(key string) {
@@ -251,37 +283,84 @@ func (p *Proxy) reap() {
 		select {
 		case <-p.stop:
 			return
-		case <-t.C:
-			p.mu.Lock()
-			for key, u := range p.processes {
-				u.mu.Lock()
-				idle := time.Since(u.last)
-				calls := u.calls
-				dead := u.dead
-				u.mu.Unlock()
-				_, _, cfg, e := p.resolve(key)
-				limit := time.Duration(cfg.IdleTimeoutMin) * time.Minute
-				if limit <= 0 {
-					limit = 30 * time.Minute
-				}
-				if dead || (e == nil && calls == 0 && idle > limit) {
-					u.stop()
-					delete(p.processes, key)
-					for id, s := range p.sessions {
-						if s.proc == u {
-							delete(p.sessions, id)
-						}
-					}
-				}
-			}
-			for id, s := range p.sessions {
-				if time.Since(s.last) > 30*time.Minute {
-					delete(p.sessions, id)
-				}
-			}
-			p.mu.Unlock()
+		case now := <-t.C:
+			p.reapIdle(now)
 		}
 	}
+}
+
+func (p *Proxy) reapIdle(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key, u := range p.processes {
+		u.mu.Lock()
+		idle, calls, dead := now.Sub(u.last), u.calls, u.dead
+		u.mu.Unlock()
+		_, _, cfg, err := p.resolve(key)
+		limit := time.Duration(cfg.IdleTimeoutMin) * time.Minute
+		if limit <= 0 {
+			limit = 30 * time.Minute
+		}
+		if dead || (err == nil && calls == 0 && idle > limit) {
+			u.stop()
+			delete(p.processes, key)
+			for _, s := range p.sessions {
+				if s.proc == u {
+					s.proc = nil
+				}
+			}
+		}
+	}
+	for id, s := range p.sessions {
+		if now.Sub(s.last) > 24*time.Hour {
+			delete(p.sessions, id)
+			s.close()
+		}
+	}
+}
+
+func (p *Proxy) touchSession(s *mcpSession) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessions[s.id] == s {
+		s.last = time.Now()
+	}
+}
+
+// 仅在发送当前 RPC 前恢复上游；已发送而失败的调用绝不自动重放。
+func (p *Proxy) sessionProcess(ctx context.Context, s *mcpSession) (*upstream, error) {
+	p.mu.Lock()
+	if p.sessions[s.id] != s {
+		p.mu.Unlock()
+		return nil, errors.New("MCP 会话已关闭")
+	}
+	u := s.proc
+	if u != nil {
+		u.mu.Lock()
+		dead := u.dead
+		u.last = time.Now()
+		u.mu.Unlock()
+		if dead {
+			u = nil
+		}
+	}
+	p.mu.Unlock()
+	if u != nil {
+		return u, nil
+	}
+	initCtx, cancel := context.WithTimeout(ctx, mcpInitTimeout)
+	defer cancel()
+	u, _, err := p.process(initCtx, s.key, s.initParams)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessions[s.id] != s {
+		return nil, errors.New("MCP 会话已关闭")
+	}
+	s.proc = u
+	return u, nil
 }
 func (p *Proxy) resolve(key string) (string, string, defaults.MCPUpstream, error) {
 	kind, id, _ := strings.Cut(key, "/")
@@ -322,10 +401,17 @@ func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage)
 		return nil, nil, e
 	}
 	p.mu.Lock()
+	select {
+	case <-p.stop:
+		p.mu.Unlock()
+		return nil, nil, errors.New("MCP 网关已关闭")
+	default:
+	}
 	u := p.processes[key]
 	if u != nil {
 		u.mu.Lock()
 		dead := u.dead
+		u.last = time.Now()
 		u.mu.Unlock()
 		if dead {
 			u = nil
@@ -346,7 +432,21 @@ func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage)
 		return nil, nil, e
 	}
 	init, e := u.init(ctx, params)
-	return u, init, e
+	if e != nil {
+		u.stop()
+		p.mu.Lock()
+		if p.processes[key] == u {
+			delete(p.processes, key)
+		}
+		for _, s := range p.sessions {
+			if s.proc == u {
+				s.proc = nil
+			}
+		}
+		p.mu.Unlock()
+		return nil, nil, e
+	}
+	return u, init, nil
 }
 func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get("Mcp-Session-Id")
@@ -367,6 +467,7 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 		}
 		p.mu.Lock()
 		delete(p.sessions, id)
+		s.close()
 		p.mu.Unlock()
 		w.WriteHeader(204)
 		return
@@ -398,12 +499,20 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 				return
 			case <-p.stop:
 				return
+			case <-s.done:
+				return
 			case m := <-s.events:
+				p.touchSession(s)
 				b, _ := json.Marshal(m)
-				_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", b)
+				if _, err := fmt.Fprintf(w, "event: message\ndata: %s\n\n", b); err != nil {
+					return
+				}
 				flusher.Flush()
 			case <-tick.C:
-				_, _ = io.WriteString(w, ": keepalive\n\n")
+				p.touchSession(s)
+				if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}
@@ -445,7 +554,7 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 		default:
 			params.ProtocolVersion = "2025-11-25"
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), mcpInitTimeout)
 		defer cancel()
 		u, result, e := p.process(ctx, key, m.Params)
 		if e != nil {
@@ -464,8 +573,16 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 			params.ProtocolVersion = negotiated.ProtocolVersion
 		}
 		sid := protocol.ID()
-		s = &mcpSession{id: sid, key: key, dispatch: r.URL.Query().Get("dispatch_id"), proc: u, version: params.ProtocolVersion, last: time.Now(), events: make(chan RPC, 64)}
+		s = &mcpSession{id: sid, key: key, dispatch: r.URL.Query().Get("dispatch_id"), proc: u, version: params.ProtocolVersion, last: time.Now(), events: make(chan RPC, 64), initParams: append(json.RawMessage(nil), m.Params...), done: make(chan struct{})}
 		p.mu.Lock()
+		select {
+		case <-p.stop:
+			p.mu.Unlock()
+			s.close()
+			http.Error(w, "MCP 网关已关闭", 503)
+			return
+		default:
+		}
 		if len(p.sessions) >= 1024 {
 			p.mu.Unlock()
 			http.Error(w, "too many sessions", 503)
@@ -479,13 +596,6 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 	}
 	if s == nil {
 		http.Error(w, "unknown MCP session; initialize again", 404)
-		return
-	}
-	s.proc.mu.Lock()
-	dead := s.proc.dead
-	s.proc.mu.Unlock()
-	if dead {
-		http.Error(w, "upstream stopped; initialize again", 404)
 		return
 	}
 	if v := r.Header.Get("MCP-Protocol-Version"); v != "" && v != s.version {
@@ -509,10 +619,7 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch m.Method {
-	case "ping":
-		protocol.JSON(w, 200, rpcResult(m.ID, map[string]any{}))
-		return
-	case "tools/list", "tools/call":
+	case "ping", "tools/list", "tools/call":
 	default:
 		protocol.JSON(w, 200, rpcError(m.ID, -32601, "method not supported by dist-agent gateway"))
 		return
@@ -520,6 +627,20 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 	dir, project, cfg, e := p.resolve(key)
 	if e != nil {
 		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+		return
+	}
+	u, e := p.sessionProcess(r.Context(), s)
+	if e != nil {
+		var upstreamErr *RPCError
+		if errors.As(e, &upstreamErr) {
+			protocol.JSON(w, 200, RPC{JSONRPC: "2.0", ID: m.ID, Error: upstreamErr})
+		} else {
+			protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+		}
+		return
+	}
+	if m.Method == "ping" {
+		protocol.JSON(w, 200, rpcResult(m.ID, map[string]any{}))
 		return
 	}
 	if m.Method == "tools/call" {
@@ -545,6 +666,10 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if strings.HasPrefix(key, "code/") && args.Name == "dist_openspec" {
+			protocol.JSON(w, 200, p.openSpec(r.Context(), m.ID, project, dir, cfg, args.Arguments))
+			return
+		}
 		if !p.allowed(key, project, cfg, args.Name) {
 			protocol.JSON(w, 200, rpcError(m.ID, -32001, "tool blocked by dist-agent gateway policy"))
 			return
@@ -556,7 +681,7 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	result, e := s.proc.call(r.Context(), m.Method, m.Params)
+	result, e := u.call(r.Context(), m.Method, m.Params)
 	if e != nil {
 		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
 		return
@@ -570,9 +695,12 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 				filtered := []map[string]any{}
 				for _, tool := range tools {
 					name, _ := tool["name"].(string)
-					if p.allowed(key, project, cfg, name) {
+					if name != "dist_openspec" && p.allowed(key, project, cfg, name) {
 						filtered = append(filtered, tool)
 					}
+				}
+				if strings.HasPrefix(key, "code/") && isDir(filepath.Join(dir, "openspec")) && p.allowed(key, project, cfg, "dist_openspec") {
+					filtered = append(filtered, openSpecTool())
 				}
 				if key == "cua" {
 					filtered = append(filtered, clipboardTools()...)
@@ -593,6 +721,9 @@ func contains(a []string, v string) bool {
 	return false
 }
 func (p *Proxy) allowed(key, project string, cfg defaults.MCPUpstream, name string) bool {
+	if strings.HasPrefix(key, "code/") && contains([]string{"execute_shell_command", "execute_command", "start_process", "interact_with_process"}, name) {
+		return false
+	}
 	if contains(cfg.DenyTools, name) {
 		return false
 	}

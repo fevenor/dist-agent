@@ -17,8 +17,8 @@ export async function apply(ctx, config = {}) {
     },
   }));
   ctx.tools.register(defineTool({
-    name: 'dist_cua_report', description: '点火后立即报告 started；点火失败报告 failed，释放桌面锁。仅在界面确认已经停止后报告 cancelled。',
-    parameters: { dispatch_id: { type: 'string', required: true }, event: { type: 'string', enum: ['started', 'failed', 'cancelled'], required: true }, summary: { type: 'string', required: true }, session_id: { type: 'string' } },
+    name: 'dist_cua_report', description: '启动后立即报告 started；仅明确无 Hook 回调（如纯聊天桌面应用）且确认收到最终回复时可报告 completed。失败报 failed，确认已停止后报 cancelled。',
+    parameters: { dispatch_id: { type: 'string', required: true }, event: { type: 'string', enum: ['started', 'completed', 'failed', 'cancelled'], required: true }, summary: { type: 'string', required: true }, session_id: { type: 'string' } },
     output: { schema: { type: 'json' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args, exec) { return bridge.request('/local/desktop/event', { ...args, error_category: args.event === 'failed' ? 'tool_error' : undefined }, exec.signal); },
   }));

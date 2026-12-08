@@ -101,6 +101,9 @@ func run(args []string) error {
 			return e
 		}
 		c, e := control.New(*home, cfg, Version)
+		if c != nil {
+			c.ConfigPath = *config
+		}
 		if e != nil {
 			return e
 		}

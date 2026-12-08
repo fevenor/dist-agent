@@ -187,7 +187,7 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 `
 	_ = os.WriteFile(script, []byte(code), 0600)
-	w.upstreams["serena"] = defaults.MCPUpstream{Cmd: []string{python, script}, ReadTools: []string{"read_file"}, WriteTools: []string{"write_file"}, DenyTools: []string{"execute_command"}}
+	w.upstreams["serena"] = defaults.MCPUpstream{Cmd: []string{python, script}, ReadTools: []string{"read_file", "dist_openspec"}, WriteTools: []string{"write_file"}, DenyTools: []string{"execute_command"}}
 	srv := httptest.NewServer(w.Handler())
 	defer srv.Close()
 	sid := ""
@@ -226,12 +226,20 @@ for line in sys.stdin:
 		t.Fatal(r.Error)
 	}
 	call("notifications/initialized", map[string]any{}, nil)
+	_ = os.MkdirAll(filepath.Join(w.Config.ProjectsRoot, "demo", "openspec"), 0700)
 	r = call("tools/list", map[string]any{}, 2)
 	if strings.Contains(string(r.Result), "execute_command") || strings.Contains(string(r.Result), "unknown_tool") {
 		t.Fatal(string(r.Result))
 	}
+	if !strings.Contains(string(r.Result), "dist_openspec") {
+		t.Fatal("OpenSpec virtual tool absent")
+	}
 	if e = w.SetReadonly("demo", true); e != nil {
 		t.Fatal(e)
+	}
+	r = call("tools/call", map[string]any{"name": "dist_openspec", "arguments": map[string]any{"subcommand": "new", "args": []string{"change", "demo-change"}}}, 8)
+	if r.Error == nil || r.Error.Code != -32001 {
+		t.Fatal("readonly OpenSpec new allowed", r)
 	}
 	r = call("tools/call", map[string]any{"name": "write_file", "arguments": map[string]any{}}, 3)
 	if r.Error == nil || r.Error.Code != -32001 {
@@ -259,21 +267,29 @@ func syncArchive(t *testing.T, files map[string]string) []byte {
 	_ = z.Close()
 	return b.Bytes()
 }
-func TestSyncIntegrityAndConflict(t *testing.T) {
+func TestSyncIntegrityAndIsolation(t *testing.T) {
 	w := newTestWorker(t)
 	home := t.TempDir()
 	t.Setenv("DIST_AGENT_SYNC_HOME", home)
 	b := syncArchive(t, map[string]string{"AGENTS.md": "中文规则", "skills/demo/SKILL.md": "demo"})
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { _, _ = rw.Write(b) }))
 	defer srv.Close()
-	q := SyncRequest{Bundle: "dev", SyncHash: digest(b), BundleURL: srv.URL}
+	w.Config.ControlWSURL = strings.Replace(srv.URL, "http://", "ws://", 1) + "/v1/ws"
+	q := SyncRequest{Bundle: "dev", SyncHash: digest(b), BundleURL: "/v1/sync/dev.tar.gz"}
 	if e := w.ApplySync(context.Background(), q); e != nil {
 		t.Fatal(e)
 	}
 	path := filepath.Join(home, ".agents", "AGENTS.md")
+	_ = os.MkdirAll(filepath.Dir(path), 0700)
 	_ = os.WriteFile(path, []byte("用户后续修改"), 0600)
-	if e := w.ApplySync(context.Background(), q); e == nil {
-		t.Fatal("overwrote user changes")
+	if e := w.ApplySync(context.Background(), q); e != nil {
+		t.Fatal(e)
+	}
+	if data, _ := os.ReadFile(path); string(data) != "用户后续修改" {
+		t.Fatal("native rules overwritten")
+	}
+	if data, _ := os.ReadFile(filepath.Join(w.Home, "synced", "dev", "AGENTS.md")); string(data) != "中文规则" {
+		t.Fatal("missing isolated rules")
 	}
 	q.SyncHash = "wrong"
 	if e := w.ApplySync(context.Background(), q); e == nil {
@@ -295,6 +311,7 @@ func TestAgentJSONEvents(t *testing.T) {
 		{"codex", `{"type":"item.completed","item":{"type":"agent_message","text":"{\"event\":\"completed\",\"summary\":\"passed\"}"}}`, "", "completed", "passed"},
 		{"dsh", `{"type":"final","sessionId":"session-dsh","text":"{\"event\":\"needs_input\",\"summary\":\"need permission\"}"}`, "session-dsh", "needs_input", "need permission"},
 		{"agy", `{"type":"result","session_id":"session-agy","result":"{\"event\":\"failed\",\"summary\":\"test failed\",\"error_category\":\"business_or_test_failed\"}"}`, "session-agy", "failed", "test failed"},
+		{"codex nonfatal config warning", `{"type":"item.completed","item":{"type":"error","message":"deprecated flag"}}`, "", "", ""},
 		{"tool result not terminal", `{"type":"tool_result","result":"{\"event\":\"completed\",\"summary\":\"not final\"}"}`, "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -308,7 +325,7 @@ func TestAgentJSONEvents(t *testing.T) {
 		})
 	}
 }
-func TestSyncMergesMCPAndKeepsRulesLink(t *testing.T) {
+func TestSyncPreservesNativeMCPAndRulesLink(t *testing.T) {
 	w := newTestWorker(t)
 	home := t.TempDir()
 	t.Setenv("DIST_AGENT_SYNC_HOME", home)
@@ -323,7 +340,8 @@ func TestSyncMergesMCPAndKeepsRulesLink(t *testing.T) {
 	b := syncArchive(t, map[string]string{"AGENTS.md": "中文偏好", "global-mcp.yaml": "mcpServers:\n  shared:\n    url: http://localhost:1234/mcp\n"})
 	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) { _, _ = rw.Write(b) }))
 	defer srv.Close()
-	q := SyncRequest{Bundle: "dev", SyncHash: digest(b), BundleURL: srv.URL}
+	w.Config.ControlWSURL = strings.Replace(srv.URL, "http://", "ws://", 1) + "/v1/ws"
+	q := SyncRequest{Bundle: "dev", SyncHash: digest(b), BundleURL: "/v1/sync/dev.tar.gz"}
 	if e := w.ApplySync(context.Background(), q); e != nil {
 		t.Fatal(e)
 	}
@@ -335,7 +353,7 @@ func TestSyncMergesMCPAndKeepsRulesLink(t *testing.T) {
 		t.Fatal("rule symlink replaced")
 	}
 	raw, _ := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
-	if !strings.Contains(string(raw), "local") || !strings.Contains(string(raw), "other") || !strings.Contains(string(raw), "1234") {
+	if !strings.Contains(string(raw), "local") || !strings.Contains(string(raw), "other") || strings.Contains(string(raw), "1234") || !strings.Contains(string(raw), "9998") {
 		t.Fatal(string(raw))
 	}
 }

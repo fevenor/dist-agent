@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -52,7 +55,56 @@ func (w *Worker) Handler() http.Handler {
 			http.Error(rw, "unknown evidence file", 404)
 			return
 		}
-		http.ServeFile(rw, r, filepath.Join(w.Store.LogDir(id), name))
+		path := filepath.Join(w.Store.LogDir(id), name)
+		var tail int64
+		if raw := r.URL.Query().Get("tail_bytes"); raw != "" {
+			var err error
+			tail, err = strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				http.Error(rw, "tail_bytes 必须为整数", 400)
+				return
+			}
+		}
+		if tail <= 0 {
+			http.ServeFile(rw, r, path)
+			return
+		}
+		if tail > 1<<20 {
+			tail = 1 << 20
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			http.NotFound(rw, r)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			http.NotFound(rw, r)
+			return
+		}
+		start := max(int64(0), info.Size()-tail)
+		if _, err = f.Seek(start, io.SeekStart); err != nil {
+			http.Error(rw, "读取日志尾部失败", 500)
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(f, info.Size()-start))
+		if err != nil {
+			http.Error(rw, "读取日志尾部失败", 500)
+			return
+		}
+		if start > 0 {
+			// 从完整 UTF-8 字符开始；仅处理被尾部窗口切开的前导续字节。
+			n := 0
+			for n < len(data) && n < 3 && data[n]&0xc0 == 0x80 {
+				n++
+			}
+			data = data[n:]
+		}
+		rw.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		rw.Header().Set("X-Log-Total-Bytes", strconv.FormatInt(info.Size(), 10))
+		rw.Header().Set("X-Log-Truncated", strconv.FormatBool(start > 0))
+		_, _ = rw.Write(data)
 	})
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
@@ -197,6 +249,66 @@ func (w *Worker) Connect(ctx context.Context) error {
 }
 func (w *Worker) HandleCommand(ctx context.Context, kind string, raw json.RawMessage) (any, error) {
 	switch kind {
+	case "fs.project_list":
+		var q protocol.ProjectFileListRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectFileList(q)
+	case "fs.project_stat":
+		var q protocol.ProjectFileStatRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectFileStat(q)
+	case "fs.project_read":
+		var q protocol.ProjectFileReadRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectFileRead(q)
+	case "fs.project_read_bytes":
+		var q protocol.ProjectFileReadBytesRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectFileReadBytes(q)
+	case "fs.project_search":
+		var q protocol.ProjectFileSearchRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectFileSearch(ctx, q)
+	case "fs.browse":
+		var q protocol.BrowseRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.Browse(q)
+	case "project.meta_pull":
+		var q protocol.ProjectMetaPull
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProjectMeta(q)
+	case "task.diff":
+		var q protocol.DiffRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.Diff(ctx, q)
+	case "git.status":
+		var q struct {
+			ProjectID string `json:"project_id"`
+		}
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		_, dir, e := w.project(q.ProjectID)
+		if e != nil {
+			return nil, e
+		}
+		return GitStatus(dir)
 	case "task.desktop_event":
 		var h protocol.Hook
 		if e := json.Unmarshal(raw, &h); e != nil {

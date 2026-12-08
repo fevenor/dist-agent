@@ -39,3 +39,14 @@ func TestProjectBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestControlCronDefaultAndExplicitDisable(t *testing.T) {
+	for _, tc := range []struct{ extra, want string }{{"", "0 9,21 * * *"}, {"sync_cron: \"\"\n", ""}, {"sync_cron: '*/5 * * * *'\n", "*/5 * * * *"}} {
+		path := filepath.Join(t.TempDir(), "control.yaml")
+		_ = os.WriteFile(path, []byte("auth_token: fixture\n"+tc.extra), 0600)
+		c, e := LoadControl(path)
+		if e != nil || c.SyncCron != tc.want {
+			t.Fatal(c.SyncCron, e)
+		}
+	}
+}

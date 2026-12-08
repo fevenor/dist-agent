@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
@@ -26,7 +28,7 @@ func expandCommand(t defaults.AgentTemplate, r Run, home string) ([]string, erro
 		if len(t.ResumeCmd) > 0 {
 			args = append([]string{}, t.ResumeCmd...)
 		} else if len(t.ResumeArgs) > 0 {
-			args = append(args, t.ResumeArgs...)
+			args = commandOptions(args, t.ResumeArgs)
 		} else {
 			return nil, errors.New("该工具未配置续接入口")
 		}
@@ -61,13 +63,17 @@ func ExecuteRun(home, id string) error {
 	r.RunnerPID = os.Getpid()
 	r.Stage = "starting"
 	r.Event.Facts.ProcessAlive = true
+	if r.PreTreeHash == "" && (r.Request.Reporting.RequireTreeHash || r.Request.Reporting.RequireChangedFiles) {
+		// 旧版 daemon 落盘或派单时快照失败的任务，在启动代理前补拍工作树快照。
+		r.PreTreeHash, _ = Tree(r.ProjectDir)
+	}
 	if e = s.Save(&r); e != nil {
 		return e
 	}
 	finish := func(event, summary, category string, code *int) error {
 		r.Stage = "finished"
 		r.Event.Event = event
-		r.Event.Summary = summary
+		r.Event.Summary = boundedSummary(summary)
 		r.Event.ErrorCategory = category
 		r.Event.Facts.ProcessAlive = false
 		r.Event.Facts.ExitCode = code
@@ -91,9 +97,14 @@ func ExecuteRun(home, id string) error {
 	defer logFile.Close()
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = r.ProjectDir
-	cmd.Env = append(os.Environ(), "DIST_DISPATCH_ID="+id, "DIST_RESULT_FILE="+filepath.Join(s.LogDir(id), "result.json"), "DIST_AGENT_HOME="+home)
+	cmd.Env = append(append(os.Environ(), r.RuntimeEnv...), "DIST_DISPATCH_ID="+id, "DIST_RESULT_FILE="+filepath.Join(s.LogDir(id), "result.json"), "DIST_AGENT_HOME="+home)
 	if r.Template.Stdin {
-		cmd.Stdin = strings.NewReader(first(r.Prompt, r.Request.Payload.Prompt))
+		prompt := first(r.Prompt, r.Request.Payload.Prompt)
+		if agentRuntimeKind(r.Request.AgentName, r.Template) == "agy" && contains(args, "stream-json") && contains(args, "--input-format") {
+			b, _ := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"content": prompt}})
+			prompt = string(b) + "\n"
+		}
+		cmd.Stdin = strings.NewReader(prompt)
 	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -122,6 +133,8 @@ func ExecuteRun(home, id string) error {
 	}
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
+	logState := agentLogReader{}
+	parsed := protocol.TaskEvent{}
 	cancelled, timedout := false, false
 	var waitErr error
 loop:
@@ -138,16 +151,17 @@ loop:
 				_ = killCommand(cmd)
 			}
 			before := r.Event.SessionID
-			previousEvent := r.Event.Event
-			readAgentLog(filepath.Join(s.LogDir(id), "output.log"), &r.Event)
-			r.Event.Event = previousEvent
+			logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, false)
+			r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
 			if r.Event.SessionID != before {
 				_ = s.Save(&r)
 			}
 		}
 	}
 	_ = logFile.Sync()
-	readAgentLog(filepath.Join(s.LogDir(id), "output.log"), &r.Event)
+	logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, true)
+	r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
+	r.Event.Event, r.Event.Summary, r.Event.ErrorCategory, r.Event.NeedsInputReason = parsed.Event, parsed.Summary, parsed.ErrorCategory, parsed.NeedsInputReason
 	event := "completed"
 	category := ""
 	summary := r.Event.Summary
@@ -164,9 +178,10 @@ loop:
 			summary = waitErr.Error()
 		}
 	}
-	var result protocol.Hook
-	if b, e := os.ReadFile(filepath.Join(s.LogDir(id), "result.json")); e == nil && json.Unmarshal(b, &result) == nil {
-		applyAgentResult(&r.Event, result)
+	if b, e := os.ReadFile(filepath.Join(s.LogDir(id), "result.json")); e == nil {
+		if result, ok := unmarshalHook(b); ok {
+			applyAgentResult(&r.Event, result)
+		}
 	}
 	if r.Event.Event == "needs_input" || code == protocol.ExitCodeNeedsInput {
 		event = "needs_input"
@@ -201,6 +216,10 @@ loop:
 			r.Event.NewTreeHash = tree
 			r.Event.ChangedFiles, err = ChangedFiles(r.ProjectDir, r.Request.VCSAndScope.BaselineCommit, tree)
 		}
+		if err == nil {
+			// ChangedFiles 保持基线起的全量改动；TaskChangedFiles 仅统计本派单启动后的增量。
+			r.Event.TaskChangedFiles, r.Event.TaskChangedFilesKnown, err = incrementalChanges(r.ProjectDir, r.PreTreeHash, tree)
+		}
 		if err != nil {
 			event = "failed"
 			category = "tool_error"
@@ -214,16 +233,42 @@ loop:
 	}
 	return finish(event, summary, category, &code)
 }
+
+const summaryMaxBytes = 16 << 10
+const summaryTruncatedMarker = "\n[摘要已截断，完整输出见 output.log]"
+
+func boundedSummary(summary string) string {
+	if len(summary) <= summaryMaxBytes {
+		return summary
+	}
+	end := summaryMaxBytes - len(summaryTruncatedMarker)
+	for end > 0 && !utf8.RuneStart(summary[end]) {
+		end--
+	}
+	return summary[:end] + summaryTruncatedMarker
+}
+
 func first(a, b string) string {
 	if a != "" {
 		return a
 	}
 	return b
 }
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+// 429 仅在与限流语义词共现时判定配额，避免行号、提交哈希或断言数值误伤。
 func classifyFailure(s string) string {
 	s = strings.ToLower(s)
 	switch {
-	case strings.Contains(s, "quota") || strings.Contains(s, "rate limit"):
+	case strings.Contains(s, "quota") || strings.Contains(s, "rate limit") || strings.Contains(s, "too many requests") || strings.Contains(s, "使用上限") ||
+		(strings.Contains(s, "429") && containsAny(s, "too many", "requests", "rate", "limit", "quota", "上限", "http")):
 		return "quota_exceeded"
 	case strings.Contains(s, "connection") || strings.Contains(s, "network"):
 		return "network_error"
@@ -233,41 +278,153 @@ func classifyFailure(s string) string {
 		return "business_or_test_failed"
 	}
 }
-func readAgentLog(path string, event *protocol.TaskEvent) {
-	f, e := os.Open(path)
-	if e != nil {
+
+type agentLogReader struct {
+	offset  int64
+	pending []byte
+	discard bool
+}
+
+func (l *agentLogReader) read(path string, event *protocol.TaskEvent, final bool) {
+	f, err := os.Open(path)
+	if err != nil {
 		return
 	}
 	defer f.Close()
-	info, e := f.Stat()
-	if e != nil {
+	if info, err := f.Stat(); err == nil && info.Size() < l.offset {
+		l.offset = 0
+		l.pending = nil
+		l.discard = false
+	}
+	if _, err = f.Seek(l.offset, io.SeekStart); err != nil {
 		return
 	}
-	if info.Size() > 8<<20 {
-		_, _ = f.Seek(info.Size()-(8<<20), io.SeekStart)
-	}
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 65536), 2<<20)
-	for scanner.Scan() {
-		var v map[string]any
-		if json.Unmarshal(scanner.Bytes(), &v) == nil {
-			parseAgentEvent(v, event)
+	reader := bufio.NewReaderSize(f, 64<<10)
+	for {
+		part, err := reader.ReadSlice('\n')
+		l.offset += int64(len(part))
+		if !l.discard {
+			if len(l.pending)+len(part) > 2<<20 {
+				l.pending = nil
+				l.discard = true
+			} else {
+				l.pending = append(l.pending, part...)
+			}
+		}
+		if len(part) > 0 && part[len(part)-1] == '\n' {
+			l.parse(event)
+			l.pending = nil
+			l.discard = false
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			break
 		}
 	}
+	if final && len(l.pending) > 0 {
+		l.parse(event)
+		l.pending = nil
+		l.discard = false
+	}
+}
+func (l *agentLogReader) parse(event *protocol.TaskEvent) {
+	if l.discard {
+		return
+	}
+	var v map[string]any
+	if json.Unmarshal(l.pending, &v) == nil {
+		parseAgentEvent(v, event)
+	}
+}
+
+// 选项始终在 stdin 标记或 resume 会话位置参数之前。
+func commandOptions(args, options []string) []string {
+	if len(args) == 0 || len(options) == 0 {
+		return args
+	}
+	i := len(args)
+	for n, arg := range args {
+		if arg == "-" || arg == "{{session_id}}" {
+			i = n
+			// --json 是无值开关；DSH 的 --session-id 与其值必须保持相邻。
+			if arg == "{{session_id}}" && n > 0 && strings.HasPrefix(args[n-1], "-") && args[n-1] != "--json" {
+				i = n - 1
+			}
+			break
+		}
+	}
+	out := append([]string{}, args[:i]...)
+	out = append(out, options...)
+	return append(out, args[i:]...)
+}
+
+// dshLauncherOptions 将 DSH 启动器选项（如 --patch）插在首个应用参数之前，
+// 避免启动器开始透传后内层 dsh-headless 拒绝启动器参数。
+func dshLauncherOptions(args, options []string) []string {
+	if len(args) == 0 || len(options) == 0 {
+		return args
+	}
+	i := 1
+	if i < len(args) && args[i] != "" && !strings.HasPrefix(args[i], "-") {
+		i++
+	}
+	for i < len(args) {
+		arg := args[i]
+		switch {
+		case arg == "--profile" || arg == "--from-default-profile" || arg == "--patch":
+			if i+1 < len(args) {
+				i += 2
+			} else {
+				i++
+			}
+		case strings.HasPrefix(arg, "--profile=") || strings.HasPrefix(arg, "--from-default-profile=") || strings.HasPrefix(arg, "--patch="):
+			i++
+		default:
+			goto insert
+		}
+	}
+insert:
+	out := make([]string, 0, len(args)+len(options))
+	out = append(out, args[:i]...)
+	out = append(out, options...)
+	return append(out, args[i:]...)
+}
+func commandOption(args []string, key, value string) []string {
+	args = append([]string{}, args...)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == key {
+			args[i+1] = value
+			return args
+		}
+	}
+	return commandOptions(args, []string{key, value})
 }
 func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
-	for _, key := range []string{"thread_id", "session_id", "sessionId"} {
+	for _, key := range []string{"thread_id", "session_id", "sessionId", "conversation_id"} {
 		if s, ok := v[key].(string); ok && s != "" {
 			e.SessionID = s
 		}
 	}
 	typ, _ := v["type"].(string)
+	if message, ok := v["message"].(string); ok && e.Event == "failed" {
+		e.Summary = message
+		e.ErrorCategory = classifyFailure(message)
+	}
+	if typ == "" {
+		typ, _ = v["event"].(string)
+	}
 	if typ == "needs_input" || typ == "permission_required" {
 		e.Event = "needs_input"
 		e.NeedsInputReason = "工具请求人工输入或权限"
 	}
-	for _, key := range []string{"item", "session", "result", "data"} {
+	for _, key := range []string{"item", "session", "result", "data", "step_update", "reason", "error"} {
 		if nested, ok := v[key].(map[string]any); ok {
+			// Codex 的 item.completed/error 也承载非致命配置提示；终态由 turn.failed 或退出码决定。
+			if key == "item" && typ == "item.completed" && nested["type"] == "error" {
+				continue
+			}
 			if key == "session" {
 				if id, ok := nested["id"].(string); ok {
 					e.SessionID = id
@@ -276,24 +433,70 @@ func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
 			parseAgentEvent(nested, e)
 		}
 	}
-	if typ == "error" || typ == "turn.failed" {
+	if typ == "error" || typ == "turn.failed" || v["kind"] == "error" || v["status"] == "ERROR" {
 		e.Event = "failed"
 		if msg, ok := v["message"].(string); ok {
 			e.Summary = msg
+		} else if detail, ok := v["error"].(map[string]any); ok {
+			if msg, ok := detail["message"].(string); ok {
+				e.Summary = msg
+			}
 		}
+		e.NeedsInputReason = ""
 		e.ErrorCategory = classifyFailure(e.Summary)
 	}
-	for _, key := range []string{"text", "result", "answer"} {
-		if text, ok := v[key].(string); ok && text != "" && (typ == "agent_message" || typ == "result" || typ == "final" || typ == "run.completed") {
+	for _, key := range []string{"text", "result", "answer", "response"} {
+		if text, ok := v[key].(string); ok && text != "" && (typ == "agent_message" || typ == "result" || typ == "final" || typ == "run.completed" || v["status"] == "SUCCESS") {
 			e.Summary = text
-			var h protocol.Hook
 			text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "```json"), "```"))
-			if json.Unmarshal([]byte(text), &h) == nil {
+			if h, ok := unmarshalHook([]byte(text)); ok {
 				applyAgentResult(e, h)
 			}
 		}
 	}
+	if message, ok := v["error"].(string); ok && message != "" {
+		e.Event = "failed"
+		e.Summary = message
+		e.ErrorCategory = classifyFailure(message)
+	}
+	if actions, ok := v["denied_actions"].([]any); ok && len(actions) > 0 {
+		e.Event = "needs_input"
+		e.ErrorCategory = ""
+		e.NeedsInputReason = "工具请求被非交互权限策略拒绝，须人工处理"
+	}
+
 }
+
+// unmarshalHook 只放宽代理结果的 summary；对外 Hook 协议仍为字符串。
+func unmarshalHook(data []byte) (protocol.Hook, bool) {
+	var decoded struct {
+		protocol.Hook
+		Summary json.RawMessage `json:"summary"`
+	}
+	if json.Unmarshal(data, &decoded) != nil {
+		return protocol.Hook{}, false
+	}
+	summary := bytes.TrimSpace(decoded.Summary)
+	if len(summary) == 0 || bytes.Equal(summary, []byte("null")) {
+		return decoded.Hook, true
+	}
+	switch summary[0] {
+	case '"':
+		if json.Unmarshal(summary, &decoded.Hook.Summary) != nil {
+			return protocol.Hook{}, false
+		}
+	case '{', '[':
+		var compact bytes.Buffer
+		if json.Compact(&compact, summary) != nil {
+			return protocol.Hook{}, false
+		}
+		decoded.Hook.Summary = compact.String()
+	default:
+		return protocol.Hook{}, false
+	}
+	return decoded.Hook, true
+}
+
 func applyAgentResult(e *protocol.TaskEvent, h protocol.Hook) {
 	switch h.Event {
 	case "completed", "failed", "needs_input":

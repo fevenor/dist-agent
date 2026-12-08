@@ -49,7 +49,7 @@ dist-agent worker --tray
 
 Windows 便携版用 `make build-windows-tray` 构建，复用锁定的 mygo CLI 嵌入项目图标及中文文件信息；不生成安装器。无参数双击 `dist-agent.exe` 会读取同目录 `worker.yaml`，运行数据放同目录 `runtime/`。缺少配置时显示首次配置窗口，预填主机标识，填写主控地址与 Token 后保存并启动；取消不写文件，已有配置不覆盖。显式 CLI 子命令仍按原参数执行。图标源为 `assets/logo.svg`，`assets/logo.png` 是其供打包使用的 1024×1024 导出。
 
-后台默认入口为 `codex exec`、`agy --print`、`dsh headless`；启动模板位于 `internal/defaults/defaults.go`，允许按机器覆盖。模型、登录和权限沿用目标工具本机配置。命令找到仅表示入口可用，真实模型任务仍需目标环境验证。
+后台默认入口为 `codex exec`、`agy --input-format stream-json`、`dsh --profile headless`，提示词走 stdin；启动模板位于 `internal/defaults/defaults.go`。Codex 使用隔离 `CODEX_HOME` 复用本机登录与会话，DSH 使用运行时补丁。当前 `agy --settings` 不支持全局 Hook 隔离或 MCP 注入，对相应 `new_clean` / `walkthrough` 与同步 MCP/Skills 请求明确拒绝。DSH headless 需配置可用的模型与凭据；找到命令不等于模型任务可用。
 
 主控本机 API 默认 `127.0.0.1:7701`；例如派发后台任务：
 
@@ -61,7 +61,7 @@ curl -sS http://127.0.0.1:7701/local/dispatch \
 
 ## 同步和升级
 
-`global-sync/` 放开发机通用规则、Skills 和 `global-mcp.yaml`，`walkthrough-sync/` 只放语言偏好 `AGENTS.md`。同步会备份原文件、保留已有入口软链接和本机配置；文件在同步后被人工修改时，返回明确冲突并保留现场。走查账号已有未托管规则时拒绝自动覆盖。
+`global-sync/` 放开发机通用规则、Skills 和 `global-mcp.yaml`，`walkthrough-sync/` 只放语言偏好 `AGENTS.md`。同步仅原子替换 `synced/<bundle>/`，不修改用户原生配置；启动任务时按次装配。主控的 `sync_cron` 默认每天 9 点、21 点检查哈希，仅对存在差异的在线主机同步；显式空串关闭定时检查。
 
 ```bash
 dist-agent sync --all
@@ -72,13 +72,13 @@ dist-agent upgrade --host linux-main --version v0.1.0
 
 ## 当前验证范围
 
-首版已实现控制面、后台执行、MCP 网关、Git 定格、同步升级、桌面回调和 DSH 插件。已完成：
+当前实现包含控制面、后台执行、MCP 网关、Git 定格、同步升级、锚点与流程台账、桌面回调和 DSH Host。自动化验证覆盖：
 
 - Go 单元/集成测试、`go vet` 与三端零 CGO 构建。
-- 独立进程及 Linux 用户服务重启对账、真实 Serena 读取与只读过滤、Linux/Windows 升级。
-- DSH 插件安装与右侧栏/会话标签、中文元数据、主题适配。
-- macOS 权限、截图和托盘操作；Linux/macOS 自启开关；Windows EXE 图标、无参数启动、首次配置与 Startup 快捷方式。
+- 分离进程在 Worker/Control 重启后继续运行、幂等派单、结果归档、冻结复验与取消。
+- 只读锚点、目录元数据边界、SSE 反代、流程调级与清理、运行时装配、OpenSpec 门控以及 Host 工作区/MCP 绑定。
 
+部署与实机历史记录见 [CHANGELOG.md](CHANGELOG.md)。本轮后端及 Host 尚需 Review 和目标环境验收。
 真实模型开发闭环、完整桌面点火与 Hook、部分异常路径和下次登录自启仍需在实际任务中验收。局部测试不等于完整 v1 验收，清单见详细设计第 13 节。
 
 仓库只保留通用配置示例。真实主机配置、访问凭据、部署备份和含凭据的便携包应保存在忽略目录或用户配置目录，勿提交至版本库。

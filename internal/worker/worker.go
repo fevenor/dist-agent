@@ -21,16 +21,20 @@ import (
 )
 
 type Policy struct {
-	Paused     bool                          `json:"desktop_paused"`
-	ReadOnly   map[string]bool               `json:"read_only"`
-	Projects   map[string]defaults.Project   `json:"projects"`
-	Candidates map[string]protocol.Candidate `json:"candidates"`
-	SyncHash   string                        `json:"sync_hash"`
+	Paused               bool                          `json:"desktop_paused"`
+	ReadOnly             map[string]bool               `json:"read_only"`
+	Projects             map[string]defaults.Project   `json:"projects"`
+	Candidates           map[string]protocol.Candidate `json:"candidates"`
+	SyncBundle           string                        `json:"sync_bundle,omitempty"`
+	SyncHash             string                        `json:"sync_hash"`
+	InstalledReleaseHash string                        `json:"installed_release_hash,omitempty"`
+	InstalledSignedHash  string                        `json:"installed_signed_hash,omitempty"`
 }
 type Worker struct {
 	syncMu         sync.Mutex
 	connected      bool
 	Home, Version  string
+	instanceID     string
 	Config         defaults.WorkerConfig
 	Store          Store
 	Desktop        bool
@@ -54,7 +58,7 @@ func New(home string, c defaults.WorkerConfig, version string, desktop bool) (*W
 	if e := os.MkdirAll(home, 0700); e != nil {
 		return nil, e
 	}
-	w := &Worker{Home: home, Config: c, Version: version, Store: Store{home}, Desktop: desktop, agents: defaults.DefaultAgentTemplates(), upstreams: defaults.DefaultMCPUpstreams()}
+	w := &Worker{instanceID: protocol.ID(), Home: home, Config: c, Version: version, Store: Store{home}, Desktop: desktop, agents: defaults.DefaultAgentTemplates(), upstreams: defaults.DefaultMCPUpstreams()}
 	if c.CUAEnabled != nil {
 		w.Desktop = *c.CUAEnabled && desktop
 	}
@@ -151,7 +155,18 @@ func (w *Worker) project(id string) (defaults.Project, string, error) {
 		p = defaults.Project{ID: id, RelPath: id, MCPBackend: "serena"}
 	}
 	dir, e := defaults.ProjectDir(w.Config.ProjectsRoot, p.RelPath)
-	return p, dir, e
+	if e != nil {
+		return p, "", w.missingProjectDir(p.RelPath, e)
+	}
+	return p, dir, nil
+}
+
+// missingProjectDir 把项目目录不存在包装为派单方可读的错误，并保留 os.ErrNotExist 语义。
+func (w *Worker) missingProjectDir(rel string, e error) error {
+	if errors.Is(e, os.ErrNotExist) {
+		return fmt.Errorf("主机 %s 不存在项目目录 ~/projects/%s (%w)", w.Config.HostID, rel, e)
+	}
+	return e
 }
 func (w *Worker) SetReadonly(id string, value bool) error {
 	if !defaults.ValidID(id) {
@@ -212,7 +227,7 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 		if string(oldJSON) != string(newJSON) {
 			return nil, errors.New("dispatch_id 已用于不同的任务内容")
 		}
-		return map[string]any{"dispatch_id": q.DispatchID, "already_exists": true, "facts": old.Event.Facts, "ignition_prompt": old.Prompt}, nil
+		return map[string]any{"dispatch_id": q.DispatchID, "already_exists": true, "event": old.Event.Event, "facts": old.Event.Facts, "ignition_prompt": old.Prompt}, nil
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
 	}
@@ -252,7 +267,7 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 	}
 	dir, e := defaults.ProjectDir(w.Config.ProjectsRoot, q.ProjectRelPath)
 	if e != nil {
-		return nil, e
+		return nil, w.missingProjectDir(q.ProjectRelPath, e)
 	}
 	if q.VCSAndScope.BaselineCommit != "" {
 		if _, e = checkBaseline(dir, q.VCSAndScope.BaselineCommit); e != nil {
@@ -296,18 +311,34 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			}
 		}
 		if q.VCSAndScope.ReadOnly {
-			switch q.AgentName {
-			case "codex-cli":
-				template.ResumeCmd = append(append([]string{}, template.ResumeCmd...), "-c", `sandbox_mode="read-only"`)
-				template.Cmd = append(template.Cmd[:len(template.Cmd)-1], "--sandbox", "read-only", "-")
-			case "dsh":
-				template.Cmd = append(template.Cmd, "--permission-mode", "read-only")
-			case "antigravity-cli":
-				template.Cmd = append(template.Cmd, "--mode", "plan")
-			}
+			template = readOnlyAgentTemplate(q.AgentName, template)
+		}
+	}
+	var agentRuntime AgentRuntime
+	if q.Mode == "background" {
+		runtimeKind := agentRuntimeKind(q.AgentName, template)
+		w.syncMu.Lock()
+		w.mu.Lock()
+		bundle := w.policy.SyncBundle
+		w.mu.Unlock()
+		agentRuntime, e = PrepareAgentRuntime(w.Home, bundle, q.AgentName, q.SessionMode, dir, map[string]string{"dispatch_id": q.DispatchID, "read_only": fmt.Sprint(q.VCSAndScope.ReadOnly), "executable": template.Cmd[0], "runtime": runtimeKind})
+		w.syncMu.Unlock()
+		if e != nil {
+			return nil, e
+		}
+		insertOptions := commandOptions
+		if runtimeKind == "dsh" {
+			insertOptions = dshLauncherOptions
+		}
+		template.Cmd = insertOptions(template.Cmd, agentRuntime.Args)
+		if len(template.ResumeCmd) > 0 {
+			template.ResumeCmd = insertOptions(template.ResumeCmd, agentRuntime.Args)
 		}
 	}
 	prompt := q.Payload.Prompt
+	if agentRuntime.PromptPrefix != "" {
+		prompt = agentRuntime.PromptPrefix + "\n\n" + prompt
+	}
 	if len(q.Payload.Attachments) > 0 {
 		prompt += "\n任务附件（相对于项目目录）：\n" + strings.Join(q.Payload.Attachments, "\n")
 	}
@@ -324,8 +355,14 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			prompt += fmt.Sprintf("\n完成后将同样的结果 JSON 写入 %s。", filepath.Join(w.Home, "runs", q.DispatchID+".done"))
 		}
 	}
-	prompt += "\n最后回复 JSON 对象，字段 event（completed/failed/needs_input）、summary、error_category（仅失败时）、needs_input_reason（需要输入时）。如实区分实测结果与未验证事项。"
-	r := Run{Request: q, Prompt: prompt, Template: template, ProjectDir: dir, Stage: "accepted", Event: protocol.TaskEvent{DispatchID: q.DispatchID, SessionID: q.SessionID, Facts: protocol.RunFacts{Mode: q.Mode, OSUnit: processDescription(q.DispatchID)}}}
+	prompt += "\n最后一行输出单行 JSON 对象，至少包含 event（completed/failed/needs_input）与 summary（纯文本字符串），失败时带 error_category，需人工介入时带 needs_input_reason；如任务另有约定字段（如 verdict 等）一并放入同一 JSON 对象中。如实区分实测结果与未验证事项。"
+	// 启动瞬间的工作树快照：用于结束时计算单次派单增量。快照失败时留空，
+	// Git 仍不可用则结束时照常上报失败，否则回退基线全量比对。
+	preTree := ""
+	if q.Reporting.RequireTreeHash || q.Reporting.RequireChangedFiles {
+		preTree, _ = Tree(dir)
+	}
+	r := Run{RuntimeEnv: agentRuntime.Env, Request: q, Prompt: prompt, Template: template, ProjectDir: dir, PreTreeHash: preTree, Stage: "accepted", Event: protocol.TaskEvent{Event: "accepted", DispatchID: q.DispatchID, SessionID: q.SessionID, Facts: protocol.RunFacts{Mode: q.Mode, OSUnit: processDescription(q.DispatchID)}}}
 	if e = w.Store.Create(&r); e != nil {
 		return nil, e
 	}
@@ -339,7 +376,7 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			_ = w.Store.Save(&r)
 		}
 	}
-	accepted := map[string]any{"dispatch_id": q.DispatchID, "already_exists": false, "facts": r.Event.Facts}
+	accepted := map[string]any{"dispatch_id": q.DispatchID, "already_exists": false, "event": r.Event.Event, "facts": r.Event.Facts}
 	if q.Mode == "desktop" {
 		accepted["ignition_prompt"] = prompt
 	}
@@ -408,7 +445,7 @@ func (w *Worker) Hook(h protocol.Hook) error {
 		r.Stage = "running"
 	}
 	r.Event.SessionID = first(h.SessionID, r.Event.SessionID)
-	r.Event.Summary = h.Summary
+	r.Event.Summary = boundedSummary(h.Summary)
 	if e = os.MkdirAll(w.Store.LogDir(h.DispatchID), 0700); e != nil {
 		return e
 	}
@@ -438,6 +475,10 @@ func (w *Worker) Hook(h protocol.Hook) error {
 			}
 			r.Event.NewTreeHash = tree
 			r.Event.ChangedFiles, e = ChangedFiles(r.ProjectDir, r.Request.VCSAndScope.BaselineCommit, tree)
+			if e != nil {
+				return e
+			}
+			r.Event.TaskChangedFiles, r.Event.TaskChangedFilesKnown, e = incrementalChanges(r.ProjectDir, r.PreTreeHash, tree)
 			if e != nil {
 				return e
 			}
@@ -476,7 +517,11 @@ func (w *Worker) Hello() protocol.HostHello {
 			}
 		}
 	}
-	h := protocol.HostHello{ProtocolVersion: protocol.ProtocolVersion, HostID: w.Config.HostID, OS: runtime.GOOS, Arch: runtime.GOARCH, DaemonVersion: w.Version, SyncHash: p.SyncHash, DiskFreeGB: diskFreeGB(w.Home), DesktopCapable: w.Desktop, DesktopPaused: p.Paused, ReadOnly: ro, Candidates: candidates, MCPBaseURL: w.baseURL()}
+	binaryHash, buildTime := protocol.BinaryInfo()
+	if p.InstalledSignedHash != "" && p.InstalledSignedHash == binaryHash && p.InstalledReleaseHash != "" {
+		binaryHash = p.InstalledReleaseHash
+	}
+	h := protocol.HostHello{InstanceID: w.instanceID, BinaryHash: binaryHash, BuildTime: buildTime, ProtocolVersion: protocol.ProtocolVersion, HostID: w.Config.HostID, OS: runtime.GOOS, Arch: runtime.GOARCH, DaemonVersion: w.Version, SyncHash: p.SyncHash, DiskFreeGB: diskFreeGB(w.Home), DesktopCapable: w.Desktop, DesktopPaused: p.Paused, ReadOnly: ro, Candidates: candidates, MCPBaseURL: w.baseURL()}
 	for k, t := range w.agents {
 		if len(t.Cmd) > 0 {
 			if _, e := exec.LookPath(t.Cmd[0]); e == nil {
@@ -497,14 +542,23 @@ func (w *Worker) Hello() protocol.HostHello {
 	}
 	runs, _ := w.Store.Active()
 	for i := range runs {
-		r := &runs[i]
-		f := r.Event.Facts
-		if r.Request.Mode == "background" && !protocol.IsTerminal(r.Event.Event) && r.Event.Event != "needs_input" {
-			f.ProcessAlive = processAlive(r.RunnerPID)
-		}
-		h.ActiveRuns = append(h.ActiveRuns, protocol.ActiveRun{DispatchID: r.Request.DispatchID, TaskID: r.Request.TaskID, ProjectID: r.Request.ProjectID, Mode: r.Request.Mode, SessionID: r.Event.SessionID, Facts: f, Request: &r.Request, Result: &r.Event, LastEvent: r.Event.Event})
+		h.ActiveRuns = append(h.ActiveRuns, activeRunFromRun(&runs[i], false, true))
+	}
+	recent, _ := w.Store.RecentArchived(time.Now())
+	for i := range recent {
+		h.RecentRuns = append(h.RecentRuns, activeRunFromRun(&recent[i], true, false))
 	}
 	return h
+}
+func activeRunFromRun(r *Run, stripPrompt, checkAlive bool) protocol.ActiveRun {
+	req, event := r.Request, r.Event
+	if stripPrompt {
+		req.Payload.Prompt = ""
+	}
+	if checkAlive && req.Mode == "background" && !protocol.IsTerminal(event.Event) && event.Event != "needs_input" {
+		event.Facts.ProcessAlive = processAlive(r.RunnerPID)
+	}
+	return protocol.ActiveRun{DispatchID: req.DispatchID, TaskID: req.TaskID, ProjectID: req.ProjectID, Mode: req.Mode, SessionID: event.SessionID, Facts: event.Facts, Request: &req, Result: &event, LastEvent: event.Event, StartedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt}
 }
 func (w *Worker) baseURL() string {
 	if w.Config.MCPBaseURL != "" {

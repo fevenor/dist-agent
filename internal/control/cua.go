@@ -17,6 +17,8 @@ import (
 	"dist-agent/internal/worker"
 )
 
+var errMCPSessionExpired = errors.New("远程 MCP 会话已过期")
+
 type RemoteMCP struct {
 	URL, Token       string
 	mu               sync.Mutex
@@ -46,6 +48,7 @@ func (m *RemoteMCP) post(ctx context.Context, request worker.RPC) (worker.RPC, e
 	if resp.StatusCode >= 400 {
 		if resp.StatusCode == 404 {
 			m.session = ""
+			return worker.RPC{}, fmt.Errorf("远程 MCP HTTP 404: %w", errMCPSessionExpired)
 		}
 		return worker.RPC{}, fmt.Errorf("远程 MCP HTTP %d", resp.StatusCode)
 	}
@@ -61,37 +64,53 @@ func (m *RemoteMCP) post(ctx context.Context, request worker.RPC) (worker.RPC, e
 	}
 	return out, nil
 }
+func (m *RemoteMCP) initialize(ctx context.Context) (worker.RPC, error) {
+	p, _ := json.Marshal(map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "dist-agent-control", "version": "dev"}})
+	reply, err := m.post(ctx, worker.RPC{JSONRPC: "2.0", ID: json.RawMessage(`"init"`), Method: "initialize", Params: p})
+	if err != nil || reply.Error != nil {
+		m.session = ""
+		return reply, err
+	}
+	var init struct {
+		ProtocolVersion string `json:"protocolVersion"`
+	}
+	if err = json.Unmarshal(reply.Result, &init); err != nil {
+		m.session = ""
+		return reply, err
+	}
+	m.version = init.ProtocolVersion
+	if m.version == "" {
+		m.version = "2025-11-25"
+	}
+	if _, err = m.post(ctx, worker.RPC{JSONRPC: "2.0", Method: "notifications/initialized"}); err != nil {
+		m.session = ""
+		return worker.RPC{}, err
+	}
+	return worker.RPC{}, nil
+}
 func (m *RemoteMCP) Call(ctx context.Context, method string, params any) (worker.RPC, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.client.Timeout = 2 * time.Minute
-	if m.session == "" {
-		p, _ := json.Marshal(map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "dist-agent-control", "version": "dev"}})
-		reply, e := m.post(ctx, worker.RPC{JSONRPC: "2.0", ID: json.RawMessage(`"init"`), Method: "initialize", Params: p})
-		if e != nil {
-			return reply, e
-		}
-		if reply.Error != nil {
-			return reply, nil
-		}
-		var init struct {
-			ProtocolVersion string `json:"protocolVersion"`
-		}
-		if e = json.Unmarshal(reply.Result, &init); e != nil {
-			return reply, e
-		}
-		m.version = init.ProtocolVersion
-		if m.version == "" {
-			m.version = "2025-11-25"
-		}
-		if _, e = m.post(ctx, worker.RPC{JSONRPC: "2.0", Method: "notifications/initialized"}); e != nil {
-			return worker.RPC{}, e
+	hadSession := m.session != ""
+	if !hadSession {
+		if reply, err := m.initialize(ctx); err != nil || reply.Error != nil {
+			return reply, err
 		}
 	}
 	m.next++
 	id, _ := json.Marshal(m.next)
 	p, _ := json.Marshal(params)
-	return m.post(ctx, worker.RPC{JSONRPC: "2.0", ID: id, Method: method, Params: p})
+	request := worker.RPC{JSONRPC: "2.0", ID: id, Method: method, Params: p}
+	reply, err := m.post(ctx, request)
+	// 404 表示网关没有接收该会话请求；仅允许重建一次，不重放其他失败。
+	if hadSession && errors.Is(err, errMCPSessionExpired) {
+		if init, err := m.initialize(ctx); err != nil || init.Error != nil {
+			return init, err
+		}
+		return m.post(ctx, request)
+	}
+	return reply, err
 }
 func (s *Control) cuaClient(dispatch string) (*RemoteMCP, error) {
 	s.mu.Lock()

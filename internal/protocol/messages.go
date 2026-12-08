@@ -1,6 +1,9 @@
 package protocol
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"time"
+)
 
 // ProtocolVersion 控制面协议主版本号（向后兼容新增可选字段时绝不递增）。
 const ProtocolVersion = 1
@@ -23,6 +26,9 @@ type HostHello struct {
 	OS              string               `json:"os"`
 	Arch            string               `json:"arch"`
 	DaemonVersion   string               `json:"daemon_version"`
+	InstanceID      string               `json:"instance_id,omitempty"`
+	BinaryHash      string               `json:"binary_hash,omitempty"`
+	BuildTime       string               `json:"build_time,omitempty"`
 	SyncHash        string               `json:"sync_hash"`
 	DiskFreeGB      float64              `json:"disk_free_gb"`
 	DesktopCapable  bool                 `json:"desktop_capable"`
@@ -33,6 +39,7 @@ type HostHello struct {
 	ReadOnly        map[string]bool      `json:"read_only,omitempty"`
 	Candidates      map[string]Candidate `json:"candidates,omitempty"`
 	Projects        []ProjectInfo        `json:"projects,omitempty"`
+	RecentRuns      []ActiveRun          `json:"recent_runs,omitempty"`
 	ActiveRuns      []ActiveRun          `json:"active_runs"`
 }
 
@@ -43,6 +50,8 @@ type MCPEndpoints struct {
 }
 
 type ActiveRun struct {
+	StartedAt  time.Time     `json:"started_at,omitempty"`
+	UpdatedAt  time.Time     `json:"updated_at,omitempty"`
 	Request    *TaskDispatch `json:"request,omitempty"`
 	Result     *TaskEvent    `json:"result,omitempty"`
 	LastEvent  string        `json:"last_event,omitempty"`
@@ -66,10 +75,13 @@ type RunFacts struct {
 
 // TaskDispatch Control 下发给 Worker 的统一任务单（仅 background / desktop 两种模式）。
 type TaskDispatch struct {
+	WorkflowID     string          `json:"workflow_id,omitempty"`
+	StageID        string          `json:"stage_id,omitempty"`
 	OwnerSessionID string          `json:"owner_session_id,omitempty"`
 	TargetHost     string          `json:"host_id,omitempty"`
 	DispatchID     string          `json:"dispatch_id"`
 	TaskID         string          `json:"task_id"`
+	Title          string          `json:"title,omitempty"` // 面向用户的简短任务标题。
 	Phase          string          `json:"phase"`
 	Role           string          `json:"role"`
 	ProjectID      string          `json:"project_id"`
@@ -104,19 +116,21 @@ type ReportingSpec struct {
 
 // TaskEvent Worker 上报的任务状态变更与终态结果。
 type TaskEvent struct {
-	DispatchID       string         `json:"dispatch_id"`
-	Event            string         `json:"event"` // needs_input | paused | completed | failed | cancelled
-	SessionID        string         `json:"session_id,omitempty"`
-	Summary          string         `json:"summary,omitempty"`
-	StructuredResult map[string]any `json:"structured_result,omitempty"`
-	ChangedFiles     []string       `json:"changed_files,omitempty"`
-	NewTreeHash      string         `json:"new_tree_hash,omitempty"`
-	EvidencePaths    []string       `json:"evidence_paths,omitempty"`
-	LogURL           string         `json:"log_url,omitempty"`
-	ErrorCategory    string         `json:"error_category,omitempty"`
-	NeedsInputReason string         `json:"needs_input_reason,omitempty"`
-	ScreenshotURL    string         `json:"screenshot_url,omitempty"`
-	Facts            RunFacts       `json:"facts"`
+	DispatchID            string         `json:"dispatch_id"`
+	Event                 string         `json:"event"` // needs_input | paused | completed | failed | cancelled
+	SessionID             string         `json:"session_id,omitempty"`
+	Summary               string         `json:"summary,omitempty"`
+	StructuredResult      map[string]any `json:"structured_result,omitempty"`
+	ChangedFiles          []string       `json:"changed_files,omitempty"`
+	TaskChangedFiles      []string       `json:"task_changed_files,omitempty"`       // 本派单相对启动瞬间工作树快照的增量改动。
+	TaskChangedFilesKnown bool           `json:"task_changed_files_known,omitempty"` // 为真时空切片表示本轮零改动；旧版 Worker 不上报时主控回退 ChangedFiles。
+	NewTreeHash           string         `json:"new_tree_hash,omitempty"`
+	EvidencePaths         []string       `json:"evidence_paths,omitempty"`
+	LogURL                string         `json:"log_url,omitempty"`
+	ErrorCategory         string         `json:"error_category,omitempty"`
+	NeedsInputReason      string         `json:"needs_input_reason,omitempty"`
+	ScreenshotURL         string         `json:"screenshot_url,omitempty"`
+	Facts                 RunFacts       `json:"facts"`
 }
 
 type CommandResult struct {
@@ -150,4 +164,140 @@ type Hook struct {
 	ResultFile       string `json:"result_file,omitempty"`
 	ErrorCategory    string `json:"error_category,omitempty"`
 	NeedsInputReason string `json:"needs_input_reason,omitempty"`
+}
+
+// 目录浏览只返回元数据，路径始终相对于工作机 projects_root。
+type BrowseRequest struct {
+	HostID  string `json:"host_id,omitempty"`
+	RelPath string `json:"rel_path,omitempty"`
+}
+type BrowseCrumb struct {
+	Name    string `json:"name"`
+	RelPath string `json:"rel_path"`
+}
+type BrowseEntry struct {
+	Name               string `json:"name"`
+	RelPath            string `json:"rel_path"`
+	IsDir              bool   `json:"is_dir"`
+	IsGit              bool   `json:"is_git"`
+	HasAgentsMD        bool   `json:"has_agents_md"`
+	HasOpenSpec        bool   `json:"has_openspec"`
+	SkillCount         int    `json:"skill_count"`
+	RecommendedBackend string `json:"recommended_backend"`
+	AlreadyMapped      bool   `json:"already_mapped"`
+	ProjectID          string `json:"project_id"`
+}
+type BrowseResponse struct {
+	HostID       string        `json:"host_id"`
+	ProjectsRoot string        `json:"projects_root"`
+	RelPath      string        `json:"rel_path"`
+	Crumbs       []BrowseCrumb `json:"crumbs"`
+	Entries      []BrowseEntry `json:"entries"`
+}
+type ProjectMetaPull struct {
+	IncludeContent bool   `json:"include_content,omitempty"`
+	ProjectID      string `json:"project_id"`
+}
+type SkillMeta struct {
+	RelPath     string `json:"rel_path,omitempty"`
+	Content     string `json:"content,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+type ProjectMeta struct {
+	ProjectPath string      `json:"project_path,omitempty"`
+	HasAgentsMD bool        `json:"has_agents_md,omitempty"`
+	AgentsMD    string      `json:"agents_md,omitempty"`
+	Skills      []SkillMeta `json:"skills,omitempty"`
+	HasOpenSpec bool        `json:"has_openspec,omitempty"`
+}
+type DiffRequest struct {
+	ProjectID         string `json:"project_id"`
+	HostID            string `json:"host_id,omitempty"`
+	BaselineCommit    string `json:"baseline_commit"`
+	CandidateTreeHash string `json:"candidate_tree_hash"`
+}
+type DiffResponse struct {
+	Diff      string `json:"diff"`
+	Truncated bool   `json:"truncated"`
+	Bytes     int    `json:"bytes"`
+}
+
+// GitStatus 是工作机项目仓库的只读状态；路径相对仓库根目录。
+type GitStatus struct {
+	Head           string   `json:"head"`            // HEAD 提交哈希；仓库尚无提交时为空串。
+	Branch         string   `json:"branch"`          // 当前分支；分离 HEAD 时为空串。
+	Dirty          bool     `json:"dirty"`           // 存在已变更或未跟踪文件。
+	ChangedFiles   []string `json:"changed_files"`   // 已跟踪文件的变更（含暂存与未暂存）。
+	UntrackedFiles []string `json:"untracked_files"` // 未跟踪文件。
+	LastCommit     string   `json:"last_commit"`     // "<完整提交哈希> <提交标题>"；尚无提交时为空串。
+}
+
+// 工作区文件 RPC 仅传递相对路径与有界只读内容。
+type ProjectFileListRequest struct {
+	ProjectID string `json:"project_id,omitempty"`
+	Path      string `json:"path,omitempty"`
+}
+type ProjectDirEntry struct {
+	Name string `json:"name,omitempty"`
+	Type string `json:"type,omitempty"`
+	Size int64  `json:"size,omitempty"`
+}
+type ProjectFileListResponse struct {
+	Path      string            `json:"path,omitempty"`
+	Entries   []ProjectDirEntry `json:"entries,omitempty"`
+	Truncated bool              `json:"truncated,omitempty"`
+}
+type ProjectFileStatRequest struct {
+	ProjectID string `json:"project_id,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
+}
+type ProjectFileStatResponse struct {
+	RelPath string `json:"rel_path,omitempty"`
+	Version string `json:"version,omitempty"`
+	Bytes   int64  `json:"bytes,omitempty"`
+}
+type ProjectFileReadRequest struct {
+	ProjectID string `json:"project_id,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+}
+type ProjectFileReadResponse struct {
+	ProjectFileStatResponse
+	Offset int    `json:"offset,omitempty"`
+	Text   string `json:"text,omitempty"`
+	Lines  int    `json:"lines,omitempty"`
+	EOF    bool   `json:"eof,omitempty"`
+}
+type ProjectFileReadBytesRequest struct {
+	ProjectID string `json:"project_id,omitempty"`
+	RelPath   string `json:"rel_path,omitempty"`
+	BaseFile  string `json:"base_file,omitempty"`
+	Offset    int64  `json:"offset,omitempty"`
+	Length    int64  `json:"length,omitempty"`
+	HasRange  bool   `json:"has_range,omitempty"`
+}
+type ProjectFileReadBytesResponse struct {
+	ProjectFileStatResponse
+	Offset     int64  `json:"offset,omitempty"`
+	DataBase64 string `json:"data_base64,omitempty"`
+	EOF        bool   `json:"eof,omitempty"`
+}
+type ProjectFileSearchRequest struct {
+	ProjectID        string   `json:"project_id,omitempty"`
+	Path             string   `json:"path,omitempty"`
+	Query            string   `json:"query,omitempty"`
+	ExcludedPaths    []string `json:"excluded_paths,omitempty"`
+	IncludeHidden    bool     `json:"include_hidden,omitempty"`
+	RespectGitignore bool     `json:"respect_gitignore,omitempty"`
+}
+type ProjectFileSearchMatch struct {
+	Path string `json:"path,omitempty"`
+	Type string `json:"type,omitempty"`
+}
+type ProjectFileSearchResponse struct {
+	Matches    []ProjectFileSearchMatch `json:"matches,omitempty"`
+	Truncated  bool                     `json:"truncated,omitempty"`
+	Incomplete bool                     `json:"incomplete,omitempty"`
 }

@@ -17,6 +17,13 @@ func TestStateFacts(t *testing.T) {
 		{"needs input", HostOnline, RunFacts{ExitCode: &need}, "needs_input", StateWaitingInput},
 		{"desktop pending", HostOnline, RunFacts{Mode: "desktop"}, "", StateRunning},
 		{"result alone unknown", HostOnline, RunFacts{ResultReady: true}, "", StateUnknown},
+		{"accepted background", HostOnline, RunFacts{Mode: "background"}, "accepted", StateRunning},
+		{"accepted but result ready", HostOnline, RunFacts{ResultReady: true}, "accepted", StateUnknown},
+		{"accepted unreachable", HostUnreachable, RunFacts{}, "accepted", StateUnknown},
+		{"accepted paused", HostOnline, RunFacts{PausedByHuman: true}, "accepted", StatePaused},
+		{"accepted needs input", HostOnline, RunFacts{LastHook: "needs_input"}, "accepted", StateWaitingInput},
+		{"accepted failed facts", HostOnline, RunFacts{ExitCode: &one}, "accepted", StateFailed},
+		{"accepted completed facts", HostOnline, RunFacts{ExitCode: &zero}, "accepted", StateCompleted},
 		{"cancelled", HostUnreachable, RunFacts{}, "cancelled", StateCancelled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,9 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"dist-agent/internal/defaults"
-	"gopkg.in/yaml.v3"
 )
 
 type SyncRequest struct {
@@ -30,24 +26,12 @@ type SyncRequest struct {
 	SyncHash  string `json:"sync_hash"`
 	BundleURL string `json:"bundle_url"`
 }
-type managedFile struct {
-	Hash    string `json:"hash"`
-	Before  []byte `json:"before,omitempty"`
-	Existed bool   `json:"existed"`
-}
-type syncManifest struct {
-	Files map[string]managedFile `json:"files"`
-}
 
 func digest(b []byte) string { h := sha256.Sum256(b); return "sha256:" + hex.EncodeToString(h[:]) }
 func (w *Worker) download(ctx context.Context, raw string, limit int64) ([]byte, error) {
-	u, e := url.Parse(raw)
-	if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, errors.New("非法下载 URL")
-	}
-	control, e := url.Parse(w.Config.ControlWSURL)
-	if e == nil && control.Host != "" && u.Host != control.Host {
-		return nil, errors.New("下载地址必须属于已配置 control")
+	u, e := w.downloadURL(raw)
+	if e != nil {
+		return nil, e
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if e != nil {
@@ -121,7 +105,7 @@ func unpackSync(b []byte, bundle string) (map[string][]byte, error) {
 	return files, nil
 }
 
-// ApplySync 只写本功能拥有的文件或配置段，备份原内容并在冲突时明确拒绝覆盖。
+// ApplySync 只在 dist-agent 自己的目录中原子替换完整同步包。
 func (w *Worker) ApplySync(ctx context.Context, q SyncRequest) error {
 	w.syncMu.Lock()
 	defer w.syncMu.Unlock()
@@ -139,249 +123,85 @@ func (w *Worker) ApplySync(ctx context.Context, q SyncRequest) error {
 	if e != nil {
 		return e
 	}
-	if e == nil {
-		if _, ok := files["AGENTS.md"]; !ok {
-			return errors.New("同步包缺少 AGENTS.md")
-		}
+	if _, ok := files["AGENTS.md"]; !ok {
+		return errors.New("同步包缺少 AGENTS.md")
 	}
-	userHome, e := os.UserHomeDir()
+	root := filepath.Join(w.Home, "synced")
+	if e = os.MkdirAll(root, 0700); e != nil {
+		return e
+	}
+	tmp, e := os.MkdirTemp(root, ".sync-")
 	if e != nil {
 		return e
 	}
-	if root := os.Getenv("DIST_AGENT_SYNC_HOME"); root != "" {
-		userHome = root
-	}
-	manifestPath := filepath.Join(w.Home, "synced", "manifest.json")
-	m := syncManifest{Files: map[string]managedFile{}}
-	if old, e := os.ReadFile(manifestPath); e == nil {
-		if e = json.Unmarshal(old, &m); e != nil {
+	defer os.RemoveAll(tmp)
+	for name, data := range files {
+		if e = AtomicWrite(filepath.Join(tmp, filepath.FromSlash(name)), data, 0600); e != nil {
 			return e
 		}
+	}
+	target, backup := filepath.Join(root, q.Bundle), filepath.Join(root, "."+q.Bundle+".old")
+	if e = os.RemoveAll(backup); e != nil {
+		return e
+	}
+	hadOld := false
+	if _, e = os.Lstat(target); e == nil {
+		if e = os.Rename(target, backup); e != nil {
+			return e
+		}
+		hadOld = true
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return e
 	}
-	desired := map[string][]byte{}
-	if rules, ok := files["AGENTS.md"]; ok {
-		root := filepath.Join(userHome, ".agents", "AGENTS.md")
-		if p, e := filepath.EvalSymlinks(root); e == nil {
-			root = p
+	if e = os.Rename(tmp, target); e != nil {
+		if hadOld {
+			_ = os.Rename(backup, target)
 		}
-		prior := []byte{}
-		if old, ok := m.Files[root]; ok {
-			prior = old.Before
-		} else if old, e := os.ReadFile(root); e == nil {
-			prior = old
-		}
-		if q.Bundle == "walkthrough" && len(bytes.TrimSpace(prior)) > 0 {
-			return errors.New("走查账户已有非本工具管理的全局规则；请使用干净账户或人工核对后同步")
-		}
-		desired[root] = append(append(append([]byte{}, prior...), []byte("\n<!-- dist-agent:start -->\n")...), append(rules, []byte("\n<!-- dist-agent:end -->\n")...)...)
-		for _, name := range []string{".codex/AGENTS.md", ".gemini/GEMINI.md", ".dsh/AGENTS.md"} {
-			target := filepath.Join(userHome, filepath.FromSlash(name))
-			if real, e := filepath.EvalSymlinks(target); e == nil && real == root {
-				continue
-			}
-			old, e := os.ReadFile(target)
-			if e != nil && !errors.Is(e, os.ErrNotExist) {
-				return e
-			}
-			if managed, ok := m.Files[target]; ok {
-				old = managed.Before
-			}
-			if q.Bundle == "walkthrough" && len(bytes.TrimSpace(old)) > 0 {
-				return fmt.Errorf("走查账户存在已有规则: %s", target)
-			}
-			desired[target] = append(append(append([]byte{}, old...), []byte("\n<!-- dist-agent:start -->\n")...), append(rules, []byte("\n<!-- dist-agent:end -->\n")...)...)
-		}
-	}
-	for name, data := range files {
-		if strings.HasPrefix(name, "skills/") {
-			for _, base := range []string{".agents", ".codex", ".gemini", ".dsh"} {
-				target := filepath.Join(userHome, base, filepath.FromSlash(name))
-				if old, e := os.ReadFile(target); e == nil {
-					if _, owned := m.Files[target]; !owned && !bytes.Equal(old, data) {
-						return fmt.Errorf("已有 Skill 冲突，未覆盖: %s", target)
-					}
-				}
-				desired[target] = data
-			}
-		}
-	}
-	if raw, ok := files["global-mcp.yaml"]; ok {
-		var doc struct {
-			Servers map[string]map[string]any `yaml:"mcpServers"`
-		}
-		if e = yaml.Unmarshal(raw, &doc); e != nil {
-			return e
-		}
-		if len(doc.Servers) == 0 {
-			return errors.New("global-mcp.yaml 需要 mcpServers 映射")
-		}
-		target := filepath.Join(userHome, ".gemini", "config", "mcp_config.json")
-		var base []byte
-		if owned, ok := m.Files[target]; ok {
-			base = owned.Before
-		} else {
-			base, _ = os.ReadFile(target)
-		}
-		var root map[string]any
-		if len(base) > 0 {
-			if e = json.Unmarshal(base, &root); e != nil {
-				return e
-			}
-		}
-		if root == nil {
-			root = map[string]any{}
-		}
-		servers, _ := root["mcpServers"].(map[string]any)
-		if servers == nil {
-			servers = map[string]any{}
-		}
-		for name, value := range doc.Servers {
-			if !defaults.ValidID(name) || len(name) > 32 {
-				return errors.New("MCP 名称需要为不超过 32 字符的字母数字短横线标识")
-			}
-			servers[name] = value
-		}
-		root["mcpServers"] = servers
-		desired[target], _ = json.MarshalIndent(root, "", "  ")
-		target = filepath.Join(userHome, ".codex", "config.toml")
-		if owned, ok := m.Files[target]; ok {
-			base = owned.Before
-		} else {
-			base, _ = os.ReadFile(target)
-		}
-		var add strings.Builder
-		for _, name := range sortedKeys(doc.Servers) {
-			base = []byte(removeTOMLServer(string(base), name))
-			add.WriteString("\n[mcp_servers." + strconv.Quote(name) + "]\n")
-			server := doc.Servers[name]
-			for _, key := range []string{"command", "args", "url", "bearer_token_env_var", "env", "env_http_headers", "headers"} {
-				if value, ok := server[key]; ok {
-					if key == "headers" {
-						key = "http_headers"
-					}
-					encoded, e := tomlValue(value)
-					if e != nil {
-						return e
-					}
-					add.WriteString(key + " = " + encoded + "\n")
-				}
-			}
-		}
-		desired[target] = append(append([]byte{}, base...), []byte(add.String())...)
-		// 在已有 Cordis patch 后追加本功能的条目，保留原配置。
-		target = filepath.Join(userHome, ".dsh", "cordis.patch.yml")
-		if owned, ok := m.Files[target]; ok {
-			base = owned.Before
-		} else {
-			base, _ = os.ReadFile(target)
-		}
-		patch := []any{}
-		for _, name := range sortedKeys(doc.Servers) {
-			cfg := map[string]any{"serverName": name}
-			for k, v := range doc.Servers[name] {
-				cfg[k] = v
-			}
-			if _, ok := cfg["url"]; ok {
-				cfg["transport"] = "streamable-http"
-			} else {
-				cfg["transport"] = "stdio"
-			}
-			patch = append(patch, map[string]any{"insert": []any{map[string]any{"id": "dist-global-" + name, "name": "@deepseek-ai/dsh-mcp-client", "config": cfg}}})
-		}
-		addition, e := yaml.Marshal(patch)
-		if e != nil {
-			return e
-		}
-		desired[target] = append(append(append([]byte{}, base...), '\n'), addition...)
-	}
-	for name, data := range files {
-		desired[filepath.Join(w.Home, "synced", q.Bundle, filepath.FromSlash(name))] = data
-	}
-	// 已有入口软链接继续使用；写入其真实目标，避免原子替换把链接变为副本。
-	normalized := map[string][]byte{}
-	for target, data := range desired {
-		resolved, err := resolveWriteTarget(target)
-		if err != nil {
-			return err
-		}
-		if previous, ok := normalized[resolved]; ok && !bytes.Equal(previous, data) {
-			return fmt.Errorf("多个配置入口指向同一文件但内容冲突: %s", resolved)
-		}
-		normalized[resolved] = data
-	}
-	desired = normalized
-	// 先验证全部文件，再执行写入；任何中途错误恢复本轮原内容。
-	released := map[string]bool{}
-	before := map[string]managedFile{}
-	next := syncManifest{Files: map[string]managedFile{}}
-	for target, old := range m.Files {
-		current, e := os.ReadFile(target)
-		if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return e
-		}
-		if e != nil || digest(current) != old.Hash {
-			return fmt.Errorf("同步文件已被本机修改，未覆盖: %s", target)
-		}
-		before[target] = managedFile{Before: current, Existed: true}
-		if _, keep := desired[target]; !keep && old.Existed {
-			desired[target] = old.Before
-			released[target] = true
-		}
-	}
-	for target, data := range desired {
-		current, e := os.ReadFile(target)
-		if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return e
-		}
-		before[target] = managedFile{Before: current, Existed: e == nil}
-		old, owned := m.Files[target]
-		if !owned {
-			old = managedFile{Before: current, Existed: e == nil}
-		}
-		old.Hash = digest(data)
-		if !released[target] {
-			next.Files[target] = old
-		}
-	}
-	backup := filepath.Join(w.Home, "sync-backups", time.Now().UTC().Format("20060102T150405.000000000"))
-	if e = WriteJSON(filepath.Join(backup, "before.json"), before); e != nil {
-		return e
-	}
-	rollback := func() {
-		for target, old := range before {
-			if old.Existed {
-				_ = AtomicWrite(target, old.Before, 0600)
-			} else {
-				_ = os.Remove(target)
-			}
-		}
-	}
-	for target, data := range desired {
-		if e = AtomicWrite(target, data, 0600); e != nil {
-			rollback()
-			return e
-		}
-	}
-	for target, old := range m.Files {
-		if _, ok := desired[target]; !ok && !old.Existed {
-			if e = os.Remove(target); e != nil && !errors.Is(e, os.ErrNotExist) {
-				rollback()
-				return e
-			}
-		}
-	}
-	if e = WriteJSON(manifestPath, next); e != nil {
-		rollback()
 		return e
 	}
 	w.mu.Lock()
-	w.policy.SyncHash = q.SyncHash
+	oldHash, oldBundle := w.policy.SyncHash, w.policy.SyncBundle
+	w.policy.SyncHash, w.policy.SyncBundle = q.SyncHash, q.Bundle
 	e = w.savePolicy()
+	if e != nil {
+		w.policy.SyncHash, w.policy.SyncBundle = oldHash, oldBundle
+	}
 	w.mu.Unlock()
+	if e != nil {
+		_ = os.RemoveAll(target)
+		if hadOld {
+			_ = os.Rename(backup, target)
+		}
+		return e
+	}
+	_ = os.RemoveAll(backup)
 	w.send("host.hello", w.Hello())
-	return e
+	return nil
+}
+
+// 旧版绝对 URL 仅用于提取路径；实际请求永远发往配置的 control。
+func (w *Worker) downloadURL(raw string) (*url.URL, error) {
+	u, e := url.Parse(raw)
+	if e != nil || u.User != nil || u.Fragment != "" || (u.Scheme != "" && u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("非法下载 URL")
+	}
+	if path.Clean(u.Path) != u.Path || strings.Contains(u.Path, `\`) || (!strings.HasPrefix(u.Path, "/v1/sync/") && !strings.HasPrefix(u.Path, "/v1/releases/")) {
+		return nil, errors.New("下载路径不允许")
+	}
+	control, e := url.Parse(w.Config.ControlWSURL)
+	if e != nil || control.Host == "" || control.User != nil {
+		return nil, errors.New("缺少合法 control_ws_url")
+	}
+	switch control.Scheme {
+	case "ws":
+		control.Scheme = "http"
+	case "wss":
+		control.Scheme = "https"
+	default:
+		return nil, errors.New("control_ws_url 协议非法")
+	}
+	control.Path, control.RawPath, control.RawQuery, control.Fragment = u.Path, u.RawPath, u.RawQuery, ""
+	return control, nil
 }
 func sortedKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
@@ -422,53 +242,5 @@ func tomlValue(v any) (string, error) {
 		return "{ " + strings.Join(out, ", ") + " }", nil
 	default:
 		return "", fmt.Errorf("不支持的 MCP 配置值 %T", v)
-	}
-}
-
-func removeTOMLServer(text, name string) string {
-	out := []string{}
-	skip := false
-	for _, line := range strings.Split(text, "\n") {
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "[") {
-			section := strings.Trim(trim, "[]")
-			plain := "mcp_servers." + name
-			quoted := "mcp_servers." + strconv.Quote(name)
-			skip = section == plain || section == quoted || strings.HasPrefix(section, plain+".") || strings.HasPrefix(section, quoted+".")
-		}
-		if !skip {
-			out = append(out, line)
-		}
-	}
-	return strings.TrimSpace(strings.Join(out, "\n")) + "\n"
-}
-
-func resolveWriteTarget(target string) (string, error) {
-	current := target
-	tail := []string{}
-	for {
-		info, e := os.Lstat(current)
-		if e == nil {
-			real, e := filepath.EvalSymlinks(current)
-			if e != nil {
-				return "", e
-			}
-			if len(tail) > 0 && !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-				return "", errors.New("同步目标父路径不是目录")
-			}
-			for i := len(tail) - 1; i >= 0; i-- {
-				real = filepath.Join(real, tail[i])
-			}
-			return real, nil
-		}
-		if !errors.Is(e, os.ErrNotExist) {
-			return "", e
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return "", e
-		}
-		tail = append(tail, filepath.Base(current))
-		current = parent
 	}
 }

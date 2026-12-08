@@ -170,3 +170,72 @@ func ChangedFiles(dir, baseline, tree string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// incrementalChanges 计算单次派单相对启动快照（preTree）的增量改动。
+// 没有快照时 known 为假（主控回退基线全量改动）；有快照时空切片表示本轮零改动。
+func incrementalChanges(dir, preTree, tree string) (files []string, known bool, err error) {
+	if preTree == "" {
+		return nil, false, nil
+	}
+	files, err = ChangedFiles(dir, preTree, tree)
+	return files, err == nil, err
+}
+
+// GitStatus 只读汇总仓库状态。路径相对仓库根目录；分离 HEAD 时 branch 为空串，
+// 仓库尚无提交时 head 与 last_commit 为空串，不属于任何 Git 仓库时返回明确错误。
+func GitStatus(dir string) (protocol.GitStatus, error) {
+	out := protocol.GitStatus{ChangedFiles: []string{}, UntrackedFiles: []string{}}
+	// 先探测 HEAD 所在仓库：-q 下退出码 1 表示分离 HEAD，其余失败说明不是 Git 仓库或 HEAD 不可读。
+	branch, e := git(dir, nil, "symbolic-ref", "--short", "-q", "HEAD")
+	var exit *exec.ExitError
+	if e == nil {
+		out.Branch = branch
+	} else if !errors.As(e, &exit) || exit.ExitCode() != 1 {
+		return out, fmt.Errorf("项目目录不是 Git 仓库或 HEAD 不可读: %w", e)
+	}
+	if head, e := Head(dir); e == nil {
+		out.Head = head
+		last, e := git(dir, nil, "log", "-1", "--format=%H%n%s")
+		if e != nil {
+			return out, e
+		}
+		hash, subject, _ := strings.Cut(last, "\n")
+		out.LastCommit = strings.TrimSpace(hash + " " + subject)
+	} else if out.Branch == "" {
+		// 分离 HEAD 必然指向已有提交；读不到说明仓库损坏，不能当作「尚无提交」。
+		return out, e
+	}
+	// -z 路径原样输出；条目形如「XY 路径」，状态码含前导空格，不能经会裁剪空白的文本输出转手。
+	c := exec.Command("git", "status", "--porcelain", "-z", "-unormal")
+	c.Dir = dir
+	// 只读查询不刷新索引，避免与工作机上正在执行的任务争抢 index.lock。
+	c.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
+	b, e := c.Output()
+	if e != nil {
+		return out, fmt.Errorf("git status --porcelain -z: %w: %s", e, strings.TrimSpace(stderr.String()))
+	}
+	entries := bytes.Split(bytes.TrimSuffix(b, []byte{0}), []byte{0})
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) == 0 {
+			continue
+		}
+		if len(entry) < 3 || entry[2] != ' ' {
+			return out, fmt.Errorf("无法解析 git status 条目: %q", entry)
+		}
+		path := string(entry[3:])
+		if string(entry[:2]) == "??" {
+			out.UntrackedFiles = append(out.UntrackedFiles, path)
+			continue
+		}
+		out.ChangedFiles = append(out.ChangedFiles, path)
+		if entry[0] == 'R' || entry[0] == 'C' {
+			// 重命名/复制为「新路径\0旧路径\0」两段式；旧路径紧随其后，不重复计入。
+			i++
+		}
+	}
+	out.Dirty = len(out.ChangedFiles)+len(out.UntrackedFiles) > 0
+	return out, nil
+}

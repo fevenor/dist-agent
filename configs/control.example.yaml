@@ -3,7 +3,8 @@ control_listen: "0.0.0.0:7700"
 local_api: "127.0.0.1:7701"
 auth_token: "replace-with-strong-lan-token"
 default_primary_host: "linux-main"
-default_mcp_backend: "serena" # serena | desktop-commander | none
+default_mcp_backend: "serena"   # serena | desktop-commander | none
+sync_cron: "0 9,21 * * *"   # 标准五段 Cron；空串关闭
 
 # 全局固定主机元数据（未登记的主机上线时默认以 host_id 展示并归为 dev 同步组）
 hosts:
