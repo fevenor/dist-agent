@@ -104,6 +104,9 @@ test('bridge stays loopback and preserves HTTP errors', async t => {
   assert.throws(() => createBridge({ controlApiUrl: 'http://192.0.2.1:7701' }), /环回/);
   const f = await fixture(t), bridge = createBridge({ controlApiUrl: f.url, autoStartControl: false });
   await bridge.ensure(); assert.deepEqual((await bridge.request('/local/state')).hosts, {});
+  const selection = { host_ids: ['linux-main', 'win-dev'] };
+  assert.deepEqual(await bridge.request('/local/upgrade', selection), { ok: true });
+  assert.deepEqual(f.calls.at(-1).body, selection);
 });
 test('host tools register on real Cordis context; no orchestration state in plugin', async t => {
   const f = await fixture(t), ctx = new Context(), tools = new Map();

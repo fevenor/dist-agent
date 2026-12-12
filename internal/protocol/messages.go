@@ -8,6 +8,13 @@ import (
 // ProtocolVersion 控制面协议主版本号（向后兼容新增可选字段时绝不递增）。
 const ProtocolVersion = 1
 
+const (
+	HeartbeatInterval    = 15 * time.Second
+	HeartbeatPingTimeout = 10 * time.Second
+	HeartbeatTimeout     = 45 * time.Second
+	HeartbeatMaxMisses   = 3
+)
+
 // ExitCodeNeedsInput 约定退出码：一次性 CLI 遇到需要人工拍板/授权时返回此退出码。
 const ExitCodeNeedsInput = 42
 
@@ -31,6 +38,7 @@ type HostHello struct {
 	BuildTime       string               `json:"build_time,omitempty"`
 	SyncHash        string               `json:"sync_hash"`
 	DiskFreeGB      float64              `json:"disk_free_gb"`
+	Draining        bool                 `json:"draining,omitempty"`
 	DesktopCapable  bool                 `json:"desktop_capable"`
 	DesktopPaused   bool                 `json:"desktop_paused"`
 	Agents          []string             `json:"agents"`

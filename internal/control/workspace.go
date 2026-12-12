@@ -124,7 +124,7 @@ func (s *Control) refreshProject(ctx context.Context, p defaults.Project) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if _, err := s.Call(ctx, p.PrimaryHost, "project.configure", p); err != nil {
+	if err := s.configureProject(ctx, p.PrimaryHost, p); err != nil {
 		return err
 	}
 	data, err := s.Call(ctx, p.PrimaryHost, "project.meta_pull", protocol.ProjectMetaPull{ProjectID: p.ID})

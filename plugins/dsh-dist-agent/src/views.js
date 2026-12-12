@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Icons } from './icons.js';
-import { formatDuration, formatTaskStart, shortHash, shortSessionId } from './utils.js';
+import { agentSessionId, formatSummaryPreview, groupAgentSessions, formatDuration, formatTaskStart, shortHash, shortSessionId } from './utils.js';
 
 const h = React.createElement;
 
@@ -235,6 +235,11 @@ function pickCurrentStage(wf, stages) {
     || stages[stages.length - 1];
 }
 
+function stageShortName(stage, t) {
+  return ['intake', 'detail_design', 'implement', 'freeze_smoke', 'verify', 'deliver', 'outline', 'ui_design'].includes(stage.id)
+    ? t(`workflow.short.${stage.id}`) : workflowStageLabel(stage, t);
+}
+
 export function WorkflowCard({ wf, t }) {
   const [showHistory, setShowHistory] = useState(false);
   const [showAll, setShowAll] = useState(false);
@@ -272,8 +277,7 @@ export function WorkflowCard({ wf, t }) {
         h('strong', null, currentStage?.status === 'waiting_user'
           ? t('workflow.waitingAt', { stage: workflowStageLabel(currentStage, t) })
           : t('workflow.currentAt', { stage: workflowStageLabel(currentStage, t) })),
-        h('span', null, `${doneCount}/${stages.length}`),
-        currentStage?.note && h('p', null, currentStage.note)),
+        h('span', null, ` · ${doneCount}/${stages.length}`)),
       h('button', {
         type: 'button',
         className: 'da-btn da-btn-ghost da-btn-sm',
@@ -281,7 +285,7 @@ export function WorkflowCard({ wf, t }) {
         onClick: () => setShowAll(v => !v),
       }, showAll ? t('workflow.hideStages') : t('workflow.showStages'))),
     h('div', { className: 'da-progress-rail', role: 'group', 'aria-label': t('workflow.stages') },
-      stages.map(stage => h('button', {
+      stages.map((stage, index) => h('button', {
         key: stage.id,
         type: 'button',
         className: 'da-progress-step',
@@ -289,10 +293,7 @@ export function WorkflowCard({ wf, t }) {
         'aria-pressed': selectedStage?.id === stage.id,
         title: workflowStageLabel(stage, t),
         onClick: () => setSelectedStageID(stage.id),
-      }, stage.status === 'done' ? Icons.check(11)
-        : stage.status === 'waiting_user' ? Icons.warning(11)
-        : stage.status === 'in_progress' ? h('span', { className: 'da-dot da-dot-pulse' })
-        : h('span', { className: 'da-progress-empty' })))),
+      }, h('span', null, `${index + 1}.${stageShortName(stage, t)}`)))),
     showAll
       ? h('div', { className: 'da-stage-detail' },
         stages.map(stage => h('div', { key: stage.id, style: { marginBottom: 6 } },
@@ -305,50 +306,68 @@ export function WorkflowCard({ wf, t }) {
   return h('article', { className: 'da-card' }, header, historyBlock, workflowBody);
 }
 
-export function TaskCard({ task, hostName, sessionTitle, workflowTitle, busy, onLogs, onCancel, onCopy, copiedId, t }) {
+function ErrorBadge({ category, t }) {
+  if (!category) return null;
+  const known = ['quota_exceeded', 'network_error', 'tool_error', 'business_or_test_failed', 'runtime_crash', 'out_of_scope'];
+  return h('span', { className: 'da-badge', 'data-tone': 'error', title: category },
+    known.includes(category) ? t(`errorCategory.${category}`) : category);
+}
+
+function taskTime(task, t) {
+  const started = task.started_at || task.event?.started_at;
+  const running = task.state === 'running';
+  const ended = running ? undefined : task.event?.finished_at || task.updated_at;
+  return {
+    label: formatTaskStart(started, ended, { running, locale: t('locale') }),
+    full: `${t('tasks.started')} ${started || '—'} · ${t('tasks.ended')} ${running ? t('status.running') : ended || '—'} · ${t('tasks.duration')} ${formatDuration(started, ended)}`,
+  };
+}
+
+function TaskSummary({ text, t }) {
   const [expanded, setExpanded] = useState(false);
+  return text && h('button', {
+    type: 'button', className: `da-summary ${expanded ? 'da-expanded' : ''}`,
+    'aria-expanded': expanded, onClick: () => setExpanded(v => !v),
+  }, expanded ? text : formatSummaryPreview(text, t));
+}
+
+function SessionLabel({ task, t }) {
+  const id = agentSessionId(task);
+  return task.request?.session_mode === 'new_clean'
+    ? h('span', { className: 'da-session-pill', 'data-mode': 'new_clean', title: id }, t('tasks.independent'))
+    : id && h('span', { className: 'da-mono', title: id }, shortSessionId(id));
+}
+
+export function TaskCard({ task, index, hostName, sessionTitle, workflowTitle, busy, onLogs, onCancel, onCopy, copiedId, t }) {
   const [showFiles, setShowFiles] = useState(false);
   const req = task.request ?? {};
   const ev = task.event ?? {};
   const id = req.dispatch_id;
-  const startedAt = task.started_at || ev.started_at;
-  const endedAt = ev.finished_at || task.updated_at;
   const terminal = ['completed', 'failed', 'cancelled'].includes(task.state);
-  const running = task.state === 'running';
-  const settledForInput = ['waiting_input', 'paused'].includes(task.state);
-  const elapsed = formatTaskStart(startedAt, terminal || settledForInput ? endedAt : undefined, {
-    running,
-    locale: t('locale') === 'en' ? 'en' : 'zh',
-  });
-  const fullTime = `${t('tasks.started')} ${startedAt || '—'} · ${t('tasks.ended')} ${terminal || settledForInput ? (endedAt || '—') : t('status.running')} · ${t('tasks.duration')} ${formatDuration(startedAt, terminal || settledForInput ? endedAt : undefined)}`;
-  const sessionMode = req.session_mode || 'new';
-  const agentSessionId = ev.session_id || req.session_id;
-  const title = resolveTaskTitle(task, workflowTitle);
+  const time = taskTime(task, t);
+  const title = resolveTaskTitle({ request: req }, workflowTitle) || resolveTaskTitle(task);
+  const nested = index != null;
 
-  return h('article', { className: 'da-card' },
+  return h('article', { className: nested ? 'da-task-detail' : 'da-card' },
     h('div', { className: 'da-card-head' },
       h('div', { style: { minWidth: 0 } },
+        nested && h('span', { className: 'da-muted', title: agentSessionId(task) },
+          `#${index + 1} ${t(`sessionMode.${req.session_mode || 'new'}`)}`),
         h('div', { className: 'da-card-title' }, title),
         h('div', { className: 'da-meta-row' },
-          h('span', null, sessionTitle ? `${t('tasks.session')}: ${sessionTitle}` : `${t('tasks.source')}: ${t('tasks.directSource')}`),
+          !nested && sessionTitle && h('span', null, `${t('tasks.session')}: ${sessionTitle}`),
           hostName && h('span', null, hostName),
           req.agent_name && h('span', { className: 'da-mono' }, req.agent_name),
-          elapsed && h('span', { title: fullTime }, elapsed))),
-      h(Badge, { tone: toneForTask(task.state), pulse: running }, t(`status.${task.state || 'unknown'}`))),
+          req.role && h('span', null, req.role),
+          time.label && h('span', { title: time.full }, time.label))),
+      h(Badge, { tone: toneForTask(task.state), pulse: task.state === 'running' }, t(`status.${task.state || 'unknown'}`))),
 
     h('div', { className: 'da-meta-row' },
-      h('span', { className: 'da-session-pill', 'data-mode': sessionMode },
-        t(`sessionMode.${sessionMode}`),
-        agentSessionId ? ` #${shortHash(agentSessionId, 8)}` : ''),
+      (!nested || req.session_mode === 'new_clean') && h(SessionLabel, { task, t }),
       workflowTitle && h('span', null, `${t('tasks.workflow')}: ${workflowTitle}`),
       h('span', { className: 'da-mono', title: t('tasks.dispatchId') }, id),
-      ev.error_category && h(Badge, { tone: 'error' }, ev.error_category)),
-
-    ev.summary && h('p', {
-      className: `da-summary ${expanded ? 'da-expanded' : ''}`,
-      onClick: () => setExpanded(v => !v),
-      style: { cursor: 'pointer' },
-    }, ev.summary),
+      h(ErrorBadge, { category: ev.error_category, t })),
+    h(TaskSummary, { text: ev.summary, t }),
 
     task.out_of_scope_warning && h('div', { className: 'da-banner da-banner-error', style: { marginTop: 8, flexDirection: 'column', gap: 4 } },
       h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' } },
@@ -368,8 +387,8 @@ export function TaskCard({ task, hostName, sessionTitle, workflowTitle, busy, on
         type: 'button',
         className: 'da-btn da-btn-sm',
         disabled: busy,
-        onClick: () => onLogs(id, fullTime),
-      }, Icons.terminal(12), t('tasks.logs')),
+        onClick: () => onLogs(id, time.full),
+      }, Icons.terminal(12), t(nested ? 'tasks.logs' : 'tasks.latestLogs')),
       h('button', {
         type: 'button',
         className: 'da-btn da-btn-sm',
@@ -413,73 +432,102 @@ export function LogDrawer({ log, logFile, busy, copiedKey, logRef, onSwitchFile,
     h('pre', { className: 'da-log-pre' }, log.text || t('noLogs')));
 }
 
-export function OverviewTaskTreeSection({
-  groups,
-  projectMap,
-  hostMap,
-  sessionMap,
-  workflowMap,
-  sortTasksFn,
-  busy,
-  copiedKey,
-  onCopy,
-  onLogs,
-  onCancel,
-  t,
-}) {
-  const sortList = sortTasksFn || (items => items);
+function recentTime(ms, t) {
+  if (!ms) return '';
+  const date = new Date(ms);
+  return date.toLocaleString(t('locale'), { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function TaskHistory({ group, hostMap, workflowMap, ...props }) {
+  return h('div', { className: 'da-history' }, group.tasks.map((task, index) => {
+    const req = task.request;
+    return h(TaskCard, {
+      ...props, key: req.dispatch_id, task, index,
+      hostName: hostMap?.[req.host_id]?.display_name || req.host_id,
+      workflowTitle: workflowMap?.[req.workflow_id]?.title,
+    });
+  }));
+}
+
+function BranchRow({ expanded, toggle, id, showId = true, label, state, count, updated, t }) {
+  return h('button', { type: 'button', className: 'da-tree-session-head', 'aria-expanded': expanded, onClick: toggle },
+    expanded ? Icons.chevronDown(12) : Icons.chevronRight(12),
+    h('span', { className: 'da-dot', 'data-tone': toneForTask(state), title: t(`status.${state}`) }),
+    h('strong', { title: id || label }, label),
+    id && showId && h('span', { className: 'da-mono', title: id }, shortSessionId(id)),
+    h('span', { className: 'da-muted' }, count),
+    h('time', { className: 'da-muted' }, recentTime(updated, t)));
+}
+
+export function AgentSessionCard({ group, compact, ...props }) {
+  const { latest, active, tasks, id, state, updated } = group;
+  const { t, hostMap, workflowMap, sessionMap, onLogs, onCancel, busy } = props;
+  const [manual, setManual] = useState(null);
+  const expanded = manual ?? !!active;
+  const toggle = () => setManual(!expanded);
+  const req = latest.request;
+  const workflowTitle = workflowMap?.[req.workflow_id]?.title;
+  const sessionTitle = sessionMap?.[req.owner_session_id]?.title;
+  const hostName = hostMap?.[req.host_id]?.display_name || req.host_id;
+  const label = req.title?.trim() || resolveTaskTitle({ request: req }, workflowTitle);
+  const count = t('tasks.count', { count: tasks.length });
+  const history = expanded && h(TaskHistory, { group, ...props });
+  if (compact) return h('div', { className: 'da-tree-agent' },
+    h(BranchRow, { expanded, toggle, label, id, state, count, updated, t }), history);
+  if (tasks.length === 1) return h(TaskCard, { ...props, task: latest, hostName, sessionTitle, workflowTitle });
+
+  return h('article', { className: 'da-card da-agent-group' },
+    h('button', { type: 'button', className: 'da-group-toggle', 'aria-expanded': expanded, onClick: toggle },
+      expanded ? Icons.chevronDown(14) : Icons.chevronRight(14),
+      h('span', { className: 'da-card-title' }, label),
+      h(Badge, { tone: toneForTask(state), pulse: state === 'running' }, t(`status.${state}`))),
+    h('div', { className: 'da-meta-row' },
+      [hostName, req.agent_name, req.role].filter(Boolean).join(' · '),
+      h(SessionLabel, { task: latest, t }),
+      h('span', null, count), h('time', null, recentTime(updated, t)),
+      h(ErrorBadge, { category: latest.event?.error_category, t })),
+    h(TaskSummary, { key: req.dispatch_id, text: latest.event?.summary, t }),
+    h('div', { className: 'da-actions' },
+      h('button', { type: 'button', className: 'da-btn da-btn-sm', disabled: busy,
+        onClick: () => onLogs(req.dispatch_id, taskTime(latest, t).full) }, Icons.terminal(12), t('tasks.latestLogs')),
+      active && h('button', { type: 'button', className: 'da-btn da-btn-danger da-btn-sm', disabled: busy,
+        onClick: () => onCancel(active.request.dispatch_id) }, t('tasks.cancel'))),
+    history);
+}
+
+function OwnerSession({ sid, tasks, ...props }) {
+  const { t, sessionMap } = props;
+  const groups = groupAgentSessions(tasks);
+  const [manual, setManual] = useState(null);
+  const expanded = manual ?? !!groups[0].active;
+  const title = sessionMap?.[sid]?.title?.trim();
+  const label = sid ? title || `${t('tasks.session')} ${shortSessionId(sid)}` : t('overview.directTasks');
+  const updated = Math.max(Date.parse(sessionMap?.[sid]?.updated_at) || 0, ...groups.map(g => g.updated));
+  return h('div', { className: 'da-tree-session' },
+    h(BranchRow, { expanded, toggle: () => setManual(!expanded), label, id: sid, showId: !!title,
+      state: groups[0].state, count: t('tasks.branchCount', { groups: groups.length, count: tasks.length }), updated, t }),
+    expanded && groups.map(group => h(AgentSessionCard, { ...props, key: group.key, group, compact: true })));
+}
+
+export function OverviewTaskTreeSection({ groups, projectMap, copiedKey, ...props }) {
+  const { t, hostMap } = props;
   return h('section', { className: 'da-section' },
     h('div', { className: 'da-section-head' },
       h('h3', { className: 'da-section-title' }, Icons.layers(14), t('overview.taskTree'))),
-    groups.length
-      ? groups.map(group => {
-        const project = projectMap?.[group.projectId];
-        const host = hostMap?.[project?.primary_host];
-        const sortedSessions = [...group.sessions.entries()].sort(([a], [b]) =>
-          (sessionMap?.[b]?.updated_at || '').localeCompare(sessionMap?.[a]?.updated_at || ''));
-        return h('article', { className: 'da-tree-ws', key: group.projectId },
-          h('div', { className: 'da-card-title' }, group.projectId),
-          h('div', { className: 'da-meta-row' },
-            `${host?.display_name || project?.primary_host || '—'} · ~/projects/${project?.rel_path || group.projectId}`),
-          sortedSessions.map(([sid, sessionTasks]) => {
-            const sMeta = sessionMap?.[sid];
-            const sTitle = sMeta?.title || `${t('tasks.session')} ${shortSessionId(sid)}`;
-            return h('div', { key: sid, className: 'da-tree-session' },
-              h('div', { className: 'da-tree-session-head' },
-                h('strong', null, sTitle),
-                h('span', { className: 'da-mono da-muted', title: sid }, shortSessionId(sid))),
-              h('div', { className: 'da-grid' },
-                sortList(sessionTasks).map(task => h(TaskCard, {
-                  key: task.request?.dispatch_id,
-                  task,
-                  sessionTitle: sTitle,
-                  workflowTitle: workflowMap?.[task.request?.workflow_id]?.title || '',
-                  hostName: hostMap?.[task.request?.host_id]?.display_name || task.request?.host_id,
-                  busy,
-                  copiedId: copiedKey,
-                  onCopy,
-                  onLogs,
-                  onCancel,
-                  t,
-                }))));
-          }),
-          group.direct.length > 0 && h('details', { className: 'da-tree-direct' },
-            h('summary', { className: 'da-card-title' }, `${t('overview.directTasks')} (${group.direct.length})`),
-            h('div', { className: 'da-grid', style: { marginTop: 8 } },
-              sortList(group.direct).map(task => h(TaskCard, {
-                key: task.request?.dispatch_id,
-                task,
-                workflowTitle: workflowMap?.[task.request?.workflow_id]?.title || '',
-                hostName: hostMap?.[task.request?.host_id]?.display_name || task.request?.host_id,
-                busy,
-                copiedId: copiedKey,
-                onCopy,
-                onLogs,
-                onCancel,
-                t,
-              })))));
-      })
-      : h('div', { className: 'da-empty' }, t('overview.noTasks')));
+    groups.length ? groups.map(group => {
+      const project = projectMap?.[group.projectId];
+      const host = hostMap?.[project?.primary_host];
+      const sessions = [...group.sessions.entries()];
+      if (group.direct.length) sessions.push(['', group.direct]);
+      const recent = ([sid, tasks]) => Math.max(Date.parse(props.sessionMap?.[sid]?.updated_at) || 0,
+        ...tasks.map(task => Date.parse(task.updated_at || task.started_at) || 0));
+      sessions.sort((a, b) => recent(b) - recent(a));
+      return h('article', { className: 'da-tree-ws', key: group.projectId },
+        h('div', { className: 'da-card-title' }, group.projectId),
+        h('div', { className: 'da-meta-row' },
+          `${host?.display_name || project?.primary_host || '—'} · ~/projects/${project?.rel_path || group.projectId}`),
+        sessions.map(([sid, tasks]) => h(OwnerSession, { ...props, key: sid, sid, tasks, copiedId: copiedKey })));
+    }) : h('div', { className: 'da-empty' }, t('overview.noTasks')));
 }
 
 export function OverviewHostsSection({

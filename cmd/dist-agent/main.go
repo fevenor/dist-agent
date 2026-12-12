@@ -191,6 +191,9 @@ func localAction(args []string) error {
 	}
 	b, _ := json.Marshal(map[string]string{"host_id": *host, "version": *version})
 	client := http.Client{Timeout: 5 * time.Minute}
+	if args[0] == "upgrade" {
+		client.Timeout = 0
+	} // 服务端逐机限制下载、排水和替换时间。
 	resp, e := client.Post(strings.TrimRight(*api, "/")+"/local/"+args[0], "application/json", bytes.NewReader(b))
 	if e != nil {
 		return e

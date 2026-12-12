@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -90,7 +91,7 @@ func ExecuteRun(home, id string) error {
 	if e = AtomicWrite(filepath.Join(s.LogDir(id), "prompt.txt"), []byte(first(r.Prompt, r.Request.Payload.Prompt)), 0600); e != nil {
 		return e
 	}
-	logFile, e := os.OpenFile(filepath.Join(s.LogDir(id), "output.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	logFile, e := openOutputLog(s.LogDir(id), outputLogLimit)
 	if e != nil {
 		return e
 	}
@@ -106,6 +107,8 @@ func ExecuteRun(home, id string) error {
 		}
 		cmd.Stdin = strings.NewReader(prompt)
 	}
+	// 轮转写入使用管道，避免子进程退出后其后代持有描述符使 Wait 永久阻塞。
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	prepareCommand(cmd)
@@ -118,13 +121,13 @@ func ExecuteRun(home, id string) error {
 	r.ProcessPID = cmd.Process.Pid
 	r.Stage = "running"
 	r.Event.Event = "started"
-	if e = s.Save(&r); e != nil {
-		_ = killCommand(cmd)
-		_ = cmd.Wait()
-		return e
-	}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	if e = s.Save(&r); e != nil {
+		_ = killCommand(cmd)
+		<-done
+		return e
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	duration := time.Duration(r.Request.TimeoutSec) * time.Second
@@ -143,10 +146,12 @@ loop:
 		case waitErr = <-done:
 			break loop
 		case <-timer.C:
-			timedout = true
-			_ = killCommand(cmd)
+			if !cancelled {
+				timedout = true
+				_ = killCommand(cmd)
+			}
 		case <-ticker.C:
-			if _, e = os.Stat(filepath.Join(home, "runs", id+".cancel")); e == nil && !cancelled {
+			if _, e = os.Stat(filepath.Join(home, "runs", id+".cancel")); e == nil && !cancelled && !timedout {
 				cancelled = true
 				_ = killCommand(cmd)
 			}
@@ -158,7 +163,7 @@ loop:
 			}
 		}
 	}
-	_ = logFile.Sync()
+	_ = logFile.file.Sync()
 	logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, true)
 	r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
 	r.Event.Event, r.Event.Summary, r.Event.ErrorCategory, r.Event.NeedsInputReason = parsed.Event, parsed.Summary, parsed.ErrorCategory, parsed.NeedsInputReason
@@ -263,6 +268,9 @@ func containsAny(s string, subs ...string) bool {
 	return false
 }
 
+// 状态码与 HTTP/网关语义共现，行号或断言中的独立数字不算网关错误。
+var gatewayFailure = regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?|status(?: code)?|gateway|upstream|server|cloudflare|error)[ :=-]+(?:502|503|504|522)\b|\b(?:502|503|504|522)[ \t]+(?:bad gateway|service unavailable|gateway|cloudflare|upstream|server error|api_error|\{[^\n]*"api_error")`)
+
 // 429 仅在与限流语义词共现时判定配额，避免行号、提交哈希或断言数值误伤。
 func classifyFailure(s string) string {
 	s = strings.ToLower(s)
@@ -270,7 +278,7 @@ func classifyFailure(s string) string {
 	case strings.Contains(s, "quota") || strings.Contains(s, "rate limit") || strings.Contains(s, "too many requests") || strings.Contains(s, "使用上限") ||
 		(strings.Contains(s, "429") && containsAny(s, "too many", "requests", "rate", "limit", "quota", "上限", "http")):
 		return "quota_exceeded"
-	case strings.Contains(s, "connection") || strings.Contains(s, "network"):
+	case containsAny(s, "connection", "network", "timeout", "timed out", "econnreset", "econnrefused", "dsh: server:") || gatewayFailure.MatchString(s):
 		return "network_error"
 	case strings.Contains(s, "permission") || strings.Contains(s, "tool error"):
 		return "tool_error"
@@ -280,6 +288,7 @@ func classifyFailure(s string) string {
 }
 
 type agentLogReader struct {
+	info    os.FileInfo
 	offset  int64
 	pending []byte
 	discard bool
@@ -291,12 +300,32 @@ func (l *agentLogReader) read(path string, event *protocol.TaskEvent, final bool
 		return
 	}
 	defer f.Close()
-	if info, err := f.Stat(); err == nil && info.Size() < l.offset {
-		l.offset = 0
-		l.pending = nil
-		l.discard = false
+	info, err := f.Stat()
+	if err != nil {
+		return
 	}
-	if _, err = f.Seek(l.offset, io.SeekStart); err != nil {
+	if l.info == nil || !os.SameFile(l.info, info) {
+		// 读完上一份日志的尾部，跨轮转拼接尚未结束的 JSON 行。
+		if prev, err := os.Open(path + ".1"); err == nil {
+			if prior, err := prev.Stat(); err == nil {
+				if l.info == nil || !os.SameFile(l.info, prior) {
+					*l = agentLogReader{}
+				}
+				l.readFile(prev, event, false)
+			}
+			prev.Close()
+		} else {
+			*l = agentLogReader{}
+		}
+		l.offset = 0
+	} else if info.Size() < l.offset {
+		*l = agentLogReader{}
+	}
+	l.info = info
+	l.readFile(f, event, final)
+}
+func (l *agentLogReader) readFile(f *os.File, event *protocol.TaskEvent, final bool) {
+	if _, err := f.Seek(l.offset, io.SeekStart); err != nil {
 		return
 	}
 	reader := bufio.NewReaderSize(f, 64<<10)
@@ -547,4 +576,16 @@ func waitContext(ctx context.Context, d time.Duration) bool {
 	case <-t.C:
 		return true
 	}
+}
+
+func waitForExit(grace time.Duration, exited func() bool) bool {
+	deadline := time.Now().Add(grace)
+	for !exited() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		time.Sleep(min(remaining, 20*time.Millisecond))
+	}
+	return true
 }

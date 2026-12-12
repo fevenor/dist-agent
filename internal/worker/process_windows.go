@@ -3,11 +3,13 @@
 package worker
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -29,7 +31,19 @@ func processAlive(pid int) bool {
 func prepareCommand(c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000200, HideWindow: true}
 }
-func killCommand(c *exec.Cmd) error {
+func killCommand(c *exec.Cmd) error { return stopCommand(c, 2*time.Second) }
+func stopCommand(c *exec.Cmd, grace time.Duration) error {
+	pid := strconv.Itoa(c.Process.Pid)
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "taskkill", "/T", "/PID", pid).Run()
+	deadline, _ := ctx.Deadline()
+	if waitForExit(time.Until(deadline), func() bool { return !processAlive(c.Process.Pid) }) {
+		return nil
+	}
+	return forceKillCommand(c)
+}
+func forceKillCommand(c *exec.Cmd) error {
 	return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(c.Process.Pid)).Run()
 }
 func launchRunner(exe, home, id string) error {
@@ -65,9 +79,3 @@ func diskFreeGB(path string) float64 {
 	return float64(available) / (1 << 30)
 }
 func processDescription(id string) string { return "dist-agent-" + id }
-func terminatePID(pid int) error {
-	if pid <= 0 {
-		return nil
-	}
-	return exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
-}

@@ -5,7 +5,7 @@ import {
   classifyHostVersion,
   computeOverviewBadge,
   filterTasks,
-  shortSessionId,
+  shortSessionId, groupAgentSessions, formatSummaryPreview,
   sortTasks,
   nextCronRun,
   resolveScope,
@@ -243,8 +243,8 @@ test('workflow ownership matches session_ids while tasks keep filtering by owner
 
 test('shortSessionId strips the fixed session- prefix before taking the short hash', () => {
   // DSH 会话 ID 固定以 session- 开头：直接截前 8 位只会得到前缀
-  assert.equal(shortSessionId('session-0f58688e-d550-4d32-8456-e4f47a511e56'), '0f58688e');
-  assert.equal(shortSessionId('session-a649a3c1-cbe5-45ee-b91c-75493b736f0e'), 'a649a3c1');
+  assert.equal(shortSessionId('session-0f58688e-d550-4d32-8456-e4f47a511e56'), '0f58..1e56');
+  assert.equal(shortSessionId('session-a649a3c1-cbe5-45ee-b91c-75493b736f0e'), 'a649..6f0e');
   // 非 session- 形态的标识保持原样截取；过短则完整返回
   assert.equal(shortSessionId('01a25d79-54de-73d0'), '01a25d79');
   assert.equal(shortSessionId('abcdef', 8), 'abcdef');
@@ -256,7 +256,7 @@ test('shortSessionId strips the fixed session- prefix before taking the short ha
 test('client.js renders through views.js and leaves no scope switcher or superseded inline components behind', async () => {
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8');
   assert.match(source, /from '\.\/views\.js'/);
-  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'TaskCard', 'LogDrawer',
+  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'AgentSessionCard', 'LogDrawer',
     'OverviewTaskTreeSection', 'OverviewHostsSection', 'OverviewAssetsSection', 'SettingsView']) {
     assert.match(source, new RegExp(`\\bh\\(${component},`), component);
   }
@@ -276,4 +276,28 @@ test('client.js renders through views.js and leaves no scope switcher or superse
   assert.match(source, /export const inject = \['remote', 'slots', 'locale'\];/);
   assert.match(source, /export async function apply\(ctx\)/);
   assert.match(source, /export function unwrapRemote\(result\)/);
+});
+
+test('session grouping uses full IDs, chronological history and separate unassigned tasks', () => {
+  const id = 'session-01928374-1111-7111-8111-12345678aaaa';
+  const other = id.replace('aaaa', 'bbbb');
+  assert.notEqual(shortSessionId(id), shortSessionId(other));
+  const tasks = [3, 2, 1, 4, 5].map(n => ({
+    started_at: `2026-12-01T10:0${n}:00Z`, state: n === 1 ? 'paused' : 'completed',
+    request: { dispatch_id: String(n), session_id: n < 3 ? id : undefined },
+    event: { session_id: n === 2 ? other : n === 3 ? id : undefined },
+  }));
+  const groups = groupAgentSessions(tasks);
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0].id, id);
+  assert.equal(groups[0].state, 'paused');
+  assert.deepEqual(groups[0].tasks.map(task => task.request.dispatch_id), ['1', '3']);
+  assert.equal(groups[0].latest, tasks[0]);
+  assert.equal(groups.filter(g => !g.id).length, 2);
+});
+
+test('summary previews strip Markdown while preserving real diagnostics', () => {
+  assert.equal(formatSummaryPreview('### **结论**\n```js\nconst x = 2\n```'), '结论 const x = 2');
+  assert.equal(formatSummaryPreview('522 {"type":"api_error","request_id":"","error":{"type":"api_error","message":""'), '上游服务返回 HTTP 522 (api_error)');
+  assert.match(formatSummaryPreview('522 {"type":"api_error","request_id":"useful"}'), /useful/);
 });

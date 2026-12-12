@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"dist-agent/internal/defaults"
@@ -172,80 +174,105 @@ func (w *Worker) Connect(ctx context.Context) error {
 		}
 	})
 	defer w.SetEmitter(nil)
-	delay := time.Second
+	w.connect(ctx, events, protocol.HeartbeatTimeout, time.Second)
+	return nil
+}
+
+func (w *Worker) connect(ctx context.Context, events <-chan protocol.Envelope, readTimeout, initialDelay time.Duration) {
+	delay := initialDelay
 	for ctx.Err() == nil {
-		conn, _, e := websocket.Dial(ctx, w.Config.ControlWSURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + w.Config.AuthToken}}})
-		if e != nil {
-			log.Printf("控制面连接失败，将重连: %v", e)
-			if !waitContext(ctx, delay) {
-				return nil
+		dial, cancel := context.WithTimeout(ctx, protocol.HeartbeatTimeout)
+		conn, _, err := websocket.Dial(dial, w.Config.ControlWSURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + w.Config.AuthToken}}})
+		cancel()
+		if err != nil {
+			log.Printf("控制面连接失败，将重连: %v", err)
+		} else {
+			start := time.Now()
+			w.runSession(ctx, conn, events, readTimeout)
+			if time.Since(start) >= time.Minute {
+				delay = initialDelay
 			}
-			if delay < 30*time.Second {
-				delay *= 2
+		}
+		if !waitContext(ctx, time.Duration(rand.Int64N(int64(delay)+1))) {
+			return
+		}
+		delay = min(30*time.Second, 2*delay)
+	}
+}
+
+func (w *Worker) runSession(ctx context.Context, conn *websocket.Conn, events <-chan protocol.Envelope, readTimeout time.Duration) {
+	defer conn.CloseNow()
+	conn.SetReadLimit(8 << 20)
+	for len(events) > 0 {
+		<-events
+	}
+	session, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// coder/websocket 的 Read 不返回控制帧。用主动 Ping 的真实 Pong 和业务帧共同续期读上下文。
+	deadline := time.AfterFunc(readTimeout, cancel)
+	defer deadline.Stop()
+	b, _ := json.Marshal(protocol.Message("host.hello", "", w.Hello()))
+	if conn.Write(session, websocket.MessageText, b) != nil {
+		return
+	}
+	w.setConnected(true)
+	defer w.setConnected(false)
+	var writers sync.WaitGroup
+	writers.Go(func() {
+		defer cancel()
+		for {
+			select {
+			case <-session.Done():
+				return
+			case m := <-events:
+				b, _ := json.Marshal(m)
+				if conn.Write(session, websocket.MessageText, b) != nil {
+					return
+				}
 			}
-			continue
 		}
-		delay = time.Second
-		w.setConnected(true)
-		conn.SetReadLimit(8 << 20)
-		for len(events) > 0 {
-			<-events
+	})
+	writers.Go(func() {
+		ticker := time.NewTicker(protocol.HeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-session.Done():
+				return
+			case <-ticker.C:
+				ping, stop := context.WithTimeout(session, protocol.HeartbeatPingTimeout)
+				err := conn.Ping(ping)
+				stop()
+				if err == nil && session.Err() == nil {
+					deadline.Reset(readTimeout)
+				}
+			}
 		}
-		session, cancel := context.WithCancel(ctx)
-		hello := protocol.Message("host.hello", "", w.Hello())
-		b, _ := json.Marshal(hello)
-		if e = conn.Write(session, websocket.MessageText, b); e != nil {
-			cancel()
-			_ = conn.CloseNow()
+	})
+	defer func() { cancel(); writers.Wait() }()
+	for {
+		_, b, err := conn.Read(session)
+		if err != nil {
+			return
+		}
+		deadline.Reset(readTimeout)
+		var m protocol.Envelope
+		if json.Unmarshal(b, &m) != nil || m.Type == "command.result" {
 			continue
 		}
 		go func() {
-			defer cancel()
-			for {
-				select {
-				case <-session.Done():
-					return
-				case m := <-events:
-					b, _ := json.Marshal(m)
-					if conn.Write(session, websocket.MessageText, b) != nil {
-						return
-					}
-				}
-			}
-		}()
-		for {
-			_, b, e := conn.Read(session)
+			data, e := w.HandleCommand(session, m.Type, m.Payload)
+			result := protocol.CommandResult{}
 			if e != nil {
-				break
+				result.Error = e.Error()
+			} else {
+				result.Data, _ = json.Marshal(data)
 			}
-			var m protocol.Envelope
-			if json.Unmarshal(b, &m) != nil {
-				continue
-			}
-			if m.Type == "command.result" {
-				continue
-			}
-			go func(m protocol.Envelope) {
-				data, e := w.HandleCommand(session, m.Type, m.Payload)
-				result := protocol.CommandResult{}
-				if e != nil {
-					result.Error = e.Error()
-				} else {
-					result.Data, _ = json.Marshal(data)
-				}
-				response := protocol.Message("command.result", m.ID, result)
-				b, _ := json.Marshal(response)
-				_ = conn.Write(session, websocket.MessageText, b)
-			}(m)
-		}
-		cancel()
-		w.setConnected(false)
-		_ = conn.CloseNow()
-		if !waitContext(ctx, time.Second) {
-			return nil
-		}
+			response := protocol.Message("command.result", m.ID, result)
+			b, _ := json.Marshal(response)
+			_ = conn.Write(session, websocket.MessageText, b)
+		}()
 	}
-	return nil
 }
 func (w *Worker) HandleCommand(ctx context.Context, kind string, raw json.RawMessage) (any, error) {
 	switch kind {

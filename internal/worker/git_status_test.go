@@ -98,7 +98,7 @@ func TestGitStatusEmptyAndMissingRepositories(t *testing.T) {
 	if e != nil || status.Head != "" || status.LastCommit != "" || status.Branch == "" || status.Dirty || status.ChangedFiles == nil || status.UntrackedFiles == nil {
 		t.Fatalf("尚无提交的仓库应返回空 head/last_commit: %+v (%v)", status, e)
 	}
-	nonGit := filepath.Dir(empty)
+	nonGit := t.TempDir() // 与 empty 同级，向上搜索时才会命中上面设置的边界。
 	if _, e = GitStatus(nonGit); e == nil || !strings.Contains(e.Error(), "不是 Git 仓库") {
 		t.Fatalf("非 Git 仓库应返回明确错误: %v", e)
 	}

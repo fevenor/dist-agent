@@ -13,7 +13,7 @@ import {
   resolveScope,
   safeParseJSON,
   shortHash,
-  sortTasks,
+  groupAgentSessions,
   validateCron,
 } from './utils.js';
 import { AddHostModal, AssetsModal, UpgradeModal, WorkspacePickerModal } from './modals.js';
@@ -25,7 +25,7 @@ import {
   OverviewTaskTreeSection,
   PanelHeader,
   SettingsView,
-  TaskCard,
+  AgentSessionCard,
   WorkflowCard,
   WorkspaceContextBar,
 } from './views.js';
@@ -260,7 +260,6 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
   function copyDispatchId(id) { void handleCopy(id, id); }
   function cancelTask(id) { void runAction('cancel', { dispatch_id: id }); }
   function openLogs(id, timeMeta) { void loadLogs(id, 'output.log', timeMeta); }
-  const workflowTitleOf = task => workflowsById[task.request?.workflow_id]?.title || '';
 
   return h('section', { className: 'da-panel', 'aria-label': t('title') },
     h('style', null, styles),
@@ -323,12 +322,8 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         /* 主机执行卡片列表 */
         tasks.length > 0
           ? h('div', { className: 'da-grid da-grid-2' },
-            sortTasks(tasks).map(task => h(TaskCard, {
-              key: task.request?.dispatch_id,
-              task,
-              hostName: hostMap[task.request?.host_id]?.display_name || task.request?.host_id,
-              sessionTitle: sessionMap[task.request?.owner_session_id]?.title,
-              workflowTitle: workflowTitleOf(task),
+            groupAgentSessions(tasks).map(group => h(AgentSessionCard, {
+              key: group.key, group, hostMap, sessionMap, workflowMap: workflowsById,
               busy,
               copiedId: copiedKey,
               onCopy: copyDispatchId,
@@ -352,7 +347,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           t,
         })),
 
-      /* Tab 2：总览（全局工作区 → 会话 → 任务树、主机与升级、资产） */
+      /* Tab 2：总览（工作区 → 主会话 → 子会话 → 任务树、主机与升级、资产） */
       mainTab === 'overview' && h('div', { className: 'da-stack' },
         h(OverviewTaskTreeSection, {
           groups: overviewGroups,
@@ -360,7 +355,6 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           hostMap,
           sessionMap,
           workflowMap: workflowsById,
-          sortTasksFn: sortTasks,
           busy,
           copiedKey,
           onCopy: copyDispatchId,

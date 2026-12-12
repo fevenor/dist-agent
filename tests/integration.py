@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json, os, pathlib, shutil, socket, subprocess, time, urllib.request, urllib.error, signal, sys
 # 主控内置 worker 固定使用 7710；已有服务运行时在独立网络命名空间验证。
 # 只隔离当前测试进程，不停止或修改宿主服务。
@@ -32,11 +33,14 @@ needs=case/'needs.py';needs.write_text('import json,sys\nprint(json.dumps({"type
 (control/'control.yaml').write_text(f'projects_root: {anchors}\ncontrol_listen: 127.0.0.1:{cp}\nlocal_api: 127.0.0.1:{lp}\nauth_token: integration-token\ndefault_primary_host: worker-fixture\ndefault_mcp_backend: none\n')
 (worker/'worker.yaml').write_text(f'host_id: worker-fixture\ncontrol_ws_url: ws://127.0.0.1:{cp}/v1/ws\nauth_token: integration-token\nhttp_listen: 127.0.0.1:{wp}\nprojects_root: {projects}\noverrides:\n  agent_templates:\n    fixture:\n      cmd: [{json.dumps(shutil.which("python3"))}, {json.dumps(str(agent))}]\n')
 with (worker/'worker.yaml').open('a') as f: f.write(f'    needs-input:\n      cmd: [{json.dumps(shutil.which("python3"))}, {json.dumps(str(needs))}]\n')
+# 升级仅替换隔离目录的 Worker 副本；主控与原始构建产物始终不变。
+worker_binary=case/'dist-agent-worker'
+shutil.copy2(binary,worker_binary)
 def start(mode,home):
- log=open(case/(mode+'-'+str(time.time_ns())+'.log'),'w');p=subprocess.Popen([str(binary),mode,'--headless','--home',str(home)],stdout=log,stderr=log,env={**os.environ,'DIST_AGENT_INTEGRATION_ENV':'inherited','DIST_AGENT_DIRECT_RUNNER': '0' if os.environ.get('DIST_AGENT_TEST_NATIVE')=='1' else '1'});processes.append((p,log));return p
+ log=open(case/(mode+'-'+str(time.time_ns())+'.log'),'w');p=subprocess.Popen([str(worker_binary if mode=="worker" else binary),mode,'--headless','--home',str(home)],stdout=log,stderr=log,env={**os.environ,'DIST_AGENT_INTEGRATION_ENV':'inherited','DIST_AGENT_DIRECT_RUNNER': '0' if os.environ.get('DIST_AGENT_TEST_NATIVE')=='1' else '1'});processes.append((p,log));return p
 base=f'http://127.0.0.1:{lp}'
 def api(path,data=None):
- req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'});return json.load(urllib.request.urlopen(req,timeout=10))
+ req=urllib.request.Request(base+path,data=None if data is None else json.dumps(data).encode(),headers={'Content-Type':'application/json'});return json.load(urllib.request.urlopen(req,timeout=20))
 def until(fn,timeout=20):
  end=time.monotonic()+timeout;last=None
  while time.monotonic()<end:
@@ -84,6 +88,8 @@ try:
  assert result['event'].get('task_changed_files_known')==True and set(result['event']['task_changed_files'])=={'starts.txt','result.txt'},result
  assert (repo/'starts.txt').read_text()=='start\n'
  until(lambda:(worker/'runs/archive/d-integration.json').exists())
+ logs=api('/local/logs?dispatch_id=d-integration')
+ assert 'fixture completed' in logs['text'] and logs['total_bytes']>0,logs
  again=api('/local/dispatch',q);assert again['already_exists']==True
  frozen=api('/local/freeze',{'project_id':'demo','task_id':'task-integration','baseline_commit':baseline});assert git('rev-parse','HEAD')==baseline
  (repo/'result.txt').write_text('drift')
@@ -112,7 +118,26 @@ try:
  until(lambda:(v:=find_task('d-offline')) and v['state']=='completed')
  stream=api('/local/events?since=0&timeout_sec=0');states={(e['dispatch_id'],e['state']) for e in stream['events']}
  assert ('d-offline','completed') in states and ('d-integration','completed') not in states,stream
- report={'passed':['dispatch idempotency','worker killed -> unknown','detached child survives worker and control restarts','terminal recovery with session and changed files','archive ACK','archived dispatch idempotency','remote freeze','remote verify drift rejection','accepted tree commit','running task cancellation','needs-input exit and session retention','waiting-input cancellation','cross-host project gate for workflow/freeze/git-status','events watermark and idle long-poll','read-only git status','per-dispatch incremental changed files','task transition event stream','completion during worker outage announced after reconnect'],'runner_mode':'native' if os.environ.get('DIST_AGENT_TEST_NATIVE')=='1' else 'detached', 'evidence_directory':str(case)}
+ old=api('/local/state')['hosts']['worker-fixture']['instance_id']
+ releases=control/'releases';releases.mkdir(exist_ok=True)
+ shutil.copy2(binary,releases/'linux-amd64')
+ api('/local/dispatch',{**offline_q,'dispatch_id':'d-drain','task_id':'task-drain'})
+ with ThreadPoolExecutor(max_workers=1) as pool:
+  upgrade=pool.submit(api,'/local/upgrade',{'host_id':'worker-fixture'})
+  until(lambda:api('/local/state')['hosts']['worker-fixture'].get('draining'))
+  assert not upgrade.done() and not (case/'dist-agent-worker.prev').exists()
+  assert rejected('/local/dispatch',{**offline_q,'dispatch_id':'d-denied'},'排水')
+  assert upgrade.result(timeout=18)=={'worker-fixture':'accepted'}
+ until(lambda:find_task('d-drain')['state']=='completed')
+ until(lambda:(worker/'runs/archive/d-drain.json').exists())
+ assert json.loads((worker/'runs/archive/d-drain.json').read_text())['event']['event']=='completed'
+ assert w.wait(timeout=6)==0
+ assert (case/'dist-agent-worker.prev').read_bytes()==binary.read_bytes()
+ # 由夹具模拟 Unix 服务管理器在退出后拉起新版。
+ w=start('worker',worker)
+ until(lambda:(h:=api('/local/state')['hosts']['worker-fixture'])['state']=='online' and h['instance_id']!=old and not h.get('draining'))
+ assert 'fixture completed' in api('/local/logs?dispatch_id=d-drain')['text']
+ report={'passed':['log fetch after archive','upgrade drain and rejection','Unix backup and supervised restart','dispatch idempotency','worker killed -> unknown','detached child survives worker and control restarts','terminal recovery with session and changed files','archive ACK','archived dispatch idempotency','remote freeze','remote verify drift rejection','accepted tree commit','running task cancellation','needs-input exit and session retention','waiting-input cancellation','cross-host project gate for workflow/freeze/git-status','events watermark and idle long-poll','read-only git status','per-dispatch incremental changed files','task transition event stream','completion during worker outage announced after reconnect'],'runner_mode':'native' if os.environ.get('DIST_AGENT_TEST_NATIVE')=='1' else 'detached', 'evidence_directory':str(case)}
  (case/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
 finally:
  for p,log in processes:

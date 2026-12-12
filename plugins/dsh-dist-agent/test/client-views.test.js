@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import zh from '../locale/zh.json' with { type: 'json' };
+import { groupAgentSessions } from '../src/utils.js';
+import en from '../locale/en.json' with { type: 'json' };
 import * as views from '../src/views.js';
 import { AddHostModal, AssetsModal } from '../src/modals.js';
 import { apply as applyClient } from '../src/client.js';
@@ -159,34 +161,81 @@ test('resolveTaskTitle prefers explicit title, then workflow title with phase/ro
   assert.equal(views.resolveTaskTitle({}, ''), '');
 });
 
-test('TaskCard renders the session reuse pill with the agent session short hash', () => {
-  const tr = makeT();
-  const render = (task, extra = {}) => createRenderer().render(h(views.TaskCard, { task, t: tr, onLogs() {}, onCancel() {}, onCopy() {}, ...extra }));
-  const pill = tree => findAll(tree, node => hasClass(node, 'da-session-pill'))[0];
-  const title = tree => textOf(findAll(tree, node => hasClass(node, 'da-card-title'))[0].children);
+test('Task cards show isolation only for new_clean, localize errors and reveal raw summaries', () => {
+  const id = 'session-9d2841f4-e259-7100-b858-28fb4299bc30';
+  const summary = '522 {"type":"api_error","request_id":"","error":{"type":"api_error","message":""}}';
+  const render = (session_mode, category = 'network_error', dict = zh.ui) => {
+    const task = { state: 'failed', request: { dispatch_id: 'dsp-1', title: '复查', session_mode, session_id: 'req' },
+      event: { session_id: id, summary, error_category: category } };
+    return mount(h(views.TaskCard, { task, t: makeT(dict) }));
+  };
+  for (const mode of ['resume', 'new']) {
+    const app = render(mode);
+    const tree = app.render();
+    assert.equal(findAll(tree, n => hasClass(n, 'da-session-pill')).length, 0);
+    assert.ok(findAll(tree, n => n.props.title === id && textOf([n]) === '9d28..bc30').length);
+    assert.ok(findAll(tree, n => n.props.title === 'network_error' && textOf([n]) === '网络或上游服务异常').length);
+    buttonByText(tree, '上游服务返回 HTTP 522 (api_error)').props.onClick();
+    assert.ok(textOf(app.render()).includes(summary));
+  }
+  const isolated = render('new_clean', 'future_error').render();
+  const pill = findAll(isolated, n => hasClass(n, 'da-session-pill'))[0];
+  assert.equal(pill.props.title, id);
+  assert.equal(textOf([pill]), '独立上下文');
+  assert.match(textOf(isolated), /future_error/);
+  for (const key of ['quota_exceeded', 'network_error', 'tool_error', 'business_or_test_failed', 'runtime_crash', 'out_of_scope']) {
+    for (const dict of [zh.ui, en.ui]) assert.ok(textOf(render('new', key, dict).render()).includes(dict['errorCategory.' + key]));
+  }
+});
 
-  const resumed = render({ state: 'completed', request: { dispatch_id: 'dsp-1', session_mode: 'resume', project_id: 'demo' },
-    event: { session_id: '01a25d79-7f3c-4b1e-9a2d-abcdef123456' } }, { workflowTitle: '登录限流' });
-  assert.equal(pill(resumed).props['data-mode'], 'resume');
-  assert.equal(textOf([pill(resumed)]), '续接 #01a25d79');
-
-  const isolated = render({ state: 'running', request: { dispatch_id: 'dsp-2', session_mode: 'new_clean', project_id: 'demo',
-    session_id: '01a25e3c-0000-4b1e-9a2d-abcdef123456' } });
-  assert.equal(pill(isolated).props['data-mode'], 'new_clean');
-  assert.equal(textOf([pill(isolated)]), '独立 #01a25e3c');
-
-  const fresh = render({ state: 'running', request: { dispatch_id: 'dsp-3', project_id: 'demo' } });
-  assert.equal(pill(fresh).props['data-mode'], 'new');
-  assert.equal(textOf([pill(fresh)]), '新建');
-
-  // 关联工作流标题：卡头使用工作流标题，并在元信息中标出所属流程
-  assert.equal(title(resumed), '登录限流');
-  assert.match(textOf(resumed), /流程: 登录限流/);
-  // 显式 request.title 压过工作流标题
-  assert.equal(title(render({ state: 'running', request: { dispatch_id: 'dsp-4', title: '门禁实现首轮审查', phase: 'review' } }, { workflowTitle: '登录限流' })), '门禁实现首轮审查');
-  // 事件里的会话编号优先于请求里的会话编号
-  assert.equal(textOf([pill(render({ state: 'running', request: { dispatch_id: 'dsp-5', session_mode: 'resume', session_id: 'req-session-0001' },
-    event: { session_id: 'evt-session-0002' } }))]), '续接 #evt-sess');
+test('current session and overview tree fold ended history and expand only active branches', () => {
+  const t = makeT();
+  const sid = 'session-9d2841f4-e259-7100-b858-28fb4299bc30';
+  const tasks = ['completed', 'failed'].map((state, index) => ({
+    state, started_at: `2026-12-10T08:0${index}:00Z`,
+    request: { dispatch_id: 'd-' + index, host_id: 'host', agent_name: 'agent', role: 'dev',
+      title: '轮次' + index, session_id: sid, session_mode: index ? 'resume' : 'new' },
+    event: { summary: '结论' + index },
+  }));
+  const calls = [];
+  const props = { t, onLogs: id => calls.push('log:' + id), onCopy: id => calls.push('copy:' + id), onCancel: id => calls.push('cancel:' + id) };
+  const current = () => mount(h(views.AgentSessionCard, { ...props, group: groupAgentSessions(tasks)[0] }));
+  const app = current();
+  let tree = app.render();
+  assert.match(textOf(tree), /轮次1.*失败.*2 次派单.*结论1/);
+  assert.doesNotMatch(textOf(tree), /结论0/);
+  buttonByText(tree, '最新日志').props.onClick();
+  findAll(tree, n => hasClass(n, 'da-group-toggle'))[0].props.onClick();
+  tree = app.render();
+  assert.match(textOf(tree), /#1 新建.*结论0.*#2 续接.*结论1/);
+  buttonByText(tree, '复制编号').props.onClick();
+  buttonByText(tree, '日志').props.onClick();
+  assert.deepEqual(calls, ['log:d-1', 'copy:d-0', 'log:d-0']);
+  const overview = () => mount(h(views.OverviewTaskTreeSection, {
+    ...props, groups: [{ projectId: 'demo', sessions: new Map([['session-main', tasks]]), direct: [] }],
+    sessionMap: { 'session-main': { title: '主会话' } },
+  }));
+  const panel = overview();
+  const rows = nodes => findAll(nodes, n => hasClass(n, 'da-tree-session-head'));
+  tree = panel.render();
+  assert.equal(rows(tree).length, 1);
+  assert.match(textOf(tree), /主会话main1 个子会话 · 2 个任务/);
+  rows(tree)[0].props.onClick();
+  tree = panel.render();
+  assert.equal(rows(tree).length, 2);
+  assert.doesNotMatch(textOf(tree), /结论0/);
+  rows(tree)[1].props.onClick();
+  tree = panel.render();
+  assert.equal(findAll(tree, n => hasClass(n, 'da-task-detail')).length, 2);
+  assert.doesNotMatch(textOf(tree), /会话: /);
+  for (const state of ['running', 'paused', 'waiting_input']) {
+    tasks[0].state = state;
+    tree = current().render();
+    assert.match(textOf(tree), /结论0/);
+    buttonByText(tree, '取消').props.onClick();
+    assert.equal(calls.at(-1), 'cancel:d-0');
+    assert.deepEqual(rows(overview().render()).map(n => n.props['aria-expanded']), [true, true]);
+  }
 });
 
 test('WorkflowCard focuses wf.current_stage and the in_progress stage over a legacy waiting_user stage', () => {
@@ -202,12 +251,14 @@ test('WorkflowCard focuses wf.current_stage and the in_progress stage over a leg
   const nowCopy = tree => textOf([findAll(tree, node => hasClass(node, 'da-stage-now-copy'))[0]]);
   const nowBox = tree => findAll(tree, node => hasClass(node, 'da-stage-now'))[0];
   const step = (tree, id) => findAll(tree, node => hasClass(node, 'da-progress-step') && node.props.title === tr(`workflow.stage.${id}`))[0];
-  const focused = '当前环节：独立审查3/5审查进行中';
+  const focused = '当前环节：独立审查 · 3/5';
 
   // 遗留 deliver = waiting_user 不得掩盖 current_stage 指向的 verify = in_progress
   const legacy = render({ current_stage: 'verify', stages });
   assert.equal(nowBox(legacy).props['data-waiting'], 'false');
   assert.equal(nowCopy(legacy), focused);
+  assert.equal(textOf(legacy).split('审查进行中').length, 2);
+  assert.equal(textOf([step(legacy, 'verify')]), '5.审查');
   assert.equal(step(legacy, 'verify').props['aria-pressed'], true);
   assert.equal(step(legacy, 'verify').props['data-status'], 'in_progress');
   assert.equal(step(legacy, 'deliver').props['data-status'], 'waiting_user');
@@ -221,7 +272,7 @@ test('WorkflowCard focuses wf.current_stage and the in_progress stage over a leg
   // 仅剩 waiting_user 时才展示「等待确认」
   const waiting = render({ stages: stages.map(stage => (stage.id === 'verify' ? { id: 'verify', status: 'pending' } : stage)) });
   assert.equal(nowBox(waiting).props['data-waiting'], 'true');
-  assert.equal(nowCopy(waiting), '等待确认：交付验收3/5遗留的待确认');
+  assert.equal(nowCopy(waiting), '等待确认：交付验收 · 3/5');
 });
 
 test('MainTabBar shows the overview badge only for unreachable / upgradable / running alerts', () => {
@@ -476,17 +527,17 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
   assert.match(textOf([contextBar()]), /Linux 主开发机/);
   assert.match(textOf([contextBar()]), /~\/projects\/apps\/demo/);
   assert.doesNotMatch(textOf([contextBar()]), /OpenSpec|serena/i);
-  // 任务卡显示关联的工作流标题与会话复用标签
+  // 任务卡显示关联的工作流标题与子会话短编号
   assert.deepEqual(cardTitles(tree), ['demo', '登录限流', '登录限流 · implement (implementer)']);
   assert.match(textOf(tree), /流程: 登录限流/);
-  assert.match(textOf(tree), /续接 #01a25d79/);
+  assert.match(textOf(tree), /01a2\.\.3456/);
   assert.match(textOf(tree), /会话: 旧会话/);
   // 无异常：两个主 Tab 均无数字角标（总览绝不渲染静态主机数量）
   assert.equal(tabPills(tree, 0).length, 0);
   assert.equal(tabPills(tree, 1).length, 0);
 
   // 日志：任务卡带入的时间元数据写入 log，切换 runner.log 时沿用
-  buttonByText(tree, zh.ui['tasks.logs']).props.onClick();
+  buttonByText(tree, zh.ui['tasks.latestLogs']).props.onClick();
   tree = await resync();
   const drawer = () => findAll(tree, node => hasClass(node, 'da-log-box'))[0];
   const logTime = () => textOf(findAll(drawer().children, node => hasClass(node, 'da-log-time')));
@@ -524,7 +575,7 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
   tabs(tree)[1].props.onClick();
   tree = render();
   assert.match(textOf(tree), /总览态势/);
-  assert.match(textOf(tree), /流程: 登录限流/);
+  assert.doesNotMatch(textOf(tree), /流程: 登录限流/);
   assert.match(textOf(tree), /旧会话/);
   assert.equal(tabPills(tree, 1).length, 0);
   assert.doesNotMatch(textOf([tabs(tree)[1]]), /\d/);
@@ -636,6 +687,38 @@ test('the workspace context bar stays visible once the session owns dispatches, 
   roleTabs(tree)[1].props.onClick();
   tree = renderer.render(h(panelView, { sessionId: 'session-a649a3c1-cbe5-45ee-b91c-75493b736f0e', active: true }));
   const ids = findAll(tree, node => hasClass(node, 'da-tree-session-head')).map(node => textOf(node.children));
-  assert.deepEqual(ids, ['会话 a649a3c1a649a3c1', '会话 0f58688e0f58688e']);
+  assert.equal(ids.length, 2);
+  assert.deepEqual(ids.map(label => label.match(/[0-9a-f]{4}\.\.[0-9a-f]{4}/g)), [['a649..6f0e'], ['0f58..1e56']]);
   assert.doesNotMatch(textOf(tree), /session-/);
+});
+
+test('six workflow steps show short labels and only one copy of the note in both modes', () => {
+  const note = '独立审查说明'.repeat(60);
+  const stages = ['intake', 'detail_design', 'implement', 'freeze_smoke', 'verify', 'deliver'].map(id => ({
+    id, status: id === 'verify' ? 'waiting_user' : 'pending', note: id === 'verify' ? note : '',
+  }));
+  const app = mount(h(views.WorkflowCard, { wf: { stages, current_stage: 'verify' }, t: makeT() }));
+  const tree = app.render();
+  const steps = findAll(tree, n => hasClass(n, 'da-progress-step'));
+  assert.deepEqual(steps.map(n => textOf([n])), ['1.需求', '2.方案', '3.实施', '4.自检', '5.审查', '6.验收']);
+  assert.equal(textOf(tree).split(note).length, 2);
+  buttonByText(tree, zh.ui['workflow.showStages']).props.onClick();
+  assert.equal(textOf(app.render()).split(note).length, 2);
+});
+
+test('26 finished dispatches in one owner session leave only a single overview row', () => {
+  const tasks = Array.from({ length: 26 }, (_, i) => ({
+    request: { dispatch_id: 'd-' + i, session_id: 'session-child-' + (i % 6) }, state: 'completed',
+  }));
+  const panel = mount(h(views.OverviewTaskTreeSection, {
+    t: makeT(), groups: [{ projectId: 'demo', sessions: new Map([['session-owner', tasks]]), direct: [] }],
+  }));
+  const tree = panel.render();
+  const rows = nodes => findAll(nodes, n => hasClass(n, 'da-tree-session-head'));
+  assert.equal(rows(tree).length, 1);
+  assert.match(textOf(tree), /6 个子会话 · 26 个任务/);
+  rows(tree)[0].props.onClick();
+  const expanded = panel.render();
+  assert.equal(rows(expanded).length, 7);
+  assert.equal(findAll(expanded, n => hasClass(n, 'da-task-detail')).length, 0);
 });

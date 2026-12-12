@@ -270,11 +270,49 @@ export function filterTasks({ tasks = [], workflows = [], scope, sessionId, curr
   return { tasks: filteredTasks, workflows: filteredWorkflows, effectiveProjectId: contextProjectId };
 }
 
-// 会话短标识：DSH 会话 ID 固定以 session- 开头，直接截取前 8 位只会得到前缀；去掉前缀后再取 8 位。
+// UUIDv7 的开头可能相同，保留末尾随机位。分组与操作始终使用完整编号。
 export function shortSessionId(id, len = 8) {
-  if (!id) return '';
-  const bare = String(id).replace(/^session-/, '');
-  return bare.length > len ? bare.slice(0, len) : bare;
+  const bare = String(id || '').replace(/^session-/, '');
+  if (bare.length <= len) return bare;
+  if (/^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(bare)) {
+    const half = Math.ceil(len / 2);
+    return bare.slice(0, half) + '..' + bare.slice(half - len);
+  }
+  return bare.slice(0, len);
+}
+
+export const agentSessionId = task => task.event?.session_id || task.request?.session_id || '';
+const activeTask = task => ['running', 'waiting_input', 'paused'].includes(task.state);
+const startTime = task => Date.parse(task.started_at || task.event?.started_at || task.updated_at) || 0;
+
+export function groupAgentSessions(tasks) {
+  const groups = new Map();
+  for (const task of tasks) {
+    const req = task.request ?? {};
+    const id = agentSessionId(task);
+    const key = JSON.stringify([req.project_id, req.owner_session_id, id, id ? null : req.dispatch_id]);
+    if (!groups.has(key)) groups.set(key, { key, id, tasks: [] });
+    groups.get(key).tasks.push(task);
+  }
+  for (const group of groups.values()) {
+    group.tasks.sort((a, b) => startTime(a) - startTime(b));
+    group.latest = group.tasks.at(-1);
+    group.active = group.tasks.findLast(activeTask);
+    group.state = (group.active || group.latest).state || 'unknown';
+    group.updated = Math.max(...group.tasks.map(task => Date.parse(task.updated_at) || startTime(task)));
+  }
+  return [...groups.values()].sort((a, b) => Number(!!b.active) - Number(!!a.active) || b.updated - a.updated);
+}
+
+export function formatSummaryPreview(text, t) {
+  const plain = String(text || '').replace(/^\s*```[^\n]*$/gm, '').replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/\*\*|__|`/g, '').replace(/\s+/g, ' ').trim();
+  // 只收起空的 API 错误壳，保留有诊断价值的 message 与 request_id。
+  return plain.replace(/\b(5\d\d)\s+\{\s*"type"\s*:\s*"api_error".*$/, (raw, code) => {
+    const json = raw.slice(raw.indexOf('{'));
+    if (!/^\{\s*"type"\s*:\s*"api_error"\s*(?:,\s*"request_id"\s*:\s*""\s*)?(?:,\s*"error"\s*:\s*\{\s*"type"\s*:\s*"api_error"\s*(?:,\s*"message"\s*:\s*""\s*)?\}?)?\}?…?$/.test(json)) return raw;
+    return t ? t('tasks.upstream', { code }) : `上游服务返回 HTTP ${code} (api_error)`;
+  });
 }
 
 // 平台标签 → 下载路由名：windows-amd64.exe 等发布包文件名去掉 .exe 后缀

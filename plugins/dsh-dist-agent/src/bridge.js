@@ -1,3 +1,6 @@
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { mkdir, open } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -9,6 +12,22 @@ export function createBridge(config = {}) {
   if (!['127.0.0.1', '[::1]', 'localhost'].includes(endpoint.hostname)) throw new Error('controlApiUrl 必须为本机环回地址');
   let starting;
   async function request(path, body, signal) {
+    if (path === '/local/upgrade') {
+      // 控制端逐机下载并排水，使用原生 HTTP 避免 fetch 在响应头到达前超时。
+      const send = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
+      const timeout = AbortSignal.timeout(15 * 60_000 * (body?.host_ids?.length || 1));
+      const req = send(new URL(path, base), {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      req.end(JSON.stringify(body));
+      const [response] = await once(req, 'response');
+      let text = '';
+      for await (const chunk of response.setEncoding('utf8')) text += chunk;
+      const result = JSON.parse(text);
+      if (response.statusCode !== 200) throw new Error(result.error ?? `HTTP ${response.statusCode}`);
+      return result;
+    }
     const response = await fetch(new URL(path, base), {
       method: body === undefined ? 'GET' : 'POST',
       headers: { 'Content-Type': 'application/json' },

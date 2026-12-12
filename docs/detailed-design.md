@@ -123,7 +123,10 @@ dist-agent/
 }
 ```
 
-保活直接复用 WebSocket 协议层 **Ping/Pong**（每 15 秒发一次 Ping，连续 45 秒无 Pong 立即判定连接断开并将主机标为 `unreachable`）。
+控制面使用 WebSocket **Ping/Pong**，参数统一由 `internal/protocol` 定义。双方每 15 秒发一次 Ping，单次等待上限 10 秒。
+
+- Control 在注册时开始计时。连续 3 次探测失败，或从注册、最近有效 Pong 起满 45 秒仍无新 Pong，立即断开并标为 `unreachable`。`last_pong_at` 仅记录本连接的有效 Pong，`last_hello_at` 记录最近一次 `host.hello`，兼容字段 `last_seen` 记录两者最近的时间。周期性 hello 不延长 Pong 期限。
+- Worker 收到业务帧或自身 Ping 对应的 Pong 时重置 45 秒读超时，超时取消读上下文并执行 `CloseNow()`。重连从 1 秒开始，每次在 0 至当前上限间均匀随机等待，上限逐次翻倍，最高 30 秒。连接稳定 60 秒后重置退避。
 
 ### 4.1 Worker → Control 上行消息
 
@@ -142,6 +145,7 @@ dist-agent/
   "disk_free_gb": 142.5,
   "desktop_capable": false,
   "desktop_paused": false,
+  "draining": false,
   "agents": ["codex-cli", "antigravity-cli", "dsh"],
   "mcp_base_url": "http://192.168.1.20:7710",
   "mcp_endpoints": {
@@ -168,6 +172,8 @@ dist-agent/
 }
 ```
 > `active_runs` 实现还包含可选 `request`（原任务单）、`result`（最新结果）、`last_event`，以及主机级 `read_only`、`candidates`、`projects`、`binary_hash`（当前可执行文件 SHA-256 前 8 位）、`build_time`（可执行文件修改时间，UTC RFC3339）、可选 `instance_id`（Worker 实例创建时生成，生命周期内不变，重启更换）。它们用于重建主会话归属、任务约束、待验内容、未确认结果与构建指纹识别；协议号仍为 `1`。
+
+> 可选 `draining` 标识升级排水，缺省为 false。Control 在登记新任务前检查目标主机状态，Worker 在本机再次检查，排水期间均拒绝新派单。
 
 > **关键机制**：`host.hello` 自带 `active_runs`（读取自工作机 `~/.dist-agent/runs/*.json` 并实时探测进程存活状态）。`control` 收到后**一步完成上线注册、内存视图重建、断线对账、版本巡检和 `sync_hash` 比对**，无需单独的对账 REST 接口。
 
@@ -204,7 +210,7 @@ dist-agent/
 **`error_category` 强制枚举**（仅 `event == "failed"` 时非空）：
 `quota_exceeded` | `tool_error` | `network_error` | `runtime_crash` | `business_or_test_failed`
 
-后台任务失败且执行代理未给出分类时，`worker` 按输出文本归类：含配额、限流语义（`quota`、`rate limit`、`too many requests`、`使用上限`）归为 `quota_exceeded`；`429` 仅在与限流或 HTTP 语义词（`too many` / `requests` / `rate` / `limit` / `quota` / `上限` / `http`）共现时才归为 `quota_exceeded`，避免行号、提交哈希或断言数值中的 `429` 被误判；连接或网络词汇归为 `network_error`，权限或工具错误归为 `tool_error`，其余归为 `business_or_test_failed`。
+后台任务失败且执行代理未给出分类时，`worker` 按输出文本归类：含配额、限流语义（`quota`、`rate limit`、`too many requests`、`使用上限`）归为 `quota_exceeded`；`429` 仅在与限流或 HTTP 语义词（`too many` / `requests` / `rate` / `limit` / `quota` / `上限` / `http`）共现时才归为 `quota_exceeded`，避免行号、提交哈希或断言数值中的 `429` 被误判；连接、网络、超时、ECONNRESET、ECONNREFUSED、`dsh: server:` 或带 HTTP、网关、上游及 API 错误语义的 502、503、504、522 归为 `network_error`，权限或工具错误归为 `tool_error`，其余归为 `business_or_test_failed`。
 
 `changed_files` 始终是 `baseline_commit → new_tree_hash` 的全量改动；`task_changed_files` 是本派单相对启动瞬间工作树快照（`pre_tree_hash`）的增量改动，`task_changed_files_known` 为真时空数组表示本轮零改动，旧版 Worker 未上报时 Control 回退 `changed_files` 判定越界（协议号仍为 `1`，均为可选字段）。
 
@@ -267,7 +273,7 @@ dist-agent/
 ### 5.1 4 种主机状态（纯内存）
 - `offline` → 收到 `host.hello` → `online`
 - `online` ↔ 存在 `state == running` 的在途任务 → `busy`
-- `online` / `busy` → WebSocket 断开或 45s 无 Pong → `unreachable`（**硬规则**：立即将该主机上所有 `running` 任务置为 `unknown`，绝不标记为 `failed`）
+- `online` / `busy` → WebSocket 断开、连续 3 次 Ping 失败或 45s 无 Pong → `unreachable`（**硬规则**：立即将该主机上所有 `running` 任务置为 `unknown`，绝不标记为 `failed`）
 - `unreachable` → 重连收到新 `host.hello` → 按 `active_runs` 逐条执行 `DeriveTaskState()` 还原任务状态，主机恢复 `online` / `busy`
 
 已接受但尚未上报启动的任务通过 `accepted` 推导为 `running`。Control 在派单成功应答后立即更新任务与主机状态；接受回执不得覆盖较新的 started、待输入、暂停或终态事实。Control 的终态任务视图最多保留 30 条、最长 7 天，按更新时间淘汰旧终态，同时间按 dispatch_id 排序；非终态和未知任务不参与裁剪。任务的实时状态迁移同步写入 Control 的任务事件流（`GET /local/events`，见 7.1）：仅实时变更产生事件，`host.hello` 历史回填不产生事件，失联重连时仅对 Control 已跟踪且回填后状态发生变化、进入终态/待输入/暂停的任务补发。
@@ -367,6 +373,8 @@ projects:
    - **Codex CLI / ChatGPT Desktop**：写入 `.codex/config.toml`（仅含 `[mcp_servers.remote_project]\nurl = "http://127.0.0.1:7701/local/mcp/code/<project_id>"\n`）；
    - **通用兼容**：写入根目录 `.mcp.json`（兼容 Claude Code / Cursor 等读取 `.mcp.json` 的客户端）。
 
+Control 每次收到 `host.hello` 时按主机和项目核对配置内容的 SHA-256。项目配置仅在 `project.configure` 应答成功后缓存，配置变化或 Worker 更换 `instance_id` 时重新下发。缺少实例编号的旧 Worker 重连时也重新下发。Worker 补齐项目默认值后比较配置，内容一致时跳过 `policy.json` 写入。
+
 ### 6.4 极简工作机配置 `~/.dist-agent/worker.yaml`（仅 3 行必填）
 不再要求手工维护几十行 `agent_templates` 与 `mcp_upstreams`，也不再存在 `profile` 字段：
 
@@ -405,13 +413,16 @@ auth_token: "replace-with-strong-lan-token"
 ### 6.5 工作机在途临时文件与 `runs/archive/` 自动清理规范
 - 每次收到 `task.dispatch` 时，**先原子写入 `~/.dist-agent/runs/<dispatch_id>.json`（先写 `.tmp` 再 `os.Rename`），再拉起进程**。后台任务若要求汇报 Git 结果，创建记录前先计算一次工作树快照 `pre_tree_hash`（启动瞬间的内容编号；执行进程启动时发现缺失则补拍），用于结束时计算本派单的增量改动；快照失败不拒绝派单，留空并回退基线全量比对。
 - 独立执行进程采用同二进制内部 `_run --home ... --id ...` 入口；Linux 优先 `systemd-run --user`、macOS 使用 `launchctl submit`、Windows 使用分离进程。执行进程负责日志、退出码与终态文件，Worker 只观察和转发。无可用 Linux 用户服务时使用新会话分离进程。
+- 扫描在途文件时，解析失败的记录移入 `runs/quarantine/<原文件名>.<纳秒时间戳>`，隔离目录按 `0700` 创建。记录警告后继续加载其他任务，目录读取或隔离操作本身的 I/O 错误向上返回。
+- 后台取消与超时均先请求正常退出。Unix 向进程组发送 `SIGTERM`，最多等待 5 秒，仍有进程时发送 `SIGKILL`。Windows 先执行 `taskkill /T /PID`，最多等待 2 秒，仍存活则加 `/F`。提前退出无需等满宽限期。
+- 后台标准输出、标准错误及桌面 Hook 摘要均追加到各自任务的 `output.log`（创建权限 `0600`）。后续 Hook 以换行、事件和 UTC 时间分隔。达到 64 MiB 时覆盖上一份 `output.log.1` 并另开当前文件，只保留一份轮转备份。增量读取按文件身份和长度识别轮转或截断，轮转时接续上一文件的尾行。
 - 同一任务以独占 claim 防重复启动；只有尚未创建 claim 的已接受任务可在恢复时启动。已认领但缺少存活进程和终态证据时保留 `unknown`，不重放。归档保留期内也检查 `dispatch_id`，清理后的旧 ID 不应再次使用。
 - 收到 `control` 的 `task.ack_done` 后，将该文件移入 `~/.dist-agent/runs/archive/`，并**立即同步执行归档清理**（严禁永久保留）：
   - **数量上限**：最多保留最近 **30** 条归档文件（按修改时间倒序，超出即删）。
   - **时间上限**：超过 **7 天** 的归档文件一律删除。
   - 启动 `worker` 时也顺手执行一次清理检查，防止异常退出残留堆积。
 
-- 独立执行进程在读 `output.log` 提取 `session_id` 时采用增量 `offset` 读取（严禁运行期每秒从头重读 8MB）；最终持久化的 `TaskEvent.summary` 限 16 KiB（含截断标记），按 UTF-8 字符边界截断，完整输出继续保留在 `output.log`。要求代理末尾 JSON 的 summary 为字符串；runner 用最小 `unmarshalHook` 兼容 result.json 和末尾 JSON 中的对象/数组 summary，将其紧凑序列化为单行文本，保留 event 等字段，对外 Hook 结构不变；主控 `workflows/` 轻量 JSON 台账记录每个流程任务的级别（`L1/L2/L3`）、多轮调级历史与阶段状态，结案归档受同一「最多 30 条 + 最长 7 天」裁剪策略约束。
+- 独立执行进程在读 `output.log` 提取 `session_id` 时采用增量 `offset` 读取（严禁运行期每秒从头重读 8MB）；最终持久化的 `TaskEvent.summary` 限 16 KiB（含截断标记），按 UTF-8 字符边界截断，任务输出按上述日志上限保留。要求代理末尾 JSON 的 summary 为字符串；runner 用最小 `unmarshalHook` 兼容 result.json 和末尾 JSON 中的对象/数组 summary，将其紧凑序列化为单行文本，保留 event 等字段，对外 Hook 结构不变；主控 `workflows/` 轻量 JSON 台账记录每个流程任务的级别（`L1/L2/L3`）、多轮调级历史与阶段状态，结案归档受同一「最多 30 条 + 最长 7 天」裁剪策略约束。
 
 ### 6.6 流程台账 `~/.dist-agent/workflows/`（L1/L2/L3 轻量 JSON）
 - `dist_workflow(init)` 只接受已登记的跨机项目，未登记或 `primary_host == "control-local"` 时拒绝并列出可用项目，避免纯本地工作区建出游离流程；`advance` / `reclassify` / `close` 不受此限。
@@ -445,7 +456,7 @@ DSH Host 的 `dist-agent-workflow` 每次同步装配提示词时热读取可选
 
 - **任务事件回调（自动唤醒）**：Control 用内存有界环形队列（最近 200 条）记录任务状态迁移事件：仅在实时运行变更（`host.hello` 历史回填不产生事件）且任务进入 `completed` / `failed` / `cancelled` / `waiting_input` / `paused` 时追加，同一 `(dispatch_id, state)` 只产生一次；事件字段为 `seq`、`dispatch_id`、`owner_session_id`、`project_id`、`workflow_id`、`title`、`phase`、`role`、`state`、`event`、截断到 2 KiB 的 `summary`、`new_tree_hash`、`session_id`、`needs_input_reason`、`error_category`、`out_of_scope_count` 与 `updated_at`。`GET /local/events` 不带 `since`（或 `since=-1`）时立即返回 `{ latest_seq, events: [] }`，供插件启动时同步水位，避免重放历史任务；带 `since` 时长轮询，直到出现 `seq > since` 的事件、`timeout_sec`（默认 25 秒，上限 30 秒）到期或请求取消，`since` 超前于最新序号（如 control 重启后序号回退）时立即返回。插件在后台循环长轮询：启动先同步水位，失败按 2 秒起倍增、上限 15 秒退避，不阻塞插件启动。拉到的事件先按 `owner_session_id` 缓冲（同一 `dispatch_id` 按 `seq` 保留最新），经 300 毫秒去抖收拢同一时刻到达的一批终态；若该会话有在途的 `dist_wait`，或存活 agent 处于运行态，则等本轮结束（`agent.whenIdle()`，与插件停用信号竞态，不设硬截断；无 `whenIdle` 时每 500 毫秒复查、最长 60 秒）再判定，以免模型已在当前轮内消费该任务结果后又被多唤醒一轮。判定依据是消费确认：`dist_wait` 返回、`dist_status` 读到本会话任务进入回调态、`dist_cancel` 取消成功，都会登记 `会话:派单:状态`（取消登记通配 `会话:派单:*`），已登记的事件直接跳过、零唤醒；其余事件再经 `(dispatch_id, state)` 去重。剩余 1 条时投递单条通知，2 条及以上合并为一条批量通知（逐项列出 `dispatch_id`、`title`、`role/phase`、`state`、`agent_session_id`、`out_of_scope_count` 与截断摘要），同一会话只唤醒一次；随后经 `sessionController.resolveAgent` 取得或激活原统筹会话的 agent，用 `agent.followup()` 投递一条 user 角色的自动通知（`source.kind` 为 `dist-agent`、`form` 为 `notice`，正文声明并非用户输入，列出事件事实并提示先 `dist_status` 核对、按需 `dist_logs`，再决定 `resume` / `dist_freeze` / 继续推进 `dist_workflow`），随后 `sessions.flush()` 持久化。agent 空闲时立即开新一轮，运行中则在回合边界接续；会话已删除或无权恢复时仅记录告警，不影响其他事件与插件功能。
 
-- **日志查询**：Worker `GET /logs/{dispatch_id}` 可选 `tail_bytes`，正整数最多 1 MiB，省略或非正数仍完整读取；取尾部时跳过被窗口切开的 UTF-8 前导续字节，并返回 `X-Log-Total-Bytes` / `X-Log-Truncated`。Control `GET /local/logs` 默认及最大取尾部 1 MiB，返回 `text/truncated/total_bytes`；模型工具 `dist_logs` 默认 32 KiB，可显式调整至上限。面板 Remote 接口保持完整状态 JSON 和较大日志的默认读取方式。常规结论可先看 task event.summary；runner.log 只在回退启动器路径有相应输出时可用，result.json 只由显式写入结果文件的任务生成，缺失返回对应的友好说明，不应盲查。
+- **日志查询**：Worker `GET /logs/{dispatch_id}` 可选 `tail_bytes`，正整数最多 1 MiB，省略或非正数仍完整读取；取尾部时跳过被窗口切开的 UTF-8 前导续字节，并返回 `X-Log-Total-Bytes` / `X-Log-Truncated`。Control 复用共享 HTTP 客户端（15 秒超时，每台主机最多 8 条空闲连接）。`GET /local/logs` 默认及最大取尾部 1 MiB，返回 `text/truncated/total_bytes`；模型工具 `dist_logs` 默认 32 KiB，可显式调整至上限。面板 Remote 接口保持完整状态 JSON 和较大日志的默认读取方式。常规结论可先看 task event.summary；runner.log 只在回退启动器路径有相应输出时可用，result.json 只由显式写入结果文件的任务生成，缺失返回对应的友好说明，不应盲查。
 
 ### 7.2 CUA 点火子代理（`cua-igniter`）：精简 Preset + 独立委派工具
 - `cua-igniter` 需要调用视觉模型看截图并操作 `/mcp/cua`，采用 DSH 原生进程内子代理路径：
@@ -457,16 +468,17 @@ DSH Host 的 `dist-agent-workflow` 每次同步装配提示词时热读取可选
 
 面板入口放在右侧栏及会话顶部标签页，不占左侧导航底部。Client 注册 `conversation.view` 与 `sidebarRightTabs`，正文/标题分别使用 `sidebar.right.pane.tab` / `.title`；会话身份由宿主 slot 的 `sessionId` 提供。同一视图适配两种位置，右侧标签隐藏时停止轮询。
 
-面板左上角展示 `assets/logo.svg` 与连接状态，严格采用宿主 `--dsw-alias-*` 语义色与表面层级 Token 及 locale。渲染分为两层：`views.js` 只含纯展示组件（`PanelHeader`、`MainTabBar`、`WorkspaceContextBar`、`WorkflowCard`、`TaskCard`、`LogDrawer`、`OverviewTaskTreeSection`、`OverviewHostsSection`、`OverviewAssetsSection`、`SettingsView`），`client.js` 负责状态、轮询、Remote 调用、弹窗与日志抽屉的接线。布局按容器查询自适应：面板宽度 ≥ 640px 时任务卡双栏，≤ 440px 时收紧内边距、单列排布键值栅格。范围切换收口为顶部三个主 Tab，不再提供手动 Scope 切换或项目下拉：
+面板左上角展示 `assets/logo.svg` 与连接状态，严格采用宿主 `--dsw-alias-*` 语义色与表面层级 Token 及 locale。渲染分为两层：`views.js` 只含纯展示组件（`PanelHeader`、`MainTabBar`、`WorkspaceContextBar`、`WorkflowCard`、`AgentSessionCard`、`TaskCard`、`LogDrawer`、`OverviewTaskTreeSection`、`OverviewHostsSection`、`OverviewAssetsSection`、`SettingsView`），`client.js` 负责状态、轮询、Remote 调用、弹窗与日志抽屉的接线。布局按容器查询自适应：面板宽度 ≥ 640px 时任务卡双栏，≤ 440px 时收紧内边距、单列排布键值栅格。滚动容器底部留出 56px，避开宿主浮条。范围切换收口为顶部三个主 Tab，不再提供手动 Scope 切换或项目下拉：
 
 1. **`当前`（聚焦当前会话；新会话自动回退当前工作区）**：
     - **智能默认范围**：当前会话已有流程或派单记录时展示「当前会话」范围；新会话尚无活动且能按会话 `cwd` 定位所属跨机工作区时，自动展示该工作区的任务、流程与项目上下文并给出自动回退提示横幅，待本会话产生首个流程/派单后回到会话范围。流程归属同时匹配首发会话 `session_id`、归属会话 `owner_session_id` 与接力会话列表 `session_ids`；任务始终按派单时的 `request.owner_session_id` 过滤。
     - **Tab 角标**：仅在有运行中任务（「运行中 N」）或含待确认阶段的流程（「待确认 N」，运行中优先）时点亮。
     - **工作区上下文条**（会话范围与工作区范围下均展示当前会话所属的工作区，不随会话产生派单而消失；全局视角不展示）：归属项目、主工作机显示名、家目录相对路径（`~/projects/<rel_path>`）、**项目审查只读开关（`mcp.set_readonly`）**、**待验定格条**（`baseline_commit` 与 `tree_hash` 短哈希 + 复制）、一键清空 `tmp/`，以及统一的 `Skills (N)` / `MCP (N)` / `AGENTS (N)` 资产入口（点击直接打开资产弹窗的对应 Tab）。不展示 OpenSpec 数量、MCP 后端名等零散标签。
-    - **流程进度卡**：任务级别胶囊（`L1 / L2 / L3`）、多轮动态调级记录（如 `L1 → L2` 及理由）、与 `workflow.md` 对齐的阶段进度条；卡片聚焦 `current_stage`（进行中阶段优先于待确认阶段），主体突出当前阶段与一句话进展或待拍板事项。
-    - **任务卡片**：标题取派单 `title`，缺省时由关联流程标题与阶段/角色组合，再退回事件摘要的首个非探针行；展示发起会话、目标主机（`display_name`）、执行入口（`agent_name`）、发起时间与耗时（起止时间见日志头部）、实时状态胶囊（7 种语义状态）、会话方式标签（`新建` / `续接 #会话短哈希` / `独立 #会话短哈希`）、关联流程、`dispatch_id`、失败类别、摘要预览、越界告警展开清单（`out_of_scope_files`）及快捷操作（支持 `output.log / runner.log` 切换的日志抽屉、复制编号、取消）。
+    - **流程进度卡**：任务级别胶囊（`L1 / L2 / L3`）、多轮动态调级记录（如 `L1 → L2` 及理由）、与 `workflow.md` 对齐的阶段进度条；卡片聚焦 `current_stage`（进行中阶段优先于待确认阶段），提示条显示阶段名称、完成进度和全部环节开关。步骤按钮显示序号与本地化短标签，高亮选中阶段。说明全文只在选中阶段详情或全部环节列表中出现一次。
+    - **子会话卡片**：同一工作区和主会话内，按 `event.session_id` 优先、`request.session_id` 兜底归组。无编号的任务各自独立。单次派单用轻量卡，多次派单显示最新标题（缺省取流程、阶段或角色）、主机、执行入口、角色、派单次数、最近活动时间和最新摘要。状态优先取最近的在途任务，其他情况取最新一轮。支持直接查看最新日志和取消在途任务。
+    - **派单明细**：存在 `running`、`waiting_input`、`paused` 时自动展开，其他分组默认折叠，用户可手动切换。明细按派单时间依次列出序号、模式、状态、耗时、摘要、越界清单与日志、复制编号和取消操作。仅 `new_clean` 标记「独立上下文」。错误类别按语言显示，悬停查看原枚举，未知值原样展示。折叠摘要清理 Markdown 标记和空 API 错误外壳，点击查看原文。
 2. **`总览`（全局视角，跨会话共享）**：
-    - **任务树**：按 `工作区 → 会话 → 任务` 三级展示全部任务并标注关联流程（会话短标识去掉固定的 `session-` 前缀后取 8 位，完整编号见悬停提示）；Tab 角标只反映告警，按 失联主机 > 可升级主机 > 运行中任务 的优先级取其一（如「1 失联」），不展示静态主机数量。
+    - **任务树**：按 `工作区 → DSH 主会话 → 子会话 → 任务` 四级展示。主会话和子会话以状态点、标题、计数和最近活动时间单行汇总，仅在途分支默认展开。会话编号去除 `session-`，完整 UUID 取首尾各 4 位，悬停显示全文。无标题时仅显示一次「会话 + 短编号」，子卡省略父会话信息；Tab 角标只反映告警，按 失联主机 > 可升级主机 > 运行中任务 的优先级取其一（如「1 失联」），不展示静态主机数量。
     - **主机与升级**：顶部发布概览展示主控 `version + #binary_hash` 与各平台发布包就绪度；每台主机卡片显式展示 `daemon_version + #binary_hash`、版本状态徽章（最新 / 可升级 / 缺发布包 / 版本不一致软告警）、磁盘、`agents` 列表、`desktop_paused` 及单机同步/升级入口；「统一升级…」打开**逐机版本对比与勾选确认弹窗**（取代原生 `confirm`）。「添加主机」向导填写 `host_id`、显示名与同步分组，按所选平台（`linux-amd64` / `darwin-arm64` / `darwin-amd64` / `windows-amd64.exe`）提供安装命令（脱敏 / 含 Token）、`worker.yaml` 预览与安装包直接下载链接（经 DSH 宿主鉴权路由 `/api/dist-agent/releases/<platform>`，发布包未就绪时给出提示）。
     - **资产**：主控集中只读共享底座（`AGENTS.md`、托管 `dist-*` Skills、各端 MCP 挂载健康度）与下发至工作机的 `dev` / `walkthrough` 同步包状态的统一入口，可跳转到 `Skills` / `MCP` / `AGENTS` 只读预览弹窗。
 3. **`设置`（基础配置与全局维护）**：Cron 定时同步（快捷预设 `0 9,21 * * *` / `0 9 * * *` / 关闭 + 自定义 5 段 Cron 实时校验与下次检查时间预览）、默认主工作机与默认代码 MCP 后端（经 `/local/settings` 持久化至 `control.yaml`）、刷新全部映射、全量同步与清理无活跃任务的 `tmp/`。跨机工作区的添加与单项目管理收口在左侧工作区列表原生 `+`（见 7.1），设置 Tab 不再重复维护工作区大列表。
@@ -511,8 +523,8 @@ curl -s -X POST "http://127.0.0.1:7710/internal/hook" \
   -d "{\"dispatch_id\":\"$DIST_DISPATCH_ID\",\"event\":\"completed\",\"summary\":\"...\",\"result_file\":\"/path/to/result.md\"}"
 ```
 
-6. 对于不能自行回调的纯聊天桌面应用，回收方只有明确确认最终回复后才可用 `dist_cua_report(event: completed)` 正式收尾并释放桌面锁；started 仍在点火后立即报告。`worker` 校验 `RemoteAddr` 为环回地址和任务编号，更新 `runs/<dispatch_id>.json`，立即推送 `task.event`；仅终态释放桌面锁，`needs_input` / `paused` 保留锁。Hook 摘要与后台摘要统一限制 16 KiB，按 UTF-8 安全截断，output.log 保留完整文本。同终态重复回调幂等，冲突/迟到回调拒绝。
-7. **无 Hook 桌面端兜底**：若 `payload.completion_mode == "file_sentinel"`，点火 Prompt 末尾自动附加指令要求桌面端完成后将同样的结果 JSON 写入 `~/.dist-agent/runs/<dispatch_id>.done`，由 `worker` 用极低开销的 `os.Stat` 轮询（每 3 秒查一次本地文件，零模型 Token 消耗）感知完成并回推。
+6. 对于不能自行回调的纯聊天桌面应用，回收方只有明确确认最终回复后才可用 `dist_cua_report(event: completed)` 正式收尾并释放桌面锁；started 仍在点火后立即报告。`worker` 校验 `RemoteAddr` 为环回地址和任务编号，更新 `runs/<dispatch_id>.json`，立即推送 `task.event`；仅终态释放桌面锁，`needs_input` / `paused` 保留锁。Hook 摘要与后台摘要统一限制 16 KiB，按 UTF-8 安全截断，原文追加到有大小上限的 output.log。同终态重复回调幂等，冲突/迟到回调拒绝。
+7. **无 Hook 桌面端兜底**：若 `payload.completion_mode == "file_sentinel"`，点火 Prompt 末尾自动附加指令要求桌面端完成后将同样的结果 JSON 写入 `~/.dist-agent/runs/<dispatch_id>.done`，由 `worker` 通过本地文件轮询（每 3 秒查一次本地文件，零模型 Token 消耗）感知完成并回推。空文件沿用完成语义。非空文件连续 3 次解析失败或编号不匹配时，按 `failed / tool_error` 回调，在摘要中写明路径与原因，归档后保留异常 `.done` 文件供排查。
 
 ## 10. 内容编号定格与越界文件核对（`internal/worker/git_freeze.go`）
 
@@ -567,9 +579,10 @@ curl -s -X POST "http://127.0.0.1:7710/internal/hook" \
 ### 11.2 轻量统一升级（`internal/worker/upgrade.go`）
 1. 主控本地打包三端二进制至 `~/.dist-agent/releases/`（`linux-amd64`、`darwin-arm64`、`windows-amd64.exe`）并生成 `SHA-256`，`/local/state` 暴露 `release` 各平台就绪状态与 `binary_hash`。
 2. 用户执行 `dist-agent upgrade --all`（或 `--host <id>`）或通过面板升级预览弹窗勾选主机后，`control` 下发 `upgrade.trigger`；全量远端升级跳过 `control-local`，显式指定它时提示随主控进程升级，不调用其远端下载接口。工作机基于自身 `control_ws_url` 派生下载地址（兼容域名/mDNS）。
-3. `worker` 标记 `draining = true`，拒接新单；所有后台任务已由独立执行进程托管，桌面任务通过落盘事实恢复。
-4. 下载新版二进制至同目录临时文件 `dist-agent.new`，校验 `SHA-256` 匹配，并运行候选二进制 `version` 核对版本/协议：
-   - **Linux / macOS**：`os.Chmod(0755)` → `os.Rename("dist-agent.new", exePath)` → 关闭监听器并退出（由 `systemd` / `launchd` 或 DSH 插件保活拉起新版）。
+3. Worker 进入排水并立即发送 `host.hello`。Control 与 Worker 均拒绝新单。下载、校验、排水或替换失败时，Worker 解除排水并上报。Control 对每台主机的升级调用分别限时 14 分钟。
+4. 下载新版二进制至同目录临时文件 `dist-agent.new`，校验 `SHA-256` 匹配，并运行候选二进制 `version` 核对版本及协议。校验通过后每秒检查一次在途记录，等待全部非终态后台任务结束，最长 10 分钟。超时中止升级并返回剩余任务数。桌面任务由文件恢复，不阻塞排水。排水完成后再次上报任务快照，再按平台替换。
+   - **Linux / macOS 独立程序**：先原子写入 `exePath + ".prev"` 备份，再用 `os.Rename` 替换，退出后由服务管理器或 DSH 插件拉起。
+   - **macOS 应用包**：替换前在内存保存原程序，替换后对应用包重签。签名失败时恢复原程序并重新签名，包内不留 `.prev`。
    - **Windows**：先尝试 `os.Remove(exePath+".old")` 清理残留（仍被占锁再明确报错）→ `os.Rename(exePath, exePath+".old")` → `os.Rename("dist-agent.new", exePath)` → 关闭旧监听器 → 拉起新进程 `exec.Command(exePath, os.Args[1:]...).Start()` → 退出；新版启动时若发现 `exePath+".old"` 自动删除。
 5. 新版上线后发 `host.hello`（携带新 `binary_hash`）自动完成对账；`cua-driver` 独立维护，不参与此升级流程。
 

@@ -25,6 +25,8 @@ type HostView struct {
 	SyncBundle      string             `json:"sync_bundle"`
 	VersionMismatch bool               `json:"version_mismatch"`
 	LastSeen        time.Time          `json:"last_seen"`
+	LastPongAt      time.Time          `json:"last_pong_at,omitzero"`
+	LastHelloAt     time.Time          `json:"last_hello_at,omitzero"`
 	Notice          string             `json:"notice,omitempty"`
 }
 type TaskView struct {
@@ -101,6 +103,7 @@ type Control struct {
 	taskEvents         []TaskTransitionEvent
 	waitCh             chan struct{}
 	projects           map[string]defaults.Project
+	configured         map[string]map[string]string
 	peers              map[string]*peer
 	candidates         map[string]protocol.Candidate
 	bundles            map[string]Bundle
@@ -112,7 +115,7 @@ func New(home string, c defaults.ControlConfig, version string) (*Control, error
 	if e != nil {
 		return nil, e
 	}
-	s := &Control{waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
+	s := &Control{configured: make(map[string]map[string]string), waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
 	for _, p := range projects {
 		s.projects[p.ID] = p
 	}
@@ -234,6 +237,39 @@ func (s *Control) Call(ctx context.Context, host, kind string, payload any) (jso
 		return nil, fmt.Errorf("等待工作机应答中断，须查询原任务再决定下一步: %w", ctx.Err())
 	}
 }
+func projectHash(p defaults.Project) string {
+	b, _ := json.Marshal(p)
+	return Hash(b)
+}
+
+func (s *Control) configureProject(ctx context.Context, host string, project defaults.Project) error {
+	hash := projectHash(project)
+	s.mu.Lock()
+	peer := s.peers[host]
+	instance := s.hosts[host].InstanceID
+	cached := s.configured[host][project.ID] == hash
+	if !cached {
+		// 应答丢失时新内容可能已经生效，旧哈希也不能再当作成功凭据。
+		delete(s.configured[host], project.ID)
+	}
+	s.mu.Unlock()
+	if cached {
+		return nil
+	}
+	if _, err := s.Call(ctx, host, "project.configure", project); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.peers[host] == peer && s.hosts[host].InstanceID == instance {
+		if s.configured[host] == nil {
+			s.configured[host] = map[string]string{}
+		}
+		s.configured[host][project.ID] = hash
+	}
+	return nil
+}
+
 func (s *Control) hello(h protocol.HostHello, p *peer) error {
 	if !defaults.ValidID(h.HostID) || h.ProtocolVersion != protocol.ProtocolVersion {
 		return errors.New("主机标识非法或协议版本不兼容")
@@ -254,7 +290,15 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 	if p != nil {
 		s.peers[h.HostID] = p
 	}
-	s.hosts[h.HostID] = HostView{HostHello: h, State: protocol.HostOnline, DisplayName: meta.DisplayName, SyncBundle: meta.SyncBundle, VersionMismatch: h.DaemonVersion != s.Version, LastSeen: time.Now()}
+	if previous.InstanceID != h.InstanceID || (old != p && h.InstanceID == "") {
+		delete(s.configured, h.HostID)
+	}
+	now := time.Now()
+	var pong time.Time
+	if old == p {
+		pong = previous.LastPongAt
+	}
+	s.hosts[h.HostID] = HostView{HostHello: h, LastHelloAt: now, LastPongAt: pong, State: protocol.HostOnline, DisplayName: meta.DisplayName, SyncBundle: meta.SyncBundle, VersionMismatch: h.DaemonVersion != s.Version, LastSeen: now}
 	tasksChanged := false
 	recordRun := func(run protocol.ActiveRun) {
 		q := protocol.TaskDispatch{DispatchID: run.DispatchID, TaskID: run.TaskID, ProjectID: run.ProjectID, Mode: run.Mode, SessionID: run.SessionID}
@@ -293,57 +337,48 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 	if tasksChanged {
 		s.notifyWaitersLocked()
 	}
+	refresh := !wasKnown || previous.State == protocol.HostOffline || previous.State == protocol.HostUnreachable || previous.BinaryHash != h.BinaryHash || previous.InstanceID != h.InstanceID || len(previous.Projects) != len(h.Projects)
+	// 每次 hello 对账配置，只有上线、重连或配置变更才需要拉取元数据。
+	projects := map[string]defaults.Project{}
+	for _, info := range h.Projects {
+		project := s.projectLocked(info.ID)
+		if project.PrimaryHost != h.HostID {
+			continue
+		}
+		if project.RelPath == project.ID && info.RelPath != "" {
+			project.RelPath = info.RelPath
+		}
+		projects[info.ID] = project
+	}
+	for id := range s.projects {
+		project := s.projectLocked(id)
+		if project.PrimaryHost == h.HostID {
+			projects[id] = project
+		}
+	}
+	ids := []string{}
+	for id, project := range projects {
+		if h.HostID != "control-local" && (refresh || s.configured[h.HostID][id] != projectHash(project)) {
+			ids = append(ids, id)
+		}
+	}
 	s.mu.Unlock()
 	if old != nil && old != p {
-		_ = old.conn.Close(websocket.StatusNormalClosure, "主机已建立新连接")
+		_ = old.conn.CloseNow()
 	}
-	if !wasKnown || previous.State == protocol.HostOffline || previous.State == protocol.HostUnreachable || previous.BinaryHash != h.BinaryHash || previous.InstanceID != h.InstanceID || len(previous.Projects) != len(h.Projects) {
+	syncNeeded := refresh || previous.SyncHash != h.SyncHash
+	if len(ids) > 0 || syncNeeded {
 		s.background(func(ctx context.Context) {
-			projects := map[string]defaults.Project{}
-			for _, info := range h.Projects {
-				project := s.Project(info.ID)
-				if project.PrimaryHost != h.HostID {
-					continue
-				}
-				if project.RelPath == project.ID && info.RelPath != "" {
-					project.RelPath = info.RelPath
-				}
-				projects[info.ID] = project
-			}
-			// 主控登记优先；Worker 尚未记录的项目也须在上线时配置和刷新。
-			s.mu.Lock()
-			configuredIDs := []string{}
-			for id, project := range s.projects {
-				host := project.PrimaryHost
-				if host == "" {
-					host = s.Config.DefaultPrimaryHost
-				}
-				if host == h.HostID {
-					configuredIDs = append(configuredIDs, id)
-				}
-			}
-			s.mu.Unlock()
-			for _, id := range configuredIDs {
-				projects[id] = s.Project(id)
-			}
-			ids := make([]string, 0, len(projects))
-			for id := range projects {
-				ids = append(ids, id)
-			}
 			sort.Strings(ids)
 			for _, id := range ids {
 				if e := s.refreshProject(ctx, projects[id]); e != nil {
 					s.notice(h.HostID, "锚点生成失败: "+e.Error())
 				}
 			}
-			if e := s.syncHost(ctx, h.HostID, false); e != nil {
-				s.notice(h.HostID, "同步失败: "+e.Error())
-			}
-		})
-	} else if previous.SyncHash != h.SyncHash {
-		s.background(func(ctx context.Context) {
-			if e := s.syncHost(ctx, h.HostID, false); e != nil {
-				s.notice(h.HostID, e.Error())
+			if syncNeeded {
+				if e := s.syncHost(ctx, h.HostID, false); e != nil {
+					s.notice(h.HostID, "同步失败: "+e.Error())
+				}
 			}
 		})
 	}
@@ -743,6 +778,11 @@ func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.R
 	}
 	s.activityMu.Lock()
 	s.mu.Lock()
+	if s.hosts[q.TargetHost].Draining {
+		s.mu.Unlock()
+		s.activityMu.Unlock()
+		return nil, errors.New("主机正在升级排水中，暂不接收新任务")
+	}
 	existing, found := s.tasks[q.DispatchID]
 	if found {
 		a, _ := json.Marshal(existing.Request)
@@ -781,7 +821,7 @@ func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.R
 			return nil, e
 		}
 	}
-	if _, e := s.Call(ctx, q.TargetHost, "project.configure", p); e != nil {
+	if e := s.configureProject(ctx, q.TargetHost, p); e != nil {
 		rollback()
 		return nil, e
 	}

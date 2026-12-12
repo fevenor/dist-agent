@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func processAlive(pid int) bool {
@@ -30,7 +31,23 @@ func processAlive(pid int) bool {
 	return e == nil || errors.Is(e, syscall.EPERM)
 }
 func prepareCommand(c *exec.Cmd)    { c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} }
-func killCommand(c *exec.Cmd) error { return syscall.Kill(-c.Process.Pid, syscall.SIGKILL) }
+func killCommand(c *exec.Cmd) error { return stopCommand(c, 5*time.Second) }
+func stopCommand(c *exec.Cmd, grace time.Duration) error {
+	group := -c.Process.Pid
+	if err := syscall.Kill(group, syscall.SIGTERM); err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	if waitForExit(grace, func() bool { return errors.Is(syscall.Kill(group, 0), syscall.ESRCH) }) {
+		return nil
+	}
+	return forceKillCommand(c)
+}
+func forceKillCommand(c *exec.Cmd) error {
+	return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
+}
 func launchRunner(exe, home, id string) error {
 	args := []string{"_run", "--home", home, "--id", id}
 	if os.Getenv("DIST_AGENT_DIRECT_RUNNER") != "1" {
@@ -93,10 +110,4 @@ func processDescription(id string) string {
 		return "com.dist-agent." + id
 	}
 	return "dist-agent-" + id + ".service"
-}
-func terminatePID(pid int) error {
-	if pid <= 0 {
-		return nil
-	}
-	return syscall.Kill(pid, syscall.SIGTERM)
 }

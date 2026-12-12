@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,18 +16,19 @@ import (
 
 // Run 是执行端的恢复事实；执行进程负责后台任务的最终落盘。
 type Run struct {
-	RuntimeEnv  []string               `json:"runtime_env,omitempty"`
-	Request     protocol.TaskDispatch  `json:"request"`
-	Prompt      string                 `json:"prompt,omitempty"`
-	Template    defaults.AgentTemplate `json:"template,omitempty"`
-	ProjectDir  string                 `json:"project_dir"`
-	PreTreeHash string                 `json:"pre_tree_hash,omitempty"` // 本派单启动瞬间的工作树快照，用于计算单次派单的增量改动。
-	CreatedAt   time.Time              `json:"created_at"`
-	UpdatedAt   time.Time              `json:"updated_at"`
-	RunnerPID   int                    `json:"runner_pid,omitempty"`
-	ProcessPID  int                    `json:"process_pid,omitempty"`
-	Stage       string                 `json:"stage"`
-	Event       protocol.TaskEvent     `json:"event"`
+	InvalidSentinel bool                   `json:"invalid_sentinel,omitempty"`
+	RuntimeEnv      []string               `json:"runtime_env,omitempty"`
+	Request         protocol.TaskDispatch  `json:"request"`
+	Prompt          string                 `json:"prompt,omitempty"`
+	Template        defaults.AgentTemplate `json:"template,omitempty"`
+	ProjectDir      string                 `json:"project_dir"`
+	PreTreeHash     string                 `json:"pre_tree_hash,omitempty"` // 本派单启动瞬间的工作树快照，用于计算单次派单的增量改动。
+	CreatedAt       time.Time              `json:"created_at"`
+	UpdatedAt       time.Time              `json:"updated_at"`
+	RunnerPID       int                    `json:"runner_pid,omitempty"`
+	ProcessPID      int                    `json:"process_pid,omitempty"`
+	Stage           string                 `json:"stage"`
+	Event           protocol.TaskEvent     `json:"event"`
 }
 type Store struct{ Home string }
 
@@ -60,12 +62,20 @@ func (s Store) Create(r *Run) error {
 	return writeAtomic(s.Path(r.Request.DispatchID), b, 0600, true)
 }
 func (s Store) Active() ([]Run, error) {
-	files, e := filepath.Glob(filepath.Join(s.Home, "runs", "*.json"))
+	dir := filepath.Join(s.Home, "runs")
+	files, e := os.ReadDir(dir)
+	if errors.Is(e, os.ErrNotExist) {
+		return nil, nil
+	}
 	if e != nil {
 		return nil, e
 	}
 	out := make([]Run, 0, len(files))
-	for _, f := range files {
+	for _, entry := range files {
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		f := filepath.Join(dir, entry.Name())
 		b, e := os.ReadFile(f)
 		if errors.Is(e, os.ErrNotExist) {
 			continue
@@ -75,7 +85,31 @@ func (s Store) Active() ([]Run, error) {
 		}
 		var r Run
 		if e = json.Unmarshal(b, &r); e != nil {
-			return nil, fmt.Errorf("损坏的任务文件 %s: %w", f, e)
+			quarantine := filepath.Join(dir, "quarantine")
+			if err := os.MkdirAll(quarantine, 0700); err != nil {
+				return nil, err
+			}
+			dst := filepath.Join(quarantine, fmt.Sprintf("%s.%d", entry.Name(), time.Now().UnixNano()))
+			// 扫描期间执行器可能已原子替换文件，避免隔离刚写入的正常记录。
+			current, err := os.ReadFile(f)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			r = Run{}
+			if json.Unmarshal(current, &r) == nil {
+				out = append(out, r)
+				continue
+			}
+			if err = os.Rename(f, dst); errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			log.Printf("警告：损坏的任务文件 %s 已隔离至 %s：%v", f, dst, e)
+			continue
 		}
 		out = append(out, r)
 	}
@@ -135,7 +169,9 @@ func (s Store) Ack(id string) error {
 	}
 	_ = os.RemoveAll(filepath.Join(s.Home, "runs", id+".claim"))
 	_ = os.Remove(filepath.Join(s.Home, "runs", id+".cancel"))
-	_ = os.Remove(filepath.Join(s.Home, "runs", id+".done"))
+	if !r.InvalidSentinel {
+		_ = os.Remove(filepath.Join(s.Home, "runs", id+".done"))
+	}
 	return s.Cleanup(time.Now())
 }
 func (s Store) Cleanup(now time.Time) error {

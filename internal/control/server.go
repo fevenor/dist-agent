@@ -92,27 +92,17 @@ func (s *Control) websocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.disconnected(h.HostID, p)
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+		monitorPongs(ctx, conn.Ping, func(at time.Time) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.peers[h.HostID] != p {
 				return
-			case <-ticker.C:
-				ping, c := context.WithTimeout(ctx, 30*time.Second)
-				e := conn.Ping(ping)
-				c()
-				if e != nil {
-					_ = conn.CloseNow()
-					return
-				}
-				s.mu.Lock()
-				v := s.hosts[h.HostID]
-				v.LastSeen = time.Now()
-				s.hosts[h.HostID] = v
-				s.mu.Unlock()
 			}
-		}
+			v := s.hosts[h.HostID]
+			v.LastSeen, v.LastPongAt = at, at
+			s.hosts[h.HostID] = v
+		})
+		_ = conn.CloseNow()
 	}()
 	for {
 		_, b, e := conn.Read(ctx)
@@ -124,6 +114,48 @@ func (s *Control) websocket(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// hello 不延长 Pong 截止时间。单次探测也不能越过整条连接的硬期限。
+func monitorPongs(ctx context.Context, ping func(context.Context) error, record func(time.Time)) {
+	deadline := time.Now().Add(protocol.HeartbeatTimeout)
+	ticker := time.NewTicker(protocol.HeartbeatInterval)
+	defer ticker.Stop()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	misses := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			return
+		case <-ticker.C:
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return
+			}
+			probe, cancel := context.WithTimeout(ctx, min(remaining, protocol.HeartbeatPingTimeout))
+			err := ping(probe)
+			cancel()
+			if err != nil {
+				misses++
+				if misses >= protocol.HeartbeatMaxMisses {
+					return
+				}
+				continue
+			}
+			now := time.Now()
+			if !now.Before(deadline) {
+				return
+			}
+			record(now)
+			misses = 0
+			deadline = now.Add(protocol.HeartbeatTimeout)
+			timer.Reset(time.Until(deadline))
+		}
+	}
+}
+
 func (s *Control) LocalHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /local/state", s.state)
@@ -337,7 +369,7 @@ func (s *Control) LocalHandler() http.Handler {
 			}
 			b, e := os.ReadFile(filepath.Join(s.Home, "releases", name))
 			if e == nil {
-				ctx, c := context.WithTimeout(r.Context(), 2*time.Minute)
+				ctx, c := context.WithTimeout(r.Context(), 14*time.Minute)
 				_, e = s.Call(ctx, host, "upgrade.trigger", worker.UpgradeRequest{Version: q.Version, DownloadURL: s.downloadURLFor(host, "/v1/releases/"+platform), SHA256: Hash(b)})
 				c()
 			}
@@ -367,6 +399,12 @@ func (s *Control) LocalHandler() http.Handler {
 	})
 }
 
+var logClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = 8
+	return &http.Client{Transport: transport, Timeout: 15 * time.Second}
+}()
+
 // fetchTaskLog 保持 UI 日志返回兼容，同时供阻塞等待超时获取小段尾部。
 func (s *Control) fetchTaskLog(ctx context.Context, dispatchID, file string, tailBytes int64) (text string, total int64, truncated bool, statusCode int, err error) {
 	s.mu.Lock()
@@ -389,8 +427,7 @@ func (s *Control) fetchTaskLog(ctx context.Context, dispatchID, file string, tai
 		return "", 0, false, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	client := http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := logClient.Do(req)
 	if err != nil {
 		return "", 0, false, 0, err
 	}

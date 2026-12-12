@@ -5,7 +5,7 @@ export default String.raw`
   height: 100%;
   min-height: 0;
   overflow: auto;
-  padding: 14px;
+  padding: 14px 14px 56px;
   container-type: inline-size;
   color: var(--dsw-alias-label-primary);
   background: var(--dsw-alias-bg-layer-1);
@@ -321,7 +321,14 @@ export default String.raw`
   overflow-wrap: anywhere;
 }
 .da-muted { color: var(--dsw-alias-label-secondary); }
-.da-summary {
+.da-panel .da-summary {
+  padding: 0;
+  background: transparent;
+  border: 0;
+  width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--dsw-alias-label-primary);
@@ -330,7 +337,7 @@ export default String.raw`
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.da-summary.da-expanded { -webkit-line-clamp: unset; }
+.da-summary.da-expanded { -webkit-line-clamp: unset; white-space: pre-wrap; }
 .da-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 
 /* Banners & Context bar */
@@ -624,7 +631,7 @@ export default String.raw`
 .da-level-box strong { font-size: 11.5px; }
 .da-stage-now {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding: 8px 10px;
@@ -638,20 +645,15 @@ export default String.raw`
 }
 .da-stage-now-copy {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
   min-width: 0;
   font-size: 12px;
 }
 .da-stage-now-copy > span {
   font-size: 11px;
   color: var(--dsw-alias-label-secondary);
-}
-.da-stage-now-copy > p {
-  margin: 3px 0 0;
-  font-size: 11.5px;
-  color: var(--dsw-alias-label-secondary);
-  overflow-wrap: anywhere;
 }
 .da-progress-rail {
   display: grid;
@@ -663,8 +665,9 @@ export default String.raw`
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 22px;
-  padding: 0 4px;
+  height: 26px;
+  min-width: 0;
+  padding: 0 2px;
   border-radius: 7px;
   border: 1px solid var(--dsw-alias-border-l3);
   background: var(--dsw-alias-bg-layer-2);
@@ -698,12 +701,12 @@ export default String.raw`
   outline: 1.5px solid var(--dsw-alias-brand-primary, var(--dsw-alias-label-primary));
   outline-offset: 1px;
 }
-.da-progress-empty {
-  width: 6px;
-  height: 6px;
-  border-radius: 99px;
-  background: currentColor;
-  opacity: .45;
+.da-progress-step > span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 600;
 }
 .da-stage-detail {
   padding: 8px 10px;
@@ -749,23 +752,40 @@ export default String.raw`
   background: var(--dsw-alias-bg-layer-2);
   color: var(--dsw-alias-label-secondary);
 }
-.da-session-pill[data-mode=resume] {
-  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #10b981) 30%, transparent);
-  background: var(--dsw-alias-state-success-tertiary, rgba(16, 185, 129, .12));
-  color: var(--dsw-alias-state-success-primary, #10b981);
-}
 .da-session-pill[data-mode=new_clean] {
   border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 32%, transparent);
   background: var(--dsw-alias-state-warn-tertiary, rgba(245, 158, 11, .12));
   color: var(--dsw-alias-state-warn-primary, #d97706);
 }
-.da-session-pill[data-mode=new] {
-  border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #3b82f6) 28%, transparent);
-  background: var(--dsw-alias-state-business-tertiary, rgba(59, 130, 246, .1));
-  color: var(--dsw-alias-brand-primary, #3b82f6);
+/* 当前与总览共用派单明细，整行按钮支持键盘操作。 */
+.da-panel .da-group-toggle, .da-panel .da-tree-session-head {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  padding: 4px 0;
+  color: inherit;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
 }
+.da-group-toggle .da-card-title, .da-tree-session-head strong { flex: 1; min-width: 0; }
+.da-panel .da-tree-session-head { font-size: 11px; white-space: nowrap; }
+.da-tree-session-head strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.da-panel .da-tree-session-head:hover, .da-panel .da-group-toggle:hover { background: var(--dsw-alias-bg-layer-2); }
+.da-tree-session-head .da-dot { flex: none; background: var(--dsw-alias-label-tertiary); }
+.da-tree-session-head .da-dot[data-tone=success] { background: var(--dsw-alias-state-success-primary); }
+.da-tree-session-head .da-dot[data-tone=brand] { background: var(--dsw-alias-brand-primary); }
+.da-tree-session-head .da-dot[data-tone=warn] { background: var(--dsw-alias-state-warn-primary); }
+.da-tree-session-head .da-dot[data-tone=error] { background: var(--dsw-alias-state-error-primary); }
+.da-tree-agent, .da-history { margin: 4px 0 0 6px; padding-left: 10px; border-left: 1px solid var(--dsw-alias-border-l3); }
+.da-task-detail { padding: 9px 0; min-width: 0; }
+.da-task-detail + .da-task-detail { border-top: 1px solid var(--dsw-alias-border-l3); }
+.da-meta-row { overflow-wrap: anywhere; }
+.da-grid-2 { align-items: start; }
 
-/* Overview workspace -> session -> task tree & Log time metadata */
 .da-tree-ws {
   display: flex;
   flex-direction: column;
@@ -776,32 +796,6 @@ export default String.raw`
   padding: 11px;
 }
 .da-tree-ws + .da-tree-ws { margin-top: 10px; }
-.da-tree-session {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  margin-top: 4px;
-  padding: 8px 0 2px 10px;
-  border-left: 2px solid var(--dsw-alias-border-l3);
-}
-.da-tree-session-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-}
-.da-tree-direct {
-  margin-top: 6px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  border: 1px dashed var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-layer-2);
-}
-.da-tree-direct > summary {
-  cursor: pointer;
-  list-style-position: inside;
-}
 .da-log-time {
   font-size: 11px;
   color: var(--dsw-alias-label-secondary);
@@ -812,7 +806,7 @@ export default String.raw`
   .da-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container (max-width: 440px) {
-  .da-panel { padding: 10px; }
+  .da-panel { padding: 10px 10px 56px; }
   .da-seg-btn { padding: 4px 6px; gap: 4px; font-size: 11.5px; }
   .da-header-actions { flex-wrap: wrap; }
   .da-actions { gap: 5px; }

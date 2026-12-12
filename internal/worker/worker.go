@@ -141,8 +141,20 @@ func (w *Worker) ConfigureProject(p defaults.Project) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	old, exists := w.policy.Projects[p.ID]
+	if exists && old == p {
+		return nil
+	}
 	w.policy.Projects[p.ID] = p
-	return w.savePolicy()
+	if err := w.savePolicy(); err != nil {
+		if exists {
+			w.policy.Projects[p.ID] = old
+		} else {
+			delete(w.policy.Projects, p.ID)
+		}
+		return err
+	}
+	return nil
 }
 func (w *Worker) project(id string) (defaults.Project, string, error) {
 	if !defaults.ValidID(id) {
@@ -417,7 +429,8 @@ func (w *Worker) Cancel(id string) error {
 	}
 	return AtomicWrite(filepath.Join(w.Home, "runs", id+".cancel"), []byte("cancel\n"), 0600)
 }
-func (w *Worker) Hook(h protocol.Hook) error {
+func (w *Worker) Hook(h protocol.Hook) error { return w.hook(h, false) }
+func (w *Worker) hook(h protocol.Hook, invalidSentinel bool) error {
 	w.dispatchMu.Lock()
 	defer w.dispatchMu.Unlock()
 	r, e := w.Store.Read(h.DispatchID)
@@ -447,9 +460,6 @@ func (w *Worker) Hook(h protocol.Hook) error {
 	r.Event.SessionID = first(h.SessionID, r.Event.SessionID)
 	r.Event.Summary = boundedSummary(h.Summary)
 	if e = os.MkdirAll(w.Store.LogDir(h.DispatchID), 0700); e != nil {
-		return e
-	}
-	if e = AtomicWrite(filepath.Join(w.Store.LogDir(h.DispatchID), "output.log"), []byte(h.Summary+"\n"), 0600); e != nil {
 		return e
 	}
 	r.Event.NeedsInputReason = h.NeedsInputReason
@@ -484,6 +494,21 @@ func (w *Worker) Hook(h protocol.Hook) error {
 			}
 		}
 	}
+	logFile, err := openOutputLog(w.Store.LogDir(h.DispatchID), outputLogLimit)
+	if err != nil {
+		return err
+	}
+	defer logFile.Close()
+	// 首次写入保持纯文本，后续回调附加事件与时间分隔行。
+	if logFile.size > 0 {
+		if _, err = fmt.Fprintf(logFile, "\n--- hook %s %s ---\n", h.Event, time.Now().UTC().Format(time.RFC3339)); err != nil {
+			return err
+		}
+	}
+	if _, err = fmt.Fprintln(logFile, h.Summary); err != nil {
+		return err
+	}
+	r.InvalidSentinel = invalidSentinel
 	if e = w.Store.Save(&r); e == nil {
 		w.send("task.event", r.Event)
 	}
@@ -492,6 +517,7 @@ func (w *Worker) Hook(h protocol.Hook) error {
 func (w *Worker) Hello() protocol.HostHello {
 	w.mu.Lock()
 	p := w.policy
+	draining := w.draining
 	ro := map[string]bool{}
 	for k, v := range p.ReadOnly {
 		ro[k] = v
@@ -521,7 +547,7 @@ func (w *Worker) Hello() protocol.HostHello {
 	if p.InstalledSignedHash != "" && p.InstalledSignedHash == binaryHash && p.InstalledReleaseHash != "" {
 		binaryHash = p.InstalledReleaseHash
 	}
-	h := protocol.HostHello{InstanceID: w.instanceID, BinaryHash: binaryHash, BuildTime: buildTime, ProtocolVersion: protocol.ProtocolVersion, HostID: w.Config.HostID, OS: runtime.GOOS, Arch: runtime.GOARCH, DaemonVersion: w.Version, SyncHash: p.SyncHash, DiskFreeGB: diskFreeGB(w.Home), DesktopCapable: w.Desktop, DesktopPaused: p.Paused, ReadOnly: ro, Candidates: candidates, MCPBaseURL: w.baseURL()}
+	h := protocol.HostHello{Draining: draining, InstanceID: w.instanceID, BinaryHash: binaryHash, BuildTime: buildTime, ProtocolVersion: protocol.ProtocolVersion, HostID: w.Config.HostID, OS: runtime.GOOS, Arch: runtime.GOARCH, DaemonVersion: w.Version, SyncHash: p.SyncHash, DiskFreeGB: diskFreeGB(w.Home), DesktopCapable: w.Desktop, DesktopPaused: p.Paused, ReadOnly: ro, Candidates: candidates, MCPBaseURL: w.baseURL()}
 	for k, t := range w.agents {
 		if len(t.Cmd) > 0 {
 			if _, e := exec.LookPath(t.Cmd[0]); e == nil {
@@ -577,6 +603,31 @@ func (w *Worker) baseURL() string {
 	}
 	return "http://" + net.JoinHostPort(host, port)
 }
+func (w *Worker) checkSentinel(id string, failures map[string]int) bool {
+	path := filepath.Join(w.Home, "runs", id+".done")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		delete(failures, id)
+		return false
+	}
+	h := protocol.Hook{DispatchID: id, Event: "completed", Summary: "桌面完成标记已生成"}
+	if strings.TrimSpace(string(b)) != "" {
+		err = json.Unmarshal(b, &h)
+		if err == nil && h.DispatchID != id {
+			err = fmt.Errorf("dispatch_id 不匹配，收到 %q，预期 %q", h.DispatchID, id)
+		}
+	}
+	if err != nil {
+		failures[id]++
+		if failures[id] < 3 {
+			return false
+		}
+		h = protocol.Hook{DispatchID: id, Event: "failed", ErrorCategory: "tool_error", Summary: fmt.Sprintf("完成标记 %s 连续 3 次解析失败：%v", path, err)}
+	}
+	delete(failures, id)
+	return w.hook(h, err != nil) == nil
+}
+
 func (w *Worker) Watch(ctx context.Context) error {
 	runs, e := w.Store.Active()
 	if e != nil {
@@ -587,9 +638,10 @@ func (w *Worker) Watch(ctx context.Context) error {
 			return e
 		}
 	}
-	helloAt := time.Now()
-	sentinelAt := time.Now().Add(-3 * time.Second)
+	helloAt := time.Now().Add(protocol.HeartbeatInterval)
+	sentinelAt := time.Now().Add(3 * time.Second)
 	seen := map[string]time.Time{}
+	failures := map[string]int{}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -597,14 +649,14 @@ func (w *Worker) Watch(ctx context.Context) error {
 		case <-ctx.Done():
 			w.proxy.Close()
 			return nil
-		case <-ticker.C:
-			if time.Since(helloAt) >= 15*time.Second {
+		case now := <-ticker.C:
+			if !now.Before(helloAt) {
 				w.send("host.hello", w.Hello())
-				helloAt = time.Now()
+				helloAt = helloAt.Add(protocol.HeartbeatInterval)
 			}
-			checkSentinels := time.Since(sentinelAt) >= 3*time.Second
+			checkSentinels := !now.Before(sentinelAt)
 			if checkSentinels {
-				sentinelAt = time.Now()
+				sentinelAt = sentinelAt.Add(3 * time.Second)
 			}
 			runs, e = w.Store.Active()
 			if e != nil {
@@ -614,14 +666,8 @@ func (w *Worker) Watch(ctx context.Context) error {
 				id := r.Request.DispatchID
 				if r.Request.Mode == "desktop" && !protocol.IsTerminal(r.Event.Event) {
 					if checkSentinels && r.Request.Payload.CompletionMode == "file_sentinel" {
-						if b, e := os.ReadFile(filepath.Join(w.Home, "runs", id+".done")); e == nil {
-							h := protocol.Hook{DispatchID: id, Event: "completed", Summary: "桌面完成标记已生成"}
-							if len(strings.TrimSpace(string(b))) > 0 {
-								if json.Unmarshal(b, &h) != nil || h.DispatchID != id {
-									continue
-								}
-							}
-							_ = w.Hook(h)
+						if w.checkSentinel(id, failures) {
+							continue
 						}
 					}
 					if r.Request.TimeoutSec > 0 && time.Since(r.CreatedAt) > time.Duration(r.Request.TimeoutSec)*time.Second {

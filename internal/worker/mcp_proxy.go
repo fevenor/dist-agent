@@ -214,7 +214,7 @@ func (u *upstream) stop() {
 	}
 	u.mu.Unlock()
 	_ = u.input.Close()
-	_ = killCommand(u.cmd)
+	_ = forceKillCommand(u.cmd)
 }
 
 type mcpSession struct {
