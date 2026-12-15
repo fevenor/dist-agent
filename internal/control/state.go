@@ -2,47 +2,112 @@ package control
 
 import (
 	"context"
-	"dist-agent/internal/worker"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
+	"dist-agent/internal/worker"
 )
 
+// 摘要用于面板和模型上下文。完整提示和审查证据仅按编号展开。
+func compactTask(t TaskView) TaskView {
+	t.Request.ReferencePolicies = nil
+	if t.Request.Payload.Prompt != "" {
+		t.Request.Payload.PromptChars = utf8.RuneCountInString(t.Request.Payload.Prompt)
+	}
+	t.Request.Payload.Prompt = ""
+	if plan := t.Request.Execution; plan != nil {
+		p := *plan
+		p.Instructions = ""
+		t.Request.Execution = &p
+	}
+	t.Event.Summary = worker.BoundedText(t.Event.Summary, 900)
+	if v := t.Event.Verdict(); v != "" {
+		t.Event.StructuredResult = map[string]any{"verdict": v}
+	} else {
+		t.Event.StructuredResult = nil
+	}
+	t.Event.ChangedFiles = nil
+	if t.Event.TaskChangedFilesKnown {
+		n := len(t.Event.TaskChangedFiles)
+		t.ChangedCount = &n
+		t.Event.TaskChangedFilesKnown = false
+	}
+	t.Event.TaskChangedFiles = nil
+	t.OutOfScopeFiles = t.OutOfScopeFiles[:min(8, len(t.OutOfScopeFiles))]
+	return t
+}
+func compactFlow(f Workflow) Workflow {
+	f.Input = nil
+	f.Stages = slices.Clone(f.Stages)
+	for i := range f.Stages {
+		st := &f.Stages[i]
+		st.Prompt = ""
+		st.Result = worker.BoundedText(st.Result, 1024)
+		st.Note = worker.BoundedText(st.Note, 1024)
+	}
+	return f
+}
+
 func (s *Control) state(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	view := query.Get("view")
+	exact := query.Get("dispatch_id")
+	projectID, owner := query.Get("project_id"), query.Get("owner_session_id")
+	if view == "detail" && !defaults.ValidID(exact) {
+		localResult(w, nil, errors.New("查询详情需要有效的 dispatch_id"))
+		return
+	}
 	s.mu.Lock()
 	if s.trimTerminalTasksLocked(time.Now()) {
 		s.notifyWaitersLocked()
 	}
 	tasks := []TaskView{}
 	for _, t := range s.tasks {
-		if id := r.URL.Query().Get("dispatch_id"); id != "" && id != t.Request.DispatchID {
+		if view == "registry" || view == "hosts" || exact != "" && exact != t.Request.DispatchID {
 			continue
 		}
-		if project := r.URL.Query().Get("project_id"); project != "" && project != t.Request.ProjectID {
+		if projectID != "" && projectID != t.Request.ProjectID {
 			continue
 		}
-		if owner := r.URL.Query().Get("owner_session_id"); owner != "" && owner != t.Request.OwnerSessionID {
+		if owner != "" && owner != t.Request.OwnerSessionID {
 			continue
+		}
+		if view == "panel" || view == "summary" && exact == "" {
+			t = compactTask(t)
 		}
 		tasks = append(tasks, t)
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].StartedAt.Before(tasks[j].StartedAt) })
 	hosts := map[string]HostView{}
 	for id, h := range s.hosts {
+		// hello 内的 recent_runs/active_runs 已被纳入 tasks，不能嵌套返回第二份。
+		h.ActiveRuns = nil
+		h.RecentRuns = nil
+		if view != "" || exact != "" {
+			h.Projects = nil
+			h.MCPEndpoints = protocol.MCPEndpoints{}
+		}
+		if view == "summary" || view == "registry" {
+			h.Entries = nil
+		}
 		hosts[id] = h
 	}
 	candidates := map[string]protocol.Candidate{}
 	for id, c := range s.candidates {
-		candidates[id] = c
+		if projectID == "" || id == projectID {
+			candidates[id] = c
+		}
 	}
 	projects := map[string]defaults.Project{}
 	views := map[string]ProjectView{}
@@ -57,13 +122,84 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 			p.MCPBackend = s.Config.DefaultMCPBackend
 		}
 		projects[id] = p
-		views[id] = s.projectViews[id]
+		v := s.projectViews[id]
+		v.Project = p
+		views[id] = v
 	}
 	workflows := []Workflow{}
 	for _, f := range s.workflows {
+		if projectID != "" && f.ProjectID != projectID || owner != "" && !slices.Contains(f.SessionIDs, owner) {
+			continue
+		}
+		if exact != "" && (len(tasks) == 0 || tasks[0].Request.WorkflowID != f.WorkflowID) {
+			continue
+		}
+		if view != "" {
+			f = compactFlow(f)
+		}
 		workflows = append(workflows, f)
 	}
 	sort.Slice(workflows, func(i, j int) bool { return workflows[i].CreatedAt.Before(workflows[j].CreatedAt) })
+	if view == "summary" || view == "registry" || view == "hosts" || view == "detail" {
+		s.mu.Unlock()
+		if view == "detail" && len(tasks) == 1 && tasks[0].Request.Payload.Prompt == "" {
+			// 归档握手不包含任务原文。用户选中时才按编号向原工作机读取。
+			t := &tasks[0]
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			defer cancel()
+			data, err := s.Call(ctx, t.Request.TargetHost, "task.request", map[string]string{"dispatch_id": exact})
+			var q protocol.TaskDispatch
+			if err != nil || json.Unmarshal(data, &q) != nil || q.DispatchID != exact || q.ProjectID != t.Request.ProjectID || q.TaskID != t.Request.TaskID {
+				localResult(w, nil, errors.New("工作机未返回可核验的任务原文"))
+				return
+			}
+			t.Request.Payload = q.Payload
+		}
+		data := map[string]any{}
+		if view != "detail" {
+			data["hosts"] = hosts
+		}
+		if view == "summary" || view == "detail" {
+			data["tasks"] = tasks
+			data["workflows"] = workflows
+			data["candidates"] = candidates
+		}
+		if view == "registry" {
+			for id, v := range views {
+				if v.AnchorPath == "" && v.PrimaryHost != "control-local" {
+					if dir, err := s.anchorDir(v.Project); err == nil {
+						if _, err = os.Stat(filepath.Join(dir, "AGENTS.md")); err == nil {
+							v.AnchorPath = dir
+							views[id] = v
+						}
+					}
+				}
+			}
+			data["projects"] = views
+		}
+		protocol.JSON(w, 200, data)
+		return
+	}
+	grants := map[string][]string{}
+	writes := map[string][]string{}
+	if session := query.Get("session_id"); session != "" {
+		for k, g := range s.writes {
+			if k.Owner == session && g.valid(s.projectLocked(k.Project)) {
+				writes[k.Source] = append(writes[k.Source], k.Project)
+			}
+		}
+		for _, ids := range writes {
+			sort.Strings(ids)
+		}
+		for k, until := range s.grants {
+			if k.Owner == session && until.After(time.Now()) {
+				grants[k.Source] = append(grants[k.Source], k.Project)
+			}
+		}
+		for _, ids := range grants {
+			sort.Strings(ids)
+		}
+	}
 	bundles := map[string]any{}
 	for id, b := range s.bundles {
 		bundles[id] = map[string]any{"hash": b.Hash, "files": b.Files}
@@ -81,7 +217,7 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 	b, _ := os.ReadFile(filepath.Join(shared, "AGENTS.md"))
 	hash, _ := protocol.BinaryInfo()
 	globalAssets := s.assetInventory(nil, ProjectView{}, HostView{}, false)
-	protocol.JSON(w, 200, map[string]any{"version": s.Version, "control_binary_hash": hash, "hosts": hosts, "tasks": tasks, "candidates": candidates, "projects": views, "workflows": workflows, "release": s.releaseState(), "sync": syncState, "settings": settings, "assets": map[string]any{"anchor_shared_dir": shared, "shared_agents_md_hash": Hash(b), "managed_skills": []string{"dist-orchestrator", "dist-workflow"}, "skills_count": len(globalAssets.Skills), "anchor_shared_skills_count": len(globalAssets.Skills), "agents_docs_count": len(globalAssets.AgentsDocs)}})
+	protocol.JSON(w, 200, map[string]any{"version": s.Version, "control_binary_hash": hash, "reference_grants": grants, "write_grants": writes, "hosts": hosts, "tasks": tasks, "candidates": candidates, "projects": views, "workflows": workflows, "release": s.releaseState(), "sync": syncState, "settings": settings, "assets": map[string]any{"anchor_shared_dir": shared, "shared_agents_md_hash": Hash(b), "managed_skills": []string{"dist-orchestrator", "dist-workflow"}, "skills_count": len(globalAssets.Skills), "anchor_shared_skills_count": len(globalAssets.Skills), "agents_docs_count": len(globalAssets.AgentsDocs)}})
 }
 
 type AssetDocument struct {

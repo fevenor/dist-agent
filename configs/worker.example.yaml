@@ -7,10 +7,11 @@ auth_token: "replace-with-strong-lan-token"
 # http_listen: "0.0.0.0:7710"
 # projects_root: "~/projects"
 # cua_enabled: false
+# max_code_processes: 2  # 本机代码 MCP 上游数，不含后台任务或上游自己的子进程
 # overrides:
 #   agent_templates:
 #     custom-cli:
 #       cmd: ["my-cli", "--cwd", "{{project_dir}}", "--prompt-file", "{{prompt_file}}"]
 #   mcp_upstreams:
 #     serena:
-#       idle_timeout_min: 60
+#       idle_timeout_min: 3

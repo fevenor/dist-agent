@@ -30,6 +30,7 @@ type HostView struct {
 	Notice          string             `json:"notice,omitempty"`
 }
 type TaskView struct {
+	ChangedCount      *int                  `json:"task_changed_count,omitempty"`
 	Request           protocol.TaskDispatch `json:"request"`
 	Event             protocol.TaskEvent    `json:"event"`
 	State             protocol.TaskState    `json:"state"`
@@ -54,11 +55,14 @@ type TaskTransitionEvent struct {
 	ProjectID        string    `json:"project_id"`
 	WorkflowID       string    `json:"workflow_id"`
 	Title            string    `json:"title"`
+	StageID          string    `json:"stage_id,omitempty"`
 	Phase            string    `json:"phase"`
 	Role             string    `json:"role"`
 	State            string    `json:"state"`
 	Event            string    `json:"event"`
 	Summary          string    `json:"summary"`
+	Verdict          string    `json:"verdict,omitempty"`
+	Decision         string    `json:"decision,omitempty"`
 	NewTreeHash      string    `json:"new_tree_hash"`
 	SessionID        string    `json:"session_id"`
 	NeedsInputReason string    `json:"needs_input_reason"`
@@ -79,6 +83,11 @@ type peer struct {
 	downloadBase string
 }
 type Control struct {
+	diskProjects       map[string]bool
+	writes             map[grantKey]writeGrant
+	flowMu             sync.Mutex
+	flowWake           chan struct{}
+	grants             map[grantKey]time.Time
 	runCtx             context.Context
 	backgroundWG       sync.WaitGroup
 	stopping           bool
@@ -115,8 +124,10 @@ func New(home string, c defaults.ControlConfig, version string) (*Control, error
 	if e != nil {
 		return nil, e
 	}
-	s := &Control{configured: make(map[string]map[string]string), waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
+	s := &Control{flowWake: make(chan struct{}, 1), configured: make(map[string]map[string]string), waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
+	s.diskProjects = map[string]bool{}
 	for _, p := range projects {
+		s.diskProjects[p.ID] = true
 		s.projects[p.ID] = p
 	}
 	for id, h := range c.Hosts {
@@ -317,7 +328,7 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 		recordRun(run)
 	}
 	for _, run := range h.RecentRuns {
-		if _, exists := s.tasks[run.DispatchID]; exists {
+		if tracked, exists := s.tasks[run.DispatchID]; exists && protocol.IsTerminal(tracked.Event.Event) {
 			continue
 		}
 		event := run.LastEvent
@@ -334,6 +345,10 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 		s.candidates[id] = c
 	}
 	s.recomputeHostLocked(h.HostID)
+	select {
+	case s.flowWake <- struct{}{}:
+	default:
+	}
 	if tasksChanged {
 		s.notifyWaitersLocked()
 	}
@@ -430,6 +445,9 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 	}
 	// 越界判定优先使用单次派单增量；旧版 Worker 未上报时回退基线起的全量改动。
 	changed := e.ChangedFiles
+	if e.EvidenceError != "" {
+		changed = nil
+	}
 	if e.TaskChangedFilesKnown {
 		changed = e.TaskChangedFiles
 	}
@@ -456,8 +474,13 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 	s.tasks[e.DispatchID] = t
 	// 实时运行变更总是参与事件判定；hello 回填仅在 control 已跟踪的任务因此发生状态变化时参与，
 	// 未跟踪任务的历史回填（重启后首次登记、RecentRuns 归档回填）不产生事件。
-	if notify || (ok && old.State != t.State) {
-		s.recordTransitionLocked(e.DispatchID, old, ok, t)
+	if f, exists := s.workflows[q.WorkflowID]; exists && f.Mode == "automatic" {
+		select {
+		case s.flowWake <- struct{}{}:
+		default:
+		}
+	} else if notify || (ok && old.State != t.State) {
+		s.recordTransitionLocked(e.DispatchID, old, ok, t, "")
 	}
 	if notify {
 		s.trimTerminalTasksLocked(time.Now())
@@ -469,10 +492,14 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 // recordTransitionLocked 在任务进入终态、等待输入或暂停时记录一条跃迁事件。
 // 实时运行变更总是参与判定；hello 回填仅当 control 已跟踪的任务因此发生状态变化时参与
 // （如断线期间任务完成，重连后仍须唤醒派单会话），重启后的首次登记与归档回填不会重放旧任务。
-// 去重范围与有界队列一致：同一 (dispatch_id, state) 仅在事件仍被保留期间视为重复，被淘汰后再次发生算新事件。
-func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known bool, t TaskView) {
+// 无角色确认阶段沿用上一派单，决策事件须额外按阶段和决定去重。
+func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known bool, t TaskView, decision string) {
 	switch t.State {
 	case protocol.StateCompleted, protocol.StateFailed, protocol.StateCancelled, protocol.StateWaitingInput, protocol.StatePaused:
+	case protocol.StateUnknown:
+		if decision != "unknown" {
+			return
+		}
 	default:
 		return
 	}
@@ -480,7 +507,7 @@ func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known 
 		return
 	}
 	for _, event := range s.taskEvents {
-		if event.DispatchID == dispatchID && event.State == string(t.State) {
+		if event.DispatchID == dispatchID && event.State == string(t.State) && event.Decision == decision && (decision == "" || event.StageID == t.Request.StageID) {
 			return
 		}
 	}
@@ -492,11 +519,14 @@ func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known 
 		ProjectID:        t.Request.ProjectID,
 		WorkflowID:       t.Request.WorkflowID,
 		Title:            t.Request.Title,
+		StageID:          t.Request.StageID,
+		Decision:         decision,
 		Phase:            t.Request.Phase,
 		Role:             t.Request.Role,
 		State:            string(t.State),
 		Event:            t.Event.Event,
 		Summary:          worker.BoundedText(t.Event.Summary, taskEventSummaryMaxBytes),
+		Verdict:          t.Event.Verdict(),
 		NewTreeHash:      t.Event.NewTreeHash,
 		SessionID:        t.Event.SessionID,
 		NeedsInputReason: t.Event.NeedsInputReason,
@@ -706,6 +736,12 @@ func (s *Control) disconnected(host string, p *peer) {
 			t.State = protocol.StateUnknown
 			t.UpdatedAt = time.Now().UTC()
 			s.tasks[id] = t
+			if f := s.workflows[t.Request.WorkflowID]; f.Mode == "automatic" {
+				if st := f.current(); st != nil && st.DispatchID == id && (st.Status == "running" || st.Status == "dispatching") {
+					t.Event.Summary = "工作机失联，等待核对原派单，禁止重派。"
+					s.decisionEventLocked(t, "unknown")
+				}
+			}
 		}
 	}
 	s.notifyWaitersLocked()
@@ -719,8 +755,23 @@ func (s *Control) disconnected(host string, p *peer) {
 func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.RawMessage, error) {
 	s.dispatchMu.Lock()
 	defer s.dispatchMu.Unlock()
+	return s.dispatchLocked(ctx, q, false)
+}
+
+// dispatchMu 串行化路由校验、执行槽位预留和实际派单。
+func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, managed bool) (json.RawMessage, error) {
+	for _, pattern := range q.VCSAndScope.AllowedWritePaths {
+		if defaults.ValidRelative(pattern) != nil || !doublestar.ValidatePattern(pattern) {
+			return nil, errors.New("写入范围必须是目标项目内的相对 glob，跨项目请按实际目标分开派单")
+		}
+	}
 	if !defaults.ValidID(q.ProjectID) {
 		return nil, errors.New("需要合法 project_id")
+	}
+	if !managed {
+		if err := s.resolveExecution(&q); err != nil {
+			return nil, err
+		}
 	}
 	p := s.Project(q.ProjectID)
 	if q.TargetHost == "" {
@@ -736,6 +787,9 @@ func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.R
 		s.mu.Lock()
 		f, ok := s.workflows[q.WorkflowID]
 		s.mu.Unlock()
+		if f.Mode == "automatic" && !managed {
+			return nil, errors.New("此流程由调度器派发，请通过流程决策推进")
+		}
 		if !ok || f.ProjectID != q.ProjectID || f.Status != "active" {
 			return nil, errors.New("workflow_id 未关联当前项目的活跃流程")
 		}
@@ -757,9 +811,10 @@ func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.R
 	if q.TaskID == "" {
 		q.TaskID = "tsk-" + protocol.ID()
 	}
-	if q.ProjectRelPath == "" {
-		q.ProjectRelPath = p.RelPath
+	if q.ProjectRelPath != "" && q.ProjectRelPath != p.RelPath {
+		return nil, errors.New("派单目录必须与登记的主项目一致")
 	}
+	q.ProjectRelPath = p.RelPath
 	if q.Mode == "" {
 		q.Mode = "background"
 	}
@@ -778,6 +833,16 @@ func (s *Control) Dispatch(ctx context.Context, q protocol.TaskDispatch) (json.R
 	}
 	s.activityMu.Lock()
 	s.mu.Lock()
+	if err := s.checkTargetLocked(q, p); err != nil {
+		s.mu.Unlock()
+		s.activityMu.Unlock()
+		return nil, err
+	}
+	if err := s.bindReferencesLocked(&q); err != nil {
+		s.mu.Unlock()
+		s.activityMu.Unlock()
+		return nil, err
+	}
 	if s.hosts[q.TargetHost].Draining {
 		s.mu.Unlock()
 		s.activityMu.Unlock()

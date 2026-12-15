@@ -1,0 +1,62 @@
+# 主控可选文件 ~/.dist-agent/agents.yaml。按实际安装替换 host、provider、
+# 模型 id 和 reasoning。这里的模型与服务名仅示意，登录信息由工作机维护。
+harnesses:
+  dsh:
+    runtime: dsh
+    project_skills: true
+    # 先同步 global-sync/skills/api-guide/SKILL.md 和
+    # global-sync/global-mcp.yaml 的 mcpServers.docs，再启用以下两项。
+    # skills: [api-guide]
+    # mcp: [docs]
+  codex:
+    runtime: codex
+  agy:
+    runtime: agy
+
+# 入口按主机和 harness 命名。同一模型可在多个入口登记不同的模型 ID 和档位。
+executors:
+  linux-main-dsh:
+    host: linux-main
+    harness: dsh
+    concurrency: 2
+    models:
+      shared: {provider: example-provider, id: example-shared, reasoning: [medium, high]}
+  linux-main-codex:
+    host: linux-main
+    harness: codex
+    models:
+      shared: {id: example-shared-via-codex, reasoning: [high]}
+  linux-main-agy:
+    host: linux-main
+    harness: agy
+    models:
+      exclusive: {id: example-agy-only}
+
+presets:
+  routine: {model: shared, reasoning: medium}
+  thorough: {model: shared, reasoning: high}
+
+roles:
+  analyst:
+    label: 需求分析
+    preset: routine
+    read_only: true
+    instructions: 明确目标、边界和可核对的验收条件。遇到实质歧义时说明影响。
+  designer:
+    label: 方案设计
+    preset: thorough
+    prefer: [linux-main-dsh, linux-main-codex]
+    read_only: true
+    instructions: 给出最小可行改动、涉及路径和必要测试。
+  implementer:
+    label: 实施与自检
+    executor: linux-main-dsh
+    preset: thorough
+    instructions: 在允许范围内实施，运行检查并如实报告命令、结果与未测项。
+  reviewer:
+    label: 独立审查
+    executor: linux-main-dsh
+    preset: thorough
+    isolation: clean
+    read_only: true
+    instructions: 对照原始目标和实际改动独立查验，列出问题及复现证据。

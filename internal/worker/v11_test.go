@@ -437,6 +437,19 @@ for line in sys.stdin:
 	if err != nil || status != 202 {
 		t.Fatal(status, err)
 	}
+	// 仅握手、探活不启动代码上游。后续恢复用例从一次真实的工具查询开始。
+	if _, err := os.Stat(filepath.Join(w.Home, "mcp-journal")); !os.IsNotExist(err) {
+		t.Fatal("initialize 启动了上游")
+	}
+	if reply, _, _, err = recoveryRPC(srv.URL, sid, "ping", nil); err != nil || reply.Error != nil {
+		t.Fatal(reply, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.Home, "mcp-journal")); !os.IsNotExist(err) {
+		t.Fatal("ping 启动了上游")
+	}
+	if reply, _, _, err = recoveryRPC(srv.URL, sid, "tools/list", nil); err != nil || reply.Error != nil {
+		t.Fatal(reply, err)
+	}
 	return w, srv, sid
 }
 func recoveryRPC(base, sid, method string, params any) (RPC, int, string, error) {
@@ -489,7 +502,7 @@ func expireMCPUpstream(t *testing.T, w *Worker, sid string) *upstream {
 	return u
 }
 func TestMCPOriginalSessionHealsAfterIdleOrUpstreamExit(t *testing.T) {
-	for _, method := range []string{"ping", "tools/list", "tools/call"} {
+	for _, method := range []string{"tools/list", "tools/call"} {
 		t.Run(method, func(t *testing.T) {
 			w, srv, sid := newMCPRecoveryFixture(t)
 			old := expireMCPUpstream(t, w, sid)

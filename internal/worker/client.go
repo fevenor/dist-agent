@@ -24,6 +24,7 @@ import (
 
 func (w *Worker) Handler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /local/reference/{dispatch}", w.referenceMCP)
 	mux.HandleFunc("POST /internal/hook", func(rw http.ResponseWriter, r *http.Request) {
 		var h protocol.Hook
 		if e := protocol.Decode(rw, r, &h); e != nil {
@@ -276,6 +277,27 @@ func (w *Worker) runSession(ctx context.Context, conn *websocket.Conn, events <-
 }
 func (w *Worker) HandleCommand(ctx context.Context, kind string, raw json.RawMessage) (any, error) {
 	switch kind {
+	case "task.request":
+		var q struct {
+			ID string `json:"dispatch_id"`
+		}
+		if json.Unmarshal(raw, &q) != nil || !defaults.ValidID(q.ID) {
+			return nil, errors.New("无效的派单编号")
+		}
+		run, err := w.Store.Read(q.ID)
+		if err != nil {
+			return nil, errors.New("任务已不在最近记录中")
+		}
+		return run.Request, nil
+	case "fs.code", "fs.code_path":
+		var q protocol.BrowseCode
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		if (kind == "fs.code_path") != (q.Root != "") {
+			return nil, errors.New("查询目标与路径不一致")
+		}
+		return w.BrowseCode(ctx, q)
 	case "fs.project_list":
 		var q protocol.ProjectFileListRequest
 		if e := json.Unmarshal(raw, &q); e != nil {

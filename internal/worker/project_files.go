@@ -92,6 +92,11 @@ func (w *Worker) ProjectFileList(q protocol.ProjectFileListRequest) (protocol.Pr
 		return out, err
 	}
 	defer root.Close()
+	return listProjectDir(root, name, 1, 2000, nil)
+}
+
+func listProjectDir(root *os.Root, name string, offset, limit int, ref *protocol.Reference) (protocol.ProjectFileListResponse, error) {
+	out := protocol.ProjectFileListResponse{Entries: []protocol.ProjectDirEntry{}}
 	f, err := root.Open(name)
 	if err != nil {
 		return out, fileIOError(err)
@@ -109,14 +114,22 @@ func (w *Worker) ProjectFileList(q protocol.ProjectFileListRequest) (protocol.Pr
 		return out, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	if len(entries) > 2000 {
-		out.Truncated = true
-		entries = entries[:2000]
-	}
 	if name != "." {
 		out.Path = filepath.ToSlash(name)
 	}
 	for _, entry := range entries {
+		rel := path.Join(name, entry.Name())
+		if ref != nil && (entry.Type()&os.ModeSymlink != 0 || !ref.Allows(rel, entry.IsDir())) {
+			continue
+		}
+		if offset > 1 {
+			offset--
+			continue
+		}
+		if len(out.Entries) == limit {
+			out.Truncated = true
+			break
+		}
 		item := protocol.ProjectDirEntry{Name: entry.Name(), Type: "other"}
 		info, err := root.Stat(filepath.Join(name, entry.Name()))
 		if err == nil {
@@ -150,6 +163,15 @@ func (w *Worker) ProjectFileStat(q protocol.ProjectFileStatRequest) (protocol.Pr
 	return projectStat(name, info), nil
 }
 func (w *Worker) ProjectFileRead(q protocol.ProjectFileReadRequest) (protocol.ProjectFileReadResponse, error) {
+	root, err := w.projectFileRoot(q.ProjectID)
+	if err != nil {
+		return protocol.ProjectFileReadResponse{}, err
+	}
+	defer root.Close()
+	return readProjectText(root, q)
+}
+
+func readProjectText(root *os.Root, q protocol.ProjectFileReadRequest) (protocol.ProjectFileReadResponse, error) {
 	var out protocol.ProjectFileReadResponse
 	if q.Offset == 0 {
 		q.Offset = 1
@@ -164,11 +186,6 @@ func (w *Worker) ProjectFileRead(q protocol.ProjectFileReadRequest) (protocol.Pr
 	if err != nil {
 		return out, err
 	}
-	root, err := w.projectFileRoot(q.ProjectID)
-	if err != nil {
-		return out, err
-	}
-	defer root.Close()
 	f, info, err := openProjectFile(root, name)
 	if err != nil {
 		return out, err

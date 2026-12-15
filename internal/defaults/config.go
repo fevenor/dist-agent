@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"dist-agent/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -18,10 +19,12 @@ type Host struct {
 	SyncBundle  string `yaml:"sync_bundle" json:"sync_bundle"`
 }
 type Project struct {
-	ID          string `yaml:"id" json:"id"`
-	RelPath     string `yaml:"rel_path" json:"rel_path"`
-	PrimaryHost string `yaml:"primary_host" json:"primary_host"`
-	MCPBackend  string `yaml:"mcp_backend" json:"mcp_backend"`
+	References  []protocol.Reference `yaml:"references,omitempty" json:"references,omitempty"`
+	Workflow    string               `yaml:"workflow,omitempty" json:"workflow,omitempty"`
+	ID          string               `yaml:"id" json:"id"`
+	RelPath     string               `yaml:"rel_path" json:"rel_path"`
+	PrimaryHost string               `yaml:"primary_host" json:"primary_host"`
+	MCPBackend  string               `yaml:"mcp_backend" json:"mcp_backend"`
 }
 type ControlConfig struct {
 	// 空串表示关闭，序列化时不得省略为默认值。
@@ -39,14 +42,15 @@ type Overrides struct {
 	MCPUpstreams   map[string]MCPUpstream   `yaml:"mcp_upstreams"`
 }
 type WorkerConfig struct {
-	HostID       string    `yaml:"host_id"`
-	ControlWSURL string    `yaml:"control_ws_url"`
-	AuthToken    string    `yaml:"auth_token"`
-	HTTPListen   string    `yaml:"http_listen"`
-	MCPBaseURL   string    `yaml:"mcp_base_url"`
-	ProjectsRoot string    `yaml:"projects_root"`
-	CUAEnabled   *bool     `yaml:"cua_enabled"`
-	Overrides    Overrides `yaml:"overrides"`
+	MaxCodeProcesses int       `yaml:"max_code_processes"`
+	HostID           string    `yaml:"host_id"`
+	ControlWSURL     string    `yaml:"control_ws_url"`
+	AuthToken        string    `yaml:"auth_token"`
+	HTTPListen       string    `yaml:"http_listen"`
+	MCPBaseURL       string    `yaml:"mcp_base_url"`
+	ProjectsRoot     string    `yaml:"projects_root"`
+	CUAEnabled       *bool     `yaml:"cua_enabled"`
+	Overrides        Overrides `yaml:"overrides"`
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -98,6 +102,9 @@ func LoadWorker(path string) (WorkerConfig, error) {
 		return c, err
 	}
 	c.ProjectsRoot = Expand(c.ProjectsRoot)
+	if c.MaxCodeProcesses < 0 {
+		return c, errors.New("max_code_processes 不可为负")
+	}
 	if !ValidID(c.HostID) || c.AuthToken == "" {
 		return c, errors.New("worker.yaml 需要合法 host_id 和 auth_token")
 	}
@@ -116,8 +123,18 @@ func LoadProjects(path string) ([]Project, error) {
 		return nil, nil
 	}
 	for _, p := range v.Projects {
+		if p.Workflow != "" && !ValidID(p.Workflow) {
+			return nil, fmt.Errorf("非法工作流 %s", p.Workflow)
+		}
 		if !ValidID(p.ID) {
 			return nil, fmt.Errorf("非法项目标识 %q", p.ID)
+		}
+		seen := map[string]bool{}
+		for _, r := range p.References {
+			if !ValidID(r.Project) || seen[r.Project] || p.ID == r.Project || !validNames(r.Roles) || r.Validate() != nil {
+				return nil, fmt.Errorf("项目 %s 的参考配置无效", p.ID)
+			}
+			seen[r.Project] = true
 		}
 		if err := ValidRelative(p.RelPath); err != nil {
 			return nil, err

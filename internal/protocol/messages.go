@@ -28,27 +28,29 @@ type Envelope struct {
 
 // HostHello Worker 上线与重连对账的首条必发消息。
 type HostHello struct {
-	ProtocolVersion int                  `json:"protocol_version"`
-	HostID          string               `json:"host_id"`
-	OS              string               `json:"os"`
-	Arch            string               `json:"arch"`
-	DaemonVersion   string               `json:"daemon_version"`
-	InstanceID      string               `json:"instance_id,omitempty"`
-	BinaryHash      string               `json:"binary_hash,omitempty"`
-	BuildTime       string               `json:"build_time,omitempty"`
-	SyncHash        string               `json:"sync_hash"`
-	DiskFreeGB      float64              `json:"disk_free_gb"`
-	Draining        bool                 `json:"draining,omitempty"`
-	DesktopCapable  bool                 `json:"desktop_capable"`
-	DesktopPaused   bool                 `json:"desktop_paused"`
-	Agents          []string             `json:"agents"`
-	MCPBaseURL      string               `json:"mcp_base_url"`
-	MCPEndpoints    MCPEndpoints         `json:"mcp_endpoints"`
-	ReadOnly        map[string]bool      `json:"read_only,omitempty"`
-	Candidates      map[string]Candidate `json:"candidates,omitempty"`
-	Projects        []ProjectInfo        `json:"projects,omitempty"`
-	RecentRuns      []ActiveRun          `json:"recent_runs,omitempty"`
-	ActiveRuns      []ActiveRun          `json:"active_runs"`
+	Entries             map[string]Entry     `json:"entries,omitempty"`
+	ActiveCodeProcesses int                  `json:"active_code_processes,omitempty"`
+	ProtocolVersion     int                  `json:"protocol_version"`
+	HostID              string               `json:"host_id"`
+	OS                  string               `json:"os"`
+	Arch                string               `json:"arch"`
+	DaemonVersion       string               `json:"daemon_version"`
+	InstanceID          string               `json:"instance_id,omitempty"`
+	BinaryHash          string               `json:"binary_hash,omitempty"`
+	BuildTime           string               `json:"build_time,omitempty"`
+	SyncHash            string               `json:"sync_hash"`
+	DiskFreeGB          float64              `json:"disk_free_gb"`
+	Draining            bool                 `json:"draining,omitempty"`
+	DesktopCapable      bool                 `json:"desktop_capable"`
+	DesktopPaused       bool                 `json:"desktop_paused"`
+	Agents              []string             `json:"agents"`
+	MCPBaseURL          string               `json:"mcp_base_url"`
+	MCPEndpoints        MCPEndpoints         `json:"mcp_endpoints"`
+	ReadOnly            map[string]bool      `json:"read_only,omitempty"`
+	Candidates          map[string]Candidate `json:"candidates,omitempty"`
+	Projects            []ProjectInfo        `json:"projects,omitempty"`
+	RecentRuns          []ActiveRun          `json:"recent_runs,omitempty"`
+	ActiveRuns          []ActiveRun          `json:"active_runs"`
 }
 
 type MCPEndpoints struct {
@@ -83,6 +85,12 @@ type RunFacts struct {
 
 // TaskDispatch Control 下发给 Worker 的统一任务单（仅 background / desktop 两种模式）。
 type TaskDispatch struct {
+	SourceProject     string            `json:"source_project,omitempty"`
+	References        []string          `json:"references,omitempty"`
+	ReferencePolicies map[string]string `json:"reference_policies,omitempty"`
+	Selection
+	Execution      *Execution      `json:"execution,omitempty"`
+	RequireVerdict bool            `json:"require_verdict,omitempty"`
 	WorkflowID     string          `json:"workflow_id,omitempty"`
 	StageID        string          `json:"stage_id,omitempty"`
 	OwnerSessionID string          `json:"owner_session_id,omitempty"`
@@ -98,6 +106,7 @@ type TaskDispatch struct {
 	AgentName      string          `json:"agent_name"`
 	SessionMode    string          `json:"session_mode"` // "new" | "new_clean" | "resume"
 	SessionID      string          `json:"session_id,omitempty"`
+	ResumeFrom     string          `json:"resume_from,omitempty"` // 已退出且等待输入的原派单，由 Control 指定。
 	TimeoutSec     int             `json:"timeout_sec"`
 	VCSAndScope    VCSAndScope     `json:"vcs_and_scope"`
 	Payload        DispatchPayload `json:"payload"`
@@ -112,6 +121,7 @@ type VCSAndScope struct {
 }
 
 type DispatchPayload struct {
+	PromptChars    int      `json:"prompt_chars,omitempty"`
 	Prompt         string   `json:"prompt"`
 	Attachments    []string `json:"attachments,omitempty"`
 	CompletionMode string   `json:"completion_mode"` // "process_exit" | "hook" | "file_sentinel"
@@ -134,6 +144,7 @@ type TaskEvent struct {
 	TaskChangedFilesKnown bool           `json:"task_changed_files_known,omitempty"` // 为真时空切片表示本轮零改动；旧版 Worker 不上报时主控回退 ChangedFiles。
 	NewTreeHash           string         `json:"new_tree_hash,omitempty"`
 	EvidencePaths         []string       `json:"evidence_paths,omitempty"`
+	EvidenceError         string         `json:"evidence_error,omitempty"` // 无法核验 Git 变更的原因，与执行失败分开记录。
 	LogURL                string         `json:"log_url,omitempty"`
 	ErrorCategory         string         `json:"error_category,omitempty"`
 	NeedsInputReason      string         `json:"needs_input_reason,omitempty"`
@@ -165,13 +176,15 @@ type GitRequest struct {
 	Message           string `json:"message,omitempty"`
 }
 type Hook struct {
-	DispatchID       string `json:"dispatch_id"`
-	Event            string `json:"event"`
-	SessionID        string `json:"session_id,omitempty"`
-	Summary          string `json:"summary,omitempty"`
-	ResultFile       string `json:"result_file,omitempty"`
-	ErrorCategory    string `json:"error_category,omitempty"`
-	NeedsInputReason string `json:"needs_input_reason,omitempty"`
+	StructuredResult map[string]any `json:"structured_result,omitempty"`
+	Verdict          string         `json:"verdict,omitempty"`
+	DispatchID       string         `json:"dispatch_id"`
+	Event            string         `json:"event"`
+	SessionID        string         `json:"session_id,omitempty"`
+	Summary          string         `json:"summary,omitempty"`
+	ResultFile       string         `json:"result_file,omitempty"`
+	ErrorCategory    string         `json:"error_category,omitempty"`
+	NeedsInputReason string         `json:"needs_input_reason,omitempty"`
 }
 
 // 目录浏览只返回元数据，路径始终相对于工作机 projects_root。

@@ -177,13 +177,16 @@ var objectID = regexp.MustCompile(`^[a-fA-F0-9]{4,64}$`)
 
 // Diff 只接受内容编号；禁用外部 diff 和 textconv，限制响应大小。
 func (w *Worker) Diff(ctx context.Context, q protocol.DiffRequest) (protocol.DiffResponse, error) {
+	_, dir, err := w.project(q.ProjectID)
+	if err != nil {
+		return protocol.DiffResponse{}, err
+	}
+	return diffDir(ctx, dir, q)
+}
+func diffDir(ctx context.Context, dir string, q protocol.DiffRequest) (protocol.DiffResponse, error) {
 	var out protocol.DiffResponse
 	if !objectID.MatchString(q.BaselineCommit) || !objectID.MatchString(q.CandidateTreeHash) {
 		return out, errors.New("diff 需要合法基准与候选内容编号")
-	}
-	_, dir, err := w.project(q.ProjectID)
-	if err != nil {
-		return out, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

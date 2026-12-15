@@ -52,14 +52,14 @@ func DefaultMCPUpstreams() map[string]MCPUpstream {
 	return map[string]MCPUpstream{
 		"serena": {
 			Cmd:            []string{"serena", "start-mcp-server", "--project", "{{project_dir}}", "--agent-interface", "tools", "--open-web-dashboard", "false"},
-			IdleTimeoutMin: 30,
+			IdleTimeoutMin: 3,
 			DenyTools:      []string{"execute_shell_command", "write_memory", "read_memory", "delete_memory", "edit_memory", "rename_memory", "onboarding", "switch_modes", "activate_project"},
 			WriteTools:     []string{"dist_openspec", "replace_symbol_body", "insert_after_symbol", "insert_before_symbol", "replace_content", "create_text_file", "rename_symbol", "delete_lines", "replace_lines", "insert_at_line"},
 			ReadTools:      []string{"dist_openspec", "read_file", "find_file", "list_dir", "search_for_pattern", "get_symbols_overview", "find_symbol", "find_referencing_symbols", "get_current_config", "check_onboarding_performed", "initial_instructions"},
 		},
 		"desktop-commander": {
 			Cmd:            []string{"npx", "-y", "@wonderwhy-er/desktop-commander"},
-			IdleTimeoutMin: 30,
+			IdleTimeoutMin: 3,
 			DenyTools:      []string{"start_process", "interact_with_process", "kill_process", "list_processes", "execute_command"},
 			WriteTools:     []string{"dist_openspec", "write_file", "edit_block", "create_directory", "move_file"},
 			ReadTools:      []string{"dist_openspec", "read_file", "read_multiple_files", "list_directory", "get_file_info", "start_search", "get_more_search_results", "stop_search"},

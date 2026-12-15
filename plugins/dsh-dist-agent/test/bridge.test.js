@@ -114,11 +114,11 @@ test('host tools register on real Cordis context; no orchestration state in plug
   ctx.provide('systemPrompt', { context() {} });
   t.after(() => ctx.fiber.dispose());
   await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
-  assert.equal(tools.size, 13);
+  assert.equal(tools.size, 18);
   assert.ok(['dist_verify', 'dist_logs', 'dist_diff', 'dist_workflow', 'dist_git_status'].every(name => tools.has(name)));
   const exec = { agent: { session: { header: { id: 'main-session' } } }, signal: new AbortController().signal };
   await tools.get('dist_status').execute({ project_id: 'demo', owner_session_id: null }, exec);
-  assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo');
+  assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo&view=summary');
   for (const [tool, path] of [['dist_verify','verify'],['dist_diff','diff']]) { await tools.get(tool).execute({project_id:'demo',baseline_commit:'base',candidate_tree_hash:'tree'},exec); assert.equal(f.calls.at(-1).path, '/local/'+path); }
   await tools.get('dist_logs').execute({ dispatch_id: 'd one', file: 'runner.log' }, exec);
   assert.equal(f.calls.at(-1).path, '/local/logs?dispatch_id=d+one&file=runner.log&tail_bytes=32768');
@@ -129,7 +129,7 @@ test('host tools register on real Cordis context; no orchestration state in plug
   const remote = ctx.get('distAgent');
   assert.deepEqual(JSON.parse(await remote.state('project_id=demo')).tasks, []);
   await assert.rejects(remote.action('commit', '{}'), /不允许/);
-  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state' : '/local/'+route); }
+  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state?view=registry' : '/local/'+route); }
   await remote.action('settings/update','{"sync_cron":""}'); assert.equal(f.calls.at(-1).path,'/local/settings');
   await remote.action('logs','{"dispatch_id":"dsp-a","file":"result.json"}'); assert.equal(f.calls.at(-1).path,'/local/logs?dispatch_id=dsp-a&file=result.json');
   assert.ok(Object.keys(TYPERT.invocations).length || TYPERT.invocations.length);
@@ -191,7 +191,7 @@ test('workspace attach registers MCP and state binds session cwd with directory 
   ctx.provide('sessions', { get: () => ({header:{id:'session-a',cwd}}) });
   ctx.provide('mcpManager', { register(name, config) { assert.equal(config.toolLoading,'on-demand');registered.set(name,config);return () => registered.delete(name); }, list: () => [...registered.keys()].map(name => ({name,status:{state:'connected'}})) });
   t.after(() => ctx.fiber.dispose());
-  await apply(ctx, Config({controlApiUrl:f.url,autoStartControl:false}));
+  await apply(ctx, Config({eagerProjectMCP: true, controlApiUrl:f.url,autoStartControl:false}));
   const remote=ctx.get('distAgent');
   const attached=JSON.parse(await remote.action('workspace/attach','{"project_id":"demo"}'));
   assert.equal(attached.workspace_id,'ws-demo');assert.equal(workspaces[0].path,'/projects/demo');
@@ -260,7 +260,7 @@ test('MCP reconciliation skips invalid and rejected entries without blocking att
     list() { return []; },
   });
   t.after(() => ctx.fiber.dispose());
-  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  await apply(ctx, Config({eagerProjectMCP: true,  controlApiUrl: f.url, autoStartControl: false }));
   assert.ok(attempts.includes('remote-conflict'));
   assert.ok(!attempts.includes(`remote-${tooLong}`) && !attempts.includes('remote-bad.id'));
   assert.deepEqual([...registered.keys()].sort(), ['remote-demo', `remote-${maxLength}`].sort());
@@ -321,7 +321,7 @@ test('registered project MCPs reconnect only for host recovery or changed build 
     restart(name) { restarts.push(name); return Promise.resolve(); },
   });
   t.after(() => ctx.fiber.dispose());
-  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  await apply(ctx, Config({eagerProjectMCP: true,  controlApiUrl: f.url, autoStartControl: false }));
   const refresh = () => ctx.get('distAgent').action('workspace/refresh', '{}');
   assert.deepEqual(restarts, []);
   await refresh(); assert.deepEqual(restarts, []);
@@ -360,7 +360,7 @@ test('MCP restart rejection does not abort project reconciliation', async t => {
     restart(name) { restarts.push(name); if (name === 'remote-demo') throw new Error('sync failure'); return Promise.reject(new Error('async failure')); },
   });
   t.after(() => ctx.fiber.dispose());
-  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  await apply(ctx, Config({eagerProjectMCP: true,  controlApiUrl: f.url, autoStartControl: false }));
   f.state.hosts.worker.binary_hash = 'hash-b';
   const result = JSON.parse(await ctx.get('distAgent').action('workspace/refresh', '{}'));
   assert.equal(result.ok, true); assert.deepEqual(restarts.sort(), ['remote-demo', 'remote-other']);
@@ -375,9 +375,9 @@ test('all orchestration tools describe fields and require only unconditional inp
   const required = {
     dist_hosts: [], dist_status: [], dist_wait: ['dispatch_id'], dist_dispatch: ['payload', 'project_id'], dist_cancel: ['dispatch_id'],
     dist_mcp_readonly: ['project_id', 'read_only'], dist_freeze: ['baseline_commit', 'project_id', 'task_id'],
-    dist_verify: ['baseline_commit', 'candidate_tree_hash', 'project_id'], dist_diff: ['baseline_commit', 'candidate_tree_hash', 'project_id'],
+    dist_verify: ['baseline_commit', 'candidate_tree_hash', 'project_id'], dist_diff: ['baseline_commit', 'candidate_tree_hash'],
     dist_commit: ['baseline_commit', 'candidate_tree_hash', 'message', 'project_id', 'task_id'], dist_logs: ['dispatch_id'], dist_workflow: ['action'],
-    dist_git_status: ['project_id'],
+    dist_git_status: [], dist_list: [], dist_search: ['query'], dist_read: ['path'], dist_catalog: [], dist_code_tools: [],
   };
   const inspectFields = (properties, path) => {
     for (const [name, spec] of Object.entries(properties ?? {})) {
@@ -386,7 +386,7 @@ test('all orchestration tools describe fields and require only unconditional inp
       if (spec.properties) inspectFields(spec.properties, `${path}.${name}`);
     }
   };
-  assert.equal(tools.size, 13);
+  assert.equal(tools.size, 18);
   for (const [name, tool] of tools) {
     assert.ok(tool.description.length > 0);
     assert.deepEqual([...(tool.parameters.required ?? [])].sort(), required[name]);
@@ -402,7 +402,7 @@ test('all orchestration tools describe fields and require only unconditional inp
   assert.equal(dispatch.properties.title.type, 'string');
   assert.match(dispatch.properties.title.description, /^可选.*中文任务标题.*双门禁后端与前端实现.*门禁实现首轮审查/);
   const workflow = tools.get('dist_workflow').parameters;
-  assert.deepEqual(workflow.properties.action.enum, ['init', 'advance', 'reclassify', 'close']);
+  assert.deepEqual(workflow.properties.action.enum, ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry']);
   assert.match(workflow.properties.reason.description, /init\/reclassify 必填/);
   assert.match(workflow.properties.note.description, /skipped.*必填/);
   const exec = { signal: new AbortController().signal };
@@ -440,7 +440,8 @@ test('dist_git_status is a concurrency-safe read-only POST to /local/git-status'
   const tool = tools.get('dist_git_status'), exec = { signal: new AbortController().signal };
   assert.equal(tool.isConcurrencySafe({ project_id: 'demo' }), true);
   assert.match(tool.description, /只读查询远端项目 Git 状态.*HEAD.*分支.*脏文件.*未跟踪文件.*最近提交.*不要派发代理执行 git status/);
-  assert.deepEqual([...tool.parameters.required ?? []], ['project_id']);
+  assert.deepEqual([...tool.parameters.required ?? []], []);
+  assert.equal(tool.parameters.properties.project_rel_path.type, 'string');
   for (const name of ['project_id', 'host_id']) assert.equal(typeof tool.parameters.properties[name].description, 'string');
   assert.deepEqual(await tool.execute({ project_id: 'demo', host_id: 'worker' }, exec), { ok: true });
   assert.equal(f.calls.at(-1).path, '/local/git-status'); assert.deepEqual(f.calls.at(-1).body, { project_id: 'demo', host_id: 'worker' });
@@ -467,7 +468,7 @@ test('model logs use bounded tails and status omits static state while Remote ke
     assert.equal(f.calls.at(-1).path, `/local/logs?dispatch_id=dsp-one&tail_bytes=${expected}`);
   }
   const status = await tools.get('dist_status').execute({ project_id: 'demo', owner_session_id: null }, exec);
-  assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo');
+  assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo&view=summary');
   assert.deepEqual(Object.keys(status).sort(), ['candidates', 'hosts', 'tasks', 'workflows']);
   const hostKeys = ['host_id', 'display_name', 'state', 'os', 'arch', 'daemon_version', 'binary_hash', 'instance_id', 'agents', 'desktop_capable', 'desktop_paused', 'version_mismatch', 'read_only', 'notice'];
   assert.deepEqual(Object.keys(status.hosts.worker).sort(), hostKeys.sort());
@@ -530,7 +531,7 @@ test('instance_id alone refreshes existing project MCP connections', async t => 
   ctx.provide('systemPrompt',{context(){}});
   ctx.provide('mcpManager',{register(){return()=>{}},list(){return[]},restart(name){restarts.push(name);return Promise.resolve()}});
   t.after(()=>ctx.fiber.dispose());
-  await apply(ctx,Config({controlApiUrl:f.url,autoStartControl:false}));
+  await apply(ctx,Config({eagerProjectMCP: true, controlApiUrl:f.url,autoStartControl:false}));
   assert.deepEqual(restarts,[]);
   f.state.hosts.worker.instance_id='process-two';
   await ctx.get('distAgent').action('workspace/refresh','{}');
@@ -555,7 +556,7 @@ test('dist_wait and dist_status remove prompt text only for model tools', async 
   const result=await wait.execute({dispatch_id:'one',timeout_sec:3},exec);
   assert.equal(f.calls.at(-1).path,'/local/wait?dispatch_id=one&timeout_sec=3');assert.deepEqual(result.task,expected);
   const status=await tools.get('dist_status').execute({dispatch_id:'one',owner_session_id:null},exec);
-  assert.equal(f.calls.at(-1).path,'/local/state?dispatch_id=one');assert.deepEqual(status.tasks,[expected]);
+  assert.equal(f.calls.at(-1).path,'/local/state?dispatch_id=one&view=summary');assert.deepEqual(status.tasks,[expected]);
   assert.ok(JSON.stringify(result).length<1500);assert.equal(original.request.payload.prompt,prompt);
   const remote=JSON.parse(await ctx.get('distAgent').state('session_id=session-a'));
   assert.equal(remote.tasks[0].request.payload.prompt,prompt);
@@ -1056,4 +1057,66 @@ test('event arriving while the session is idle is delivered once even if dist_wa
   assert.equal(followups.length, 1, '已投递的事件不得因随后的 dist_wait 或重复推送而再次唤醒');
   assert.equal(flushed.length, 1);
   assert.deepEqual(warnings, []);
+});
+
+test('普通读取不挂载代码 MCP，显式挂载仅作用于当前项目', async t => {
+  const f = await fixture(t), ctx = new Context(), tools = new Map(), servers = new Set();
+  f.state.projects = Object.fromEntries(['demo', 'demo-b'].map(id => [id, { id, primary_host: 'worker', anchor_path: '/projects/' + id, mcp_backend: 'serena' }]));
+  ctx.provide('tools', { register(tool) { tools.set(tool.name, tool); } });
+  ctx.provide('systemPrompt', { context() {} });
+  ctx.provide('mcpManager', { register(name) { servers.add(name); return () => servers.delete(name); } });
+  t.after(() => ctx.fiber.dispose());
+  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  const session = { header: { cwd: '/projects/demo', id: 'user-a' } };
+  const exec = { agent: { session }, signal: new AbortController().signal };
+  await tools.get('dist_list').execute({}, exec);
+  assert.deepEqual(f.calls.at(-1).body, { project_id: 'demo', owner_session_id: 'user-a', source: 'demo', action: 'list' });
+  assert.equal(servers.size, 0);
+  const catalog = await tools.get('dist_catalog').execute({}, exec);
+  assert.deepEqual(catalog.project, { project_id: 'demo' });
+  assert.deepEqual(catalog, JSON.parse(JSON.stringify(catalog)), 'DSH 要求工具返回值可无损序列化');
+  const message = (kind, text) => ctx.emit('session/event', session, { type: 'user/message', data: { source: { kind }, content: [{ type: 'text', text }] } });
+  const refs = () => f.calls.filter(c => c.path === '/local/references');
+  const search = () => tools.get('dist_search').execute({ project_id: 'demo-b', query: 'example' }, exec);
+  for (const [kind, text] of [['user','不要读取 demo-b'], ['user','> 参考 demo-b'], ['user', '示例：参考 demo-b'], ['dist-agent','参考 demo-b'], ['skill-catalog','参考 demo-b']]) {
+    message(kind, text);
+    await search();
+  }
+  assert.equal(refs().length, 0);
+  message('user', '请参考 demo-b 项目');
+  await Promise.all([search(), search()]);
+  await tools.get('dist_read').execute({ project_id: 'demo-b', path: 'file.txt' }, exec);
+  assert.equal(refs().length, 0);
+  await tools.get('dist_list').execute({ browse: true, project_rel_path: 'org' }, exec);
+  assert.equal(f.calls.at(-1).body.action, 'browse');
+  await tools.get('dist_git_status').execute({ project_id: 'demo-b' }, exec);
+  assert.equal(f.calls.at(-1).body.action, 'git_status');
+  const dispatch = (extra = {}) => tools.get('dist_dispatch').execute({project_id:'demo-b', payload:{prompt:'test'}, ...extra},exec);
+  for (const [kind, text] of [['user','禁止修改 demo-b'], ['user','参照 ~/projects/org/demo-b'], ['user','> 修改 demo-b'], ['dist-agent','修改 demo-b'], ['user','修改 demo-b？']]) {
+    message(kind,text);
+    await assert.rejects(dispatch(), /默认只读/);
+  }
+  message('user','允许修改 demo-b');
+  await dispatch();
+  assert.equal(refs().length, 1);
+  assert.equal(f.calls.at(-1).body.source_project, 'demo');
+  ctx.emit('session/event',session,{type:'turn/end'});
+  await assert.rejects(dispatch(), /默认只读/);
+  message('user','请在 `~/projects/taixu/avatar-deploy` 中创建部署脚本');
+  await dispatch({ project_id:'avatar-deploy', project_rel_path:'taixu/avatar-deploy' });
+  assert.equal(refs().at(-1).body.project_rel_path,'taixu/avatar-deploy');
+  assert.equal(refs().at(-1).body.action,'write');
+  assert.equal(servers.size, 0);
+  await tools.get('dist_code_tools').execute({}, exec);
+  await tools.get('dist_code_tools').execute({}, exec);
+  assert.deepEqual([...servers], ['remote-demo']);
+  message('user', '请访问 demo-b 做参考');
+  await tools.get('dist_workflow').execute({ action: 'init', project_id: 'demo', template: 'read', input: {
+    prompt: 'test', references: ['demo-b'], overrides: { analyst: { preset: 'quick' } },
+  } }, exec);
+  await until(() => refs().some(x=>x.body.action==='revoke'));
+  assert.equal(refs().filter(x=>x.body.action==='write').length, 2);
+  assert.equal(f.calls.findLast(call => call.path === '/local/workflow').body.input.overrides.analyst.preset, 'quick');
+  await assert.rejects(tools.get('dist_workflow').execute({ action: 'approve' }, exec), /action/);
+  assert.deepEqual(JSON.parse(await ctx.get('distAgent').action('workflow/approve', '{}')), { ok: true });
 });

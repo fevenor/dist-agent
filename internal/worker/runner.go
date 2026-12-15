@@ -64,14 +64,18 @@ func ExecuteRun(home, id string) error {
 	r.RunnerPID = os.Getpid()
 	r.Stage = "starting"
 	r.Event.Facts.ProcessAlive = true
-	if r.PreTreeHash == "" && (r.Request.Reporting.RequireTreeHash || r.Request.Reporting.RequireChangedFiles) {
-		// 旧版 daemon 落盘或派单时快照失败的任务，在启动代理前补拍工作树快照。
-		r.PreTreeHash, _ = Tree(r.ProjectDir)
-	}
+	r.snapshotBefore() // 旧版派单或派单时快照缺失，启动代理前补拍。
 	if e = s.Save(&r); e != nil {
 		return e
 	}
 	finish := func(event, summary, category string, code *int) error {
+		if err := r.collectEvidence(); err != nil {
+			r.Event.EvidenceError = BoundedText(err.Error(), 1024)
+			if r.requiresGit() {
+				event, category = "failed", "tool_error"
+				summary += "; Git 结果核对失败: " + r.Event.EvidenceError
+			}
+		}
 		r.Stage = "finished"
 		r.Event.Event = event
 		r.Event.Summary = boundedSummary(summary)
@@ -167,6 +171,7 @@ loop:
 	logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, true)
 	r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
 	r.Event.Event, r.Event.Summary, r.Event.ErrorCategory, r.Event.NeedsInputReason = parsed.Event, parsed.Summary, parsed.ErrorCategory, parsed.NeedsInputReason
+	r.Event.StructuredResult = parsed.StructuredResult
 	event := "completed"
 	category := ""
 	summary := r.Event.Summary
@@ -214,22 +219,6 @@ loop:
 	}
 	if event == "failed" && category == "business_or_test_failed" {
 		category = classifyFailure(summary)
-	}
-	if r.Request.Reporting.RequireTreeHash || r.Request.Reporting.RequireChangedFiles {
-		tree, err := Tree(r.ProjectDir)
-		if err == nil {
-			r.Event.NewTreeHash = tree
-			r.Event.ChangedFiles, err = ChangedFiles(r.ProjectDir, r.Request.VCSAndScope.BaselineCommit, tree)
-		}
-		if err == nil {
-			// ChangedFiles 保持基线起的全量改动；TaskChangedFiles 仅统计本派单启动后的增量。
-			r.Event.TaskChangedFiles, r.Event.TaskChangedFilesKnown, err = incrementalChanges(r.ProjectDir, r.PreTreeHash, tree)
-		}
-		if err != nil {
-			event = "failed"
-			category = "tool_error"
-			summary += "; Git 结果核对失败: " + err.Error()
-		}
 	}
 	r.Event.EvidencePaths = []string{"output.log"}
 	r.Event.SessionID = first(r.Event.SessionID, r.Request.SessionID)
@@ -431,12 +420,26 @@ func commandOption(args []string, key, value string) []string {
 	return commandOptions(args, []string{key, value})
 }
 func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
+	// 仅接受顶层 CLI 结果，不把工具输出误当作结论。
+	if v["type"] == nil && v["event"] != nil && (v["summary"] != nil || v["verdict"] != nil) {
+		b, _ := json.Marshal(v)
+		if h, ok := unmarshalHook(b); ok {
+			applyAgentResult(e, h)
+			return
+		}
+	}
+	parseAgentEnvelope(v, e)
+}
+func parseAgentEnvelope(v map[string]any, e *protocol.TaskEvent) {
 	for _, key := range []string{"thread_id", "session_id", "sessionId", "conversation_id"} {
 		if s, ok := v[key].(string); ok && s != "" {
 			e.SessionID = s
 		}
 	}
 	typ, _ := v["type"].(string)
+	if typ == "tool_result" || typ == "tool_call" || strings.HasPrefix(typ, "tool/") || typ == "mcp_tool_call" || typ == "command_execution" {
+		return
+	}
 	if message, ok := v["message"].(string); ok && e.Event == "failed" {
 		e.Summary = message
 		e.ErrorCategory = classifyFailure(message)
@@ -459,7 +462,7 @@ func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
 					e.SessionID = id
 				}
 			}
-			parseAgentEvent(nested, e)
+			parseAgentEnvelope(nested, e)
 		}
 	}
 	if typ == "error" || typ == "turn.failed" || v["kind"] == "error" || v["status"] == "ERROR" {
@@ -477,8 +480,8 @@ func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
 	for _, key := range []string{"text", "result", "answer", "response"} {
 		if text, ok := v[key].(string); ok && text != "" && (typ == "agent_message" || typ == "result" || typ == "final" || typ == "run.completed" || v["status"] == "SUCCESS") {
 			e.Summary = text
-			text = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(text), "```json"), "```"))
-			if h, ok := unmarshalHook([]byte(text)); ok {
+			e.StructuredResult = nil
+			if h, ok := finalRecord(text); ok {
 				applyAgentResult(e, h)
 			}
 		}
@@ -496,7 +499,25 @@ func parseAgentEvent(v map[string]any, e *protocol.TaskEvent) {
 
 }
 
-// unmarshalHook 只放宽代理结果的 summary；对外 Hook 协议仍为字符串。
+// 识别完整对象或最终回答末行，忽略正文中的示例。
+func finalRecord(text string) (protocol.Hook, bool) {
+	text = strings.TrimSpace(text)
+	if strings.HasSuffix(text, "```") {
+		text = strings.TrimSpace(strings.TrimSuffix(text, "```"))
+		if i := strings.LastIndex(text, "```"); i >= 0 {
+			text = strings.TrimSpace(strings.TrimPrefix(text[i+3:], "json"))
+		}
+	}
+	if h, ok := unmarshalHook([]byte(text)); ok {
+		return h, true
+	}
+	if i := strings.LastIndexByte(text, '\n'); i >= 0 {
+		return unmarshalHook([]byte(strings.TrimSpace(text[i+1:])))
+	}
+	return protocol.Hook{}, false
+}
+
+// unmarshalHook 允许对象或数组摘要，保留有界业务字段。
 func unmarshalHook(data []byte) (protocol.Hook, bool) {
 	var decoded struct {
 		protocol.Hook
@@ -505,6 +526,17 @@ func unmarshalHook(data []byte) (protocol.Hook, bool) {
 	if json.Unmarshal(data, &decoded) != nil {
 		return protocol.Hook{}, false
 	}
+	var fields map[string]any
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return protocol.Hook{}, false
+	}
+	for _, k := range []string{"event", "session_id", "dispatch_id", "summary", "result_file", "needs_input_reason", "error_category", "structured_result", "verdict"} {
+		delete(fields, k)
+	}
+	for k, v := range decoded.StructuredResult {
+		fields[k] = v
+	}
+	decoded.StructuredResult = fields
 	summary := bytes.TrimSpace(decoded.Summary)
 	if len(summary) == 0 || bytes.Equal(summary, []byte("null")) {
 		return decoded.Hook, true
@@ -526,6 +558,30 @@ func unmarshalHook(data []byte) (protocol.Hook, bool) {
 	return decoded.Hook, true
 }
 
+func businessResult(h protocol.Hook) map[string]any {
+	if strings.TrimSpace(h.Summary) == "" {
+		return nil
+	}
+	fields := h.StructuredResult
+	if h.Verdict != "" {
+		if fields == nil {
+			fields = make(map[string]any)
+		}
+		if val, ok := fields["verdict"]; ok && val != h.Verdict {
+			return nil
+		}
+		fields["verdict"] = h.Verdict
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(fields)
+	if err != nil || len(b) > 16<<10 {
+		return nil
+	}
+	return fields
+}
+
 func applyAgentResult(e *protocol.TaskEvent, h protocol.Hook) {
 	switch h.Event {
 	case "completed", "failed", "needs_input":
@@ -533,10 +589,11 @@ func applyAgentResult(e *protocol.TaskEvent, h protocol.Hook) {
 	default:
 		return
 	}
+	e.StructuredResult = businessResult(h)
 	if h.Summary != "" {
 		e.Summary = h.Summary
 	}
-	e.SessionID = first(h.SessionID, e.SessionID)
+	e.SessionID = first(e.SessionID, h.SessionID)
 	e.ErrorCategory = h.ErrorCategory
 	if h.Event != "failed" {
 		e.ErrorCategory = ""

@@ -3,6 +3,7 @@ import remoteInfo from './remote-info.js';
 import en from '../locale/en.json' with { type: 'json' };
 import zh from '../locale/zh.json' with { type: 'json' };
 import styles from './styles.js';
+import { Catalog, Formation, References, WorkflowDecision } from './formation.js';
 import { Icons } from './icons.js';
 import {
   classifyHostVersion,
@@ -13,7 +14,6 @@ import {
   resolveScope,
   safeParseJSON,
   shortHash,
-  groupAgentSessions,
   validateCron,
 } from './utils.js';
 import { AddHostModal, AssetsModal, UpgradeModal, WorkspacePickerModal } from './modals.js';
@@ -25,7 +25,6 @@ import {
   OverviewTaskTreeSection,
   PanelHeader,
   SettingsView,
-  AgentSessionCard,
   WorkflowCard,
   WorkspaceContextBar,
 } from './views.js';
@@ -82,18 +81,27 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     }
   }, [log?.id]);
 
-  const refresh = useCallback(async () => {
+  const inFlight = useRef(null);
+  const refresh = useCallback(async (force = false) => {
     const current = generation.current;
+    const last = inFlight.current;
+    if (last?.generation === current && !force) return last.request;
+    const request = (async () => {
     try {
       const q = sessionId ? `session_id=${encodeURIComponent(sessionId)}` : '';
       const next = safeParseJSON(await bridge.state(q), null);
-      if (current === generation.current && next) {
+      if (current === generation.current && inFlight.current?.request === request && next) {
         setState(next);
         setError('');
+        return next;
       }
     } catch (e) {
       if (current === generation.current) setError(e?.message || String(e));
     }
+    })();
+    inFlight.current = { generation: current, request };
+    try { return await request; }
+    finally { if (inFlight.current?.request === request) inFlight.current = null; }
   }, [bridge, sessionId]);
 
   useEffect(() => {
@@ -104,8 +112,10 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     let stopped = false;
     let timer;
     const poll = async () => {
-      await refresh();
-      if (!stopped) timer = setTimeout(poll, 2500);
+      const next = await refresh();
+      const processing = next?.tasks?.some(task => task.state === 'running')
+        || next?.workflows?.some(wf => wf.stages?.some(stage => ['queued', 'dispatching', 'running'].includes(stage.status)));
+      if (!stopped) timer = setTimeout(poll, processing ? 2500 : 10000);
     };
     void poll();
     return () => {
@@ -142,7 +152,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         setNotice(okMsg);
         setTimeout(() => setNotice(''), 2600);
       }
-      await refresh();
+      await refresh(true);
       return res;
     } catch (e) {
       setError(e?.message || String(e));
@@ -219,7 +229,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     currentProjectId: scopeInfo.currentProjectId,
   });
   const currentRunningCount = tasks.filter(x => x.state === 'running').length;
-  const currentWaitingCount = workflows.filter(wf => wf.stages?.some(stage => stage.status === 'waiting_user')).length;
+  const currentWaitingCount = workflows.filter(wf => wf.stages?.some(stage => ['waiting_user', 'waiting_orchestrator', 'blocked'].includes(stage.status))).length;
 
   const projectMap = state?.projects ?? {};
   const hostMap = state?.hosts ?? {};
@@ -315,22 +325,16 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           t,
         }),
 
-        /* 任务级别与流程进度卡 */
+        h(References, { key: 'references:' + sessionId + ':' + effectiveProjectId, source: effectiveProjectId, owner: sessionId, projects: projectMap,
+          hosts: hostMap, bridge, writes: state?.write_grants?.[effectiveProjectId],
+          grants: state?.reference_grants?.[effectiveProjectId], busy, runAction, t }),
         workflows.length > 0 && h('div', { className: 'da-grid' },
-          workflows.map(wf => h(WorkflowCard, { key: wf.workflow_id, wf, t }))),
-
-        /* 主机执行卡片列表 */
+          workflows.map(wf => h('div', { key: wf.workflow_id },
+            h(WorkflowCard, { wf, t }),
+            h(WorkflowDecision, { key: wf.updated_at, wf, busy, runAction, t })))),
         tasks.length > 0
-          ? h('div', { className: 'da-grid da-grid-2' },
-            groupAgentSessions(tasks).map(group => h(AgentSessionCard, {
-              key: group.key, group, hostMap, sessionMap, workflowMap: workflowsById,
-              busy,
-              copiedId: copiedKey,
-              onCopy: copyDispatchId,
-              onLogs: openLogs,
-              onCancel: cancelTask,
-              t,
-            })))
+          ? h(Formation, { key: 'formation:' + sessionId, bridge, tasks, hostMap, sessionMap, workflowMap: workflowsById,
+            busy, copiedId: copiedKey, onCopy: copyDispatchId, onLogs: openLogs, onCancel: cancelTask, t })
           : h('div', { className: 'da-empty' },
             scopeInfo.scope === 'session' && !sessionId ? t('noSession') : t('noTasks')),
 
@@ -387,7 +391,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         })),
 
       /* Tab 3：基础设置与全局维护 */
-      mainTab === 'settings' && h(SettingsView, {
+      mainTab === 'settings' && h('div', { className: 'da-stack' }, h(Catalog, { bridge, t }), h(SettingsView, {
         cronDraft,
         defaultHostDraft,
         defaultBackendDraft,
@@ -404,7 +408,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         onSyncAll: () => void runAction('sync', {}, t('notice.synced')),
         onCleanTmp: () => void runAction('workspace/clean-tmp', { force: false }, t('notice.tmpCleaned')),
         t,
-      }),
+      })),
     ),
 
     /* 宿主未挂载 shell.overlay 时的内联弹窗兜底 */

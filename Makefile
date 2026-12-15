@@ -6,8 +6,8 @@ OUT_DIR := dist
 
 test:
 	@mkdir -p tmp/test
-	TMPDIR=$(CURDIR)/tmp/test CGO_ENABLED=0 go test ./...
-	CGO_ENABLED=0 go vet -tags headless ./...
+	TMPDIR=$(CURDIR)/tmp/test CGO_ENABLED=0 go test ./cmd/... ./internal/...
+	TMPDIR=$(CURDIR)/tmp/test CGO_ENABLED=0 go vet -tags headless ./cmd/... ./internal/...
 
 integration: build-linux
 	python3 tests/integration.py
@@ -18,10 +18,12 @@ test-plugin:
 build-linux:
 	@mkdir -p $(OUT_DIR)
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags headless -ldflags "$(LDFLAGS)" -o $(OUT_DIR)/dist-agent-linux-amd64 ./cmd/dist-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(OUT_DIR)/dist-agent-linux-amd64-desktop ./cmd/dist-agent
 
 build-macos:
 	@mkdir -p $(OUT_DIR)
 	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags "$(LDFLAGS)" -o $(OUT_DIR)/dist-agent-darwin-arm64 ./cmd/dist-agent
+	CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags "$(LDFLAGS)" -o $(OUT_DIR)/dist-agent-darwin-amd64 ./cmd/dist-agent
 
 build-windows:
 	@mkdir -p $(OUT_DIR)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dist-agent/internal/defaults"
+	"dist-agent/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
 
@@ -69,8 +70,16 @@ func readOnlyAgentTemplate(agentName string, template defaults.AgentTemplate) de
 
 // PrepareAgentRuntime 仅写 daemon 的 runtime，绝不重写用户或项目的配置。
 func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string, extraVars map[string]string) (AgentRuntime, error) {
+	return prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir, extraVars, nil)
+}
+
+func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string, extraVars map[string]string, plan *protocol.Execution) (AgentRuntime, error) {
 	var out AgentRuntime
-	clean := sessionMode == "new_clean" || hostBundle == "walkthrough"
+	var assets *protocol.Assets
+	if plan != nil {
+		assets = plan.Assets
+	}
+	clean := sessionMode == "new_clean" || hostBundle == "walkthrough" || plan != nil && plan.Isolation == "clean"
 	bundle := hostBundle
 	if bundle == "" {
 		bundle = "dev"
@@ -110,6 +119,36 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 			}
 		}
 	}
+	skillRoot := filepath.Join(source, "skills")
+	if assets != nil && !clean {
+		selected := make(map[string]map[string]any)
+		for _, name := range assets.MCP {
+			if !defaults.ValidID(name) || mcp.Servers[name] == nil {
+				return out, fmt.Errorf("同步包缺少 MCP %q", name)
+			}
+			selected[name] = mcp.Servers[name]
+		}
+		mcp.Servers = selected
+		skillRoot = filepath.Join(root, "skills")
+		for _, name := range assets.Skills {
+			if !defaults.ValidID(name) {
+				return out, errors.New("非法 skill 名称")
+			}
+			dir := filepath.Join(source, "skills", name)
+			if info, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil || !info.Mode().IsRegular() {
+				return out, fmt.Errorf("同步包缺少 Skill %q", name)
+			}
+			if err = runtimeLink(dir, filepath.Join(skillRoot, name)); err != nil {
+				return out, err
+			}
+		}
+	}
+	if !clean && extraVars["reference_url"] != "" {
+		if mcp.Servers == nil {
+			mcp.Servers = map[string]map[string]any{}
+		}
+		mcp.Servers["dist-reference"] = map[string]any{"url": extraVars["reference_url"]}
+	}
 	userHome, err := os.UserHomeDir()
 	if h := extraVars["user_home"]; h != "" {
 		userHome = h
@@ -120,11 +159,8 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 	kind := agentRuntimeKind(agentName, defaults.AgentTemplate{Runtime: extraVars["runtime"], Cmd: []string{extraVars["executable"]}})
 	switch kind {
 	case "codex":
-		mode := "new"
-		if clean {
-			mode = "clean"
-		}
-		home := filepath.Join(wHome, "runtime", "codex", bundle+"-"+mode)
+		// 每张派单独享配置，避免并发任务覆盖不同工作区的 MCP 和信任范围。
+		home := filepath.Join(root, "codex")
 		if err = os.MkdirAll(home, 0700); err != nil {
 			return out, err
 		}
@@ -144,7 +180,7 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 			text = "project_doc_max_bytes = 0\n" + text
 		}
 		trust := "trusted"
-		if clean {
+		if clean || assets != nil && !assets.ProjectSkills {
 			trust = "untrusted"
 		}
 		text += "\n[projects." + strconv.Quote(projectDir) + "]\ntrust_level = " + strconv.Quote(trust) + "\n" + tables
@@ -173,7 +209,7 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 		if err = AtomicWrite(filepath.Join(home, "AGENTS.md"), rules, 0600); err != nil {
 			return out, err
 		}
-		if err = runtimeLink(filepath.Join(source, "skills"), filepath.Join(home, "skills")); err != nil {
+		if err = runtimeLink(skillRoot, filepath.Join(home, "skills")); err != nil {
 			return out, err
 		}
 		out.Env = []string{"CODEX_HOME=" + home}
@@ -183,15 +219,28 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 	case "dsh":
 		out.PromptPrefix = string(rules)
 		patch := []map[string]any{}
-		skillDirs := []string{filepath.Join(source, "skills"), filepath.Join(projectDir, ".agents", "skills"), filepath.Join(projectDir, ".dsh", "skills")}
-		if clean {
-			skillDirs = []string{}
-			disabled, e := cleanDSHPatch(extraVars["executable"])
+		skillDirs := []string{skillRoot}
+		if assets == nil || assets.ProjectSkills {
+			skillDirs = append(skillDirs, filepath.Join(projectDir, ".agents", "skills"), filepath.Join(projectDir, ".dsh", "skills"))
+		}
+		if plan != nil && plan.Provider != "" {
+			config := map[string]any{"provider": plan.Provider, "model": plan.ModelID}
+			if plan.Reasoning != "" {
+				config["reasoningEffort"] = plan.Reasoning
+			}
+			patch = append(patch, map[string]any{"id": "agent-default-model", "name": "@deepseek-ai/dsh-agent-default-model", "config": config})
+		}
+		if clean || assets != nil {
+			disabled, e := dshResourcePatch(extraVars["executable"], clean)
 			if e != nil {
 				return out, e
 			}
 			patch = append(patch, disabled...)
-			patch = append(patch, map[string]any{"id": "agent-instructions", "disabled": true}, map[string]any{"id": "upstream-skills", "disabled": true})
+			patch = append(patch, map[string]any{"id": "upstream-skills", "disabled": true})
+			if clean {
+				skillDirs = []string{}
+				patch = append(patch, map[string]any{"id": "agent-instructions", "disabled": true})
+			}
 		}
 		patch = append(patch, map[string]any{"id": "skill-filesystem", "config": map[string]any{"includeDefaultRoots": false, "customSkillDirs": skillDirs}})
 		insert := []map[string]any{}
@@ -230,7 +279,7 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 		if len(mcp.Servers) > 0 {
 			return out, errors.New("当前 agy --settings 不支持会话级 MCP 注入，未加载同步 MCP；请选用 codex-cli/dsh")
 		}
-		if entries, e := os.ReadDir(filepath.Join(source, "skills")); e == nil && len(entries) > 0 {
+		if entries, e := os.ReadDir(skillRoot); e == nil && len(entries) > 0 {
 			return out, errors.New("当前 agy --settings 不支持独立 Skill 目录注入，未加载同步 Skills；请选用 codex-cli/dsh")
 		}
 		file := filepath.Join(root, "runtime-settings.json")
@@ -346,7 +395,7 @@ func codexModelConfig(text, userHome string) string {
 }
 
 // 使用真实配置树的 id 禁用外部插件，无特定记忆产品耦合。
-func cleanDSHPatch(executable string) ([]map[string]any, error) {
+func dshResourcePatch(executable string, clean bool) ([]map[string]any, error) {
 	if executable == "" {
 		executable = "dsh"
 	}
@@ -385,7 +434,8 @@ func cleanDSHPatch(executable string) ([]map[string]any, error) {
 			continue
 		}
 		name := row.Name
-		if (!strings.HasPrefix(name, "@deepseek-ai/") && name != "cordis:group") || name == "@deepseek-ai/dsh-mcp-client" || name == "@deepseek-ai/dsh-mcp-manager" || strings.Contains(name, "hook") {
+		external := (!strings.HasPrefix(name, "@deepseek-ai/") && name != "cordis:group") || strings.Contains(name, "hook")
+		if clean && external || name == "@deepseek-ai/dsh-mcp-client" || name == "@deepseek-ai/dsh-mcp-manager" {
 			patch = append(patch, map[string]any{"id": row.ID, "disabled": true})
 		}
 	}

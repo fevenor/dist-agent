@@ -58,6 +58,7 @@ type upstream struct {
 	last        time.Time
 	calls       int
 	initialized bool
+	leases      int // 进程正在初始化或已有调用者取得引用时不可驱逐。
 	initialize  json.RawMessage
 	notify      func(RPC)
 }
@@ -289,12 +290,67 @@ func (p *Proxy) reap() {
 	}
 }
 
+func (p *Proxy) releaseLocked(key string, u *upstream) {
+	u.stop()
+	delete(p.processes, key)
+	for _, s := range p.sessions {
+		if s.proc == u {
+			s.proc = nil
+		}
+	}
+}
+
+// 仅限制代码服务，避免桌面点火与全局服务挤占代码槽位。
+func (p *Proxy) codeCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for id := range p.processes {
+		if strings.HasPrefix(id, "code/") {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *Proxy) reserveCodeLocked() error {
+	limit := p.w.Config.MaxCodeProcesses
+	if limit <= 0 {
+		limit = 2
+	}
+	count := 0
+	var oldest time.Time
+	var victim string
+	for key, u := range p.processes {
+		if !strings.HasPrefix(key, "code/") {
+			continue
+		}
+		count++
+		u.mu.Lock()
+		if u.leases == 0 && u.calls == 0 && (victim == "" || u.last.Before(oldest)) {
+			oldest, victim = u.last, key
+		}
+		u.mu.Unlock()
+	}
+	if count < limit {
+		return nil
+	}
+	if victim == "" {
+		return errors.New("代码 MCP 并发已达上限，请稍后再试")
+	}
+	p.releaseLocked(victim, p.processes[victim])
+	return nil
+}
+
 func (p *Proxy) reapIdle(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for key, u := range p.processes {
 		u.mu.Lock()
-		idle, calls, dead := now.Sub(u.last), u.calls, u.dead
+		idle, calls, dead := now.Sub(u.last), u.calls+u.leases, u.dead
 		u.mu.Unlock()
 		_, _, cfg, err := p.resolve(key)
 		limit := time.Duration(cfg.IdleTimeoutMin) * time.Minute
@@ -302,13 +358,7 @@ func (p *Proxy) reapIdle(now time.Time) {
 			limit = 30 * time.Minute
 		}
 		if dead || (err == nil && calls == 0 && idle > limit) {
-			u.stop()
-			delete(p.processes, key)
-			for _, s := range p.sessions {
-				if s.proc == u {
-					s.proc = nil
-				}
-			}
+			p.releaseLocked(key, u)
 		}
 	}
 	for id, s := range p.sessions {
@@ -327,7 +377,14 @@ func (p *Proxy) touchSession(s *mcpSession) {
 	}
 }
 
-// 仅在发送当前 RPC 前恢复上游；已发送而失败的调用绝不自动重放。
+func (u *upstream) release() {
+	u.mu.Lock()
+	u.leases--
+	u.last = time.Now()
+	u.mu.Unlock()
+}
+
+// 仅在发送当前 RPC 前恢复上游，已发送而失败的调用绝不自动重放。
 func (p *Proxy) sessionProcess(ctx context.Context, s *mcpSession) (*upstream, error) {
 	p.mu.Lock()
 	if p.sessions[s.id] != s {
@@ -338,6 +395,9 @@ func (p *Proxy) sessionProcess(ctx context.Context, s *mcpSession) (*upstream, e
 	if u != nil {
 		u.mu.Lock()
 		dead := u.dead
+		if !dead {
+			u.leases++
+		}
 		u.last = time.Now()
 		u.mu.Unlock()
 		if dead {
@@ -350,13 +410,14 @@ func (p *Proxy) sessionProcess(ctx context.Context, s *mcpSession) (*upstream, e
 	}
 	initCtx, cancel := context.WithTimeout(ctx, mcpInitTimeout)
 	defer cancel()
-	u, _, err := p.process(initCtx, s.key, s.initParams)
+	u, _, err := p.acquire(initCtx, s.key, s.initParams)
 	if err != nil {
 		return nil, err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.sessions[s.id] != s {
+		u.release()
 		return nil, errors.New("MCP 会话已关闭")
 	}
 	s.proc = u
@@ -396,6 +457,14 @@ func (p *Proxy) resolve(key string) (string, string, defaults.MCPUpstream, error
 	return "", "", defaults.MCPUpstream{}, errors.New("未知 MCP 端点")
 }
 func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage) (*upstream, json.RawMessage, error) {
+	u, init, e := p.acquire(ctx, key, params)
+	if e == nil {
+		u.release()
+	}
+	return u, init, e
+}
+
+func (p *Proxy) acquire(ctx context.Context, key string, params json.RawMessage) (*upstream, json.RawMessage, error) {
 	dir, id, cfg, e := p.resolve(key)
 	if e != nil {
 		return nil, nil, e
@@ -418,6 +487,12 @@ func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage)
 		}
 	}
 	if u == nil {
+		if strings.HasPrefix(key, "code/") {
+			if err := p.reserveCodeLocked(); err != nil {
+				p.mu.Unlock()
+				return nil, nil, err
+			}
+		}
 		args := append([]string{}, cfg.Cmd...)
 		for i := range args {
 			args[i] = strings.ReplaceAll(args[i], "{{project_dir}}", dir)
@@ -427,12 +502,18 @@ func (p *Proxy) process(ctx context.Context, key string, params json.RawMessage)
 			p.processes[key] = u
 		}
 	}
+	if e == nil {
+		u.mu.Lock()
+		u.leases++
+		u.mu.Unlock()
+	}
 	p.mu.Unlock()
 	if e != nil {
 		return nil, nil, e
 	}
 	init, e := u.init(ctx, params)
 	if e != nil {
+		u.release()
 		u.stop()
 		p.mu.Lock()
 		if p.processes[key] == u {
@@ -556,7 +637,16 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), mcpInitTimeout)
 		defer cancel()
-		u, result, e := p.process(ctx, key, m.Params)
+		var u *upstream
+		var result json.RawMessage
+		var e error
+		if strings.HasPrefix(key, "code/") {
+			// 代码端点独立完成握手。客户端的注册、探活、OpenSpec 与被拒请求均不启动语言服务。
+			_, _, _, e = p.resolve(key)
+			result, _ = json.Marshal(map[string]any{"protocolVersion": params.ProtocolVersion, "capabilities": map[string]any{"tools": map[string]bool{"listChanged": true}}, "serverInfo": map[string]string{"name": "dist-agent", "version": p.w.Version}})
+		} else {
+			u, result, e = p.process(ctx, key, m.Params)
+		}
 		if e != nil {
 			var upstreamErr *RPCError
 			if errors.As(e, &upstreamErr) {
@@ -629,16 +719,6 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
 		return
 	}
-	u, e := p.sessionProcess(r.Context(), s)
-	if e != nil {
-		var upstreamErr *RPCError
-		if errors.As(e, &upstreamErr) {
-			protocol.JSON(w, 200, RPC{JSONRPC: "2.0", ID: m.ID, Error: upstreamErr})
-		} else {
-			protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
-		}
-		return
-	}
 	if m.Method == "ping" {
 		protocol.JSON(w, 200, rpcResult(m.ID, map[string]any{}))
 		return
@@ -681,6 +761,17 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	u, e := p.sessionProcess(r.Context(), s)
+	if e != nil {
+		var upstreamErr *RPCError
+		if errors.As(e, &upstreamErr) {
+			protocol.JSON(w, 200, RPC{JSONRPC: "2.0", ID: m.ID, Error: upstreamErr})
+		} else {
+			protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))
+		}
+		return
+	}
+	defer u.release()
 	result, e := u.call(r.Context(), m.Method, m.Params)
 	if e != nil {
 		protocol.JSON(w, 200, rpcError(m.ID, -32000, e.Error()))

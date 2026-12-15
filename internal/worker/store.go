@@ -23,6 +23,8 @@ type Run struct {
 	Template        defaults.AgentTemplate `json:"template,omitempty"`
 	ProjectDir      string                 `json:"project_dir"`
 	PreTreeHash     string                 `json:"pre_tree_hash,omitempty"` // 本派单启动瞬间的工作树快照，用于计算单次派单的增量改动。
+	PreHead         string                 `json:"pre_head,omitempty"`
+	PreEmpty        bool                   `json:"pre_empty,omitempty"`
 	CreatedAt       time.Time              `json:"created_at"`
 	UpdatedAt       time.Time              `json:"updated_at"`
 	RunnerPID       int                    `json:"runner_pid,omitempty"`

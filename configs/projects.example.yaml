@@ -1,5 +1,18 @@
-# 可选项目覆盖配置（默认文件可不存在；90% 按默认约定运作的项目无需填写）
+# 主控可选文件。按实际挂载的项目填写，保留现有映射。
 projects:
+  - id: start-a
+    rel_path: start-a
+    primary_host: linux-main
+    # 可选默认模板，见 workflows.example.yaml。仅在 init 未指定 template 和 level 时生效。
+    # workflow: standard
+    # 开发会话默认可读其他开发项目。以下可选策略将 start-a 对 demo-b 的访问
+    # 限定为指定角色及路径内的只读查询，不支持全仓 Git 查询或对话写授权。
+    # paths 相对 demo-b 项目根。编辑后在面板刷新工作区以重读配置。
+    # references:
+    #   - project: demo-b
+    #     access: read
+    #     paths: ["src/**", "docs/**"]
+    #     roles: [orchestrator, analyst, designer, implementer]
   - id: demo-b
     rel_path: apps/demo-b
     primary_host: win-dev

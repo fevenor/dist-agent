@@ -5,6 +5,7 @@ import zh from '../locale/zh.json' with { type: 'json' };
 import { groupAgentSessions } from '../src/utils.js';
 import en from '../locale/en.json' with { type: 'json' };
 import * as views from '../src/views.js';
+import { Formation } from '../src/formation.js';
 import { AddHostModal, AssetsModal } from '../src/modals.js';
 import { apply as applyClient } from '../src/client.js';
 
@@ -69,7 +70,11 @@ function createRenderer() {
   function visit(node) {
     if (node == null || typeof node === 'boolean') return [];
     if (typeof node === 'string' || typeof node === 'number') return [{ kind: 'text', text: String(node) }];
-    if (Array.isArray(node)) return node.flatMap(visit);
+    if (Array.isArray(node)) {
+      const keys = node.filter(el => React.isValidElement(el) && el.key != null).map(el => el.key);
+      assert.equal(new Set(keys).size, keys.length, '相邻组件不能复用 key，刷新会残留旧节点');
+      return node.flatMap(visit);
+    }
     if (node.type === React.Fragment) return visit(node.props.children);
     if (typeof node.type === 'function') return visit(callComponent(node));
     return [{ kind: 'el', type: node.type, props: node.props ?? {}, children: visit(node.props?.children) }];
@@ -128,6 +133,27 @@ function mount(element) {
 const buttonByText = (nodes, label) => findAll(nodes, node => isButton(node) && textOf([node]) === label)[0];
 const roleTabs = nodes => findAll(nodes, node => isButton(node) && node.props.role === 'tab');
 const selectedTabs = nodes => roleTabs(nodes).filter(node => node.props['aria-selected'] === true).map(node => textOf([node]));
+
+test('编队时序显示真实起止时间，角色和派单回报可联动', () => {
+  const tasks = ['analyst', 'reviewer'].map((role, i) => ({
+    request: { dispatch_id: 'test-' + i, host_id: 'worker', role, payload: { prompt: '要求-' + role } },
+    state: 'completed', event: { session_id: 'session-' + i, summary: '结果-' + role, structured_result: { verdict: 'pass' } },
+    started_at: '2026-12-14T09:0' + i + ':12Z', updated_at: '2026-12-14T09:0' + i + ':34Z',
+  }));
+  const panel = mount(h(Formation, { tasks, hostMap: {}, sessionMap: {}, workflowMap: {}, t: makeT() }));
+  const nodes = panel.render();
+  const lanes = textOf(findAll(nodes, node => hasClass(node, 'da-lanes')));
+  for (const time of [tasks[0].started_at, tasks[1].updated_at]) {
+    assert.ok(lanes.includes(new Date(time).toLocaleTimeString([], { hourCycle: 'h23' })));
+  }
+  const analyst = findAll(nodes, node => hasClass(node, 'da-member') && textOf([node]).includes('analyst'))[0];
+  analyst.props.onClick();
+  const focused = textOf(panel.render());
+  assert.match(focused, /要求-analyst/);
+  assert.match(focused, /结果-analyst/);
+  assert.doesNotMatch(focused, /要求-reviewer/);
+  panel.unmount();
+});
 
 test('views.js exposes every pure presentation component and helper', () => {
   for (const name of ['Badge', 'Icon', 'PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'TaskCard', 'LogDrawer',
@@ -523,7 +549,8 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
   assert.match(textOf(tree), /新会话尚未开始，已自动展示当前工作区「demo」的任务/);
   assert.equal(tabs(tree).length, 3);
   assert.equal(findAll(tree, node => hasClass(node, 'da-seg-sm')).length, 0);
-  assert.equal(findAll(tree, node => node.type === 'select').length, 0);
+  assert.deepEqual(findAll(tree, node => node.type === 'select').map(n => n.props['aria-label']), ['开发工作机']);
+  assert.match(textOf(tree), /关联项目.*浏览目录/);
   assert.match(textOf([contextBar()]), /Linux 主开发机/);
   assert.match(textOf([contextBar()]), /~\/projects\/apps\/demo/);
   assert.doesNotMatch(textOf([contextBar()]), /OpenSpec|serena/i);
@@ -541,7 +568,8 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
   tree = await resync();
   const drawer = () => findAll(tree, node => hasClass(node, 'da-log-box'))[0];
   const logTime = () => textOf(findAll(drawer().children, node => hasClass(node, 'da-log-time')));
-  assert.deepEqual(calls.at(-1), ['logs', 'dsp-1']);
+  assert.deepEqual(calls.findLast(call => call[0] === 'logs'), ['logs', 'dsp-1']);
+  assert.deepEqual(lastAction('task'), ['action', 'task', '{"dispatch_id":"dsp-1"}']);
   assert.match(logTime(), /^开始 2026-12-10T08:00:00Z · 结束 2026-12-10T08:05:00Z · 耗时 5m 0s$/);
   assert.equal(textOf(findAll(drawer().children, node => node.type === 'pre')), 'output line');
   const firstTimeMeta = logTime();

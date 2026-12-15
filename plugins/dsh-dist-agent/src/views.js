@@ -228,7 +228,7 @@ export function WorkspaceContextBar({
 function pickCurrentStage(wf, stages) {
   if (!stages.length) return undefined;
   const byId = wf?.current_stage ? stages.find(stage => stage.id === wf.current_stage) : undefined;
-  if (byId && ['in_progress', 'waiting_user'].includes(byId.status)) return byId;
+  if (byId && (wf.mode === 'automatic' || ['in_progress', 'waiting_user'].includes(byId.status))) return byId;
   return stages.find(stage => stage.status === 'in_progress')
     || stages.find(stage => stage.status === 'waiting_user')
     || stages.find(stage => stage.status === 'pending')
@@ -264,7 +264,7 @@ export function WorkflowCard({ wf, t }) {
         'aria-expanded': showHistory,
         onClick: () => setShowHistory(v => !v),
       }, `${lastChange.from} → ${lastChange.to}`, showHistory ? Icons.chevronDown(11) : Icons.chevronRight(11)),
-      h(Badge, { tone: toneForLevel(wf.level) }, `${wf.level || 'L1'} · ${t(`level.${wf.level || 'L1'}`)}`)));
+      h(Badge, { tone: toneForLevel(wf.level) }, wf.template ? wf.level || wf.template : `${wf.level || 'L1'} · ${t(`level.${wf.level || 'L1'}`)}`)));
 
   const historyBlock = showHistory && history.length > 0 && h('div', { className: 'da-level-box' },
     h('strong', null, t('workflow.levelHistoryTitle', { level: wf.level || 'L1', count: stages.length })),
@@ -274,7 +274,7 @@ export function WorkflowCard({ wf, t }) {
   const workflowBody = stages.length > 0 && h('div', { className: 'da-workflow-body' },
     h('div', { className: 'da-stage-now', 'data-waiting': String(currentStage?.status === 'waiting_user') },
       h('div', { className: 'da-stage-now-copy' },
-        h('strong', null, currentStage?.status === 'waiting_user'
+        h('strong', null, wf.mode === 'automatic' ? (wf.current_stage ? [currentStage?.label || wf.current_stage, t('workflow.status.' + currentStage.status)].join(' · ') : t('workflow.finished')) : currentStage?.status === 'waiting_user'
           ? t('workflow.waitingAt', { stage: workflowStageLabel(currentStage, t) })
           : t('workflow.currentAt', { stage: workflowStageLabel(currentStage, t) })),
         h('span', null, ` · ${doneCount}/${stages.length}`)),
@@ -291,17 +291,18 @@ export function WorkflowCard({ wf, t }) {
         className: 'da-progress-step',
         'data-status': stage.status || 'pending',
         'aria-pressed': selectedStage?.id === stage.id,
-        title: workflowStageLabel(stage, t),
+        title: wf.template ? stage.label : workflowStageLabel(stage, t),
         onClick: () => setSelectedStageID(stage.id),
-      }, h('span', null, `${index + 1}.${stageShortName(stage, t)}`)))),
+      }, h('span', null, `${index + 1}.${wf.template ? stage.label : stageShortName(stage, t)}`)))),
     showAll
       ? h('div', { className: 'da-stage-detail' },
         stages.map(stage => h('div', { key: stage.id, style: { marginBottom: 6 } },
-          h('strong', null, `${workflowStageLabel(stage, t)} · ${t(`workflow.status.${stage.status || 'pending'}`)}`),
+          h('strong', null, `${wf.template ? stage.label : workflowStageLabel(stage, t)} · ${t(`workflow.status.${stage.status || 'pending'}`)}`),
           stage.note && h('p', null, stage.note))))
-      : selectedStage?.note && h('div', { className: 'da-stage-detail' },
-        h('strong', null, workflowStageLabel(selectedStage, t)),
-        h('p', null, selectedStage.note)));
+      : (selectedStage?.note || selectedStageID && selectedStage?.result) && h('div', { className: 'da-stage-detail' },
+        h('strong', null, wf.template ? selectedStage.label : workflowStageLabel(selectedStage, t)),
+        selectedStage.result && h('p', null, selectedStage.result),
+        selectedStage.note && h('p', null, selectedStage.note)));
 
   return h('article', { className: 'da-card' }, header, historyBlock, workflowBody);
 }

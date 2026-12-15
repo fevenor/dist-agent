@@ -29,10 +29,21 @@ func appendSessionID(ids []string, id string) []string {
 }
 
 type WorkflowStage struct {
-	ID     string `json:"id"`
-	Label  string `json:"label"`
-	Status string `json:"status"`
-	Note   string `json:"note,omitempty"`
+	AwaitingTerminal bool   `json:"awaiting_terminal,omitempty" yaml:"-"`
+	Role             string `json:"role,omitempty" yaml:"role"`
+	Decision         string `json:"decision,omitempty" yaml:"decision"`
+	Independent      bool   `json:"independent,omitempty" yaml:"independent"`
+	ReadOnly         bool   `json:"read_only,omitempty" yaml:"read_only"`
+	Freeze           bool   `json:"freeze,omitempty" yaml:"freeze"`
+	Prompt           string `json:"prompt,omitempty" yaml:"prompt"`
+	DispatchID       string `json:"dispatch_id,omitempty" yaml:"-"`
+	Verdict          string `json:"verdict,omitempty" yaml:"-"`
+	Result           string `json:"result,omitempty" yaml:"-"`
+	Attempts         int    `json:"attempts,omitempty" yaml:"-"`
+	ID               string `json:"id" yaml:"id"`
+	Label            string `json:"label"`
+	Status           string `json:"status" yaml:"-"`
+	Note             string `json:"note,omitempty" yaml:"-"`
 }
 type LevelChange struct {
 	From   string    `json:"from"`
@@ -41,31 +52,41 @@ type LevelChange struct {
 	At     time.Time `json:"at"`
 }
 type Workflow struct {
-	WorkflowID   string          `json:"workflow_id"`
-	ProjectID    string          `json:"project_id"`
-	SessionID    string          `json:"session_id"`
-	SessionIDs   []string        `json:"session_ids,omitempty"` // 参与过流程的全部会话（含首建会话）；跨会话接力时追加。
-	Title        string          `json:"title"`
-	Level        string          `json:"level"`
-	LevelReason  string          `json:"level_reason"`
-	LevelHistory []LevelChange   `json:"level_history"`
-	CurrentStage string          `json:"current_stage"`
-	Status       string          `json:"status"`
-	Stages       []WorkflowStage `json:"stages"`
-	CreatedAt    time.Time       `json:"created_at"`
-	UpdatedAt    time.Time       `json:"updated_at"`
+	Template      string              `json:"template,omitempty"`
+	Mode          string              `json:"mode,omitempty"`
+	Input         *WorkflowInput      `json:"input,omitempty"`
+	Candidate     *protocol.Candidate `json:"candidate,omitempty"`
+	DecisionOwner string              `json:"decision_owner,omitempty"`
+	CatalogHash   string              `json:"catalog_hash,omitempty"`
+	WorkflowID    string              `json:"workflow_id"`
+	ProjectID     string              `json:"project_id"`
+	SessionID     string              `json:"session_id"`
+	SessionIDs    []string            `json:"session_ids,omitempty"` // 参与过流程的全部会话（含首建会话）；跨会话接力时追加。
+	Title         string              `json:"title"`
+	Level         string              `json:"level"`
+	LevelReason   string              `json:"level_reason"`
+	LevelHistory  []LevelChange       `json:"level_history"`
+	CurrentStage  string              `json:"current_stage"`
+	Status        string              `json:"status"`
+	Stages        []WorkflowStage     `json:"stages"`
+	CreatedAt     time.Time           `json:"created_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
 }
 type WorkflowRequest struct {
-	Action      string `json:"action"`
-	WorkflowID  string `json:"workflow_id"`
-	ProjectID   string `json:"project_id"`
-	SessionID   string `json:"session_id"`
-	Title       string `json:"title"`
-	Level       string `json:"level"`
-	Reason      string `json:"reason"`
-	StageID     string `json:"stage_id"`
-	StageStatus string `json:"stage_status"`
-	Note        string `json:"note"`
+	Template    string         `json:"template,omitempty"`
+	Input       *WorkflowInput `json:"input,omitempty"`
+	DispatchID  string         `json:"dispatch_id,omitempty"`
+	RetryFrom   string         `json:"retry_from,omitempty"`
+	Action      string         `json:"action"`
+	WorkflowID  string         `json:"workflow_id"`
+	ProjectID   string         `json:"project_id"`
+	SessionID   string         `json:"session_id"`
+	Title       string         `json:"title"`
+	Level       string         `json:"level"`
+	Reason      string         `json:"reason"`
+	StageID     string         `json:"stage_id"`
+	StageStatus string         `json:"stage_status"`
+	Note        string         `json:"note"`
 }
 
 func stageTemplate(level string) ([]WorkflowStage, error) {
@@ -123,6 +144,9 @@ func (s *Control) loadWorkflows() error {
 	return s.cleanupWorkflowArchive(time.Now())
 }
 func (s *Control) Workflow(q WorkflowRequest) (Workflow, error) {
+	if q.Action == "start" || q.Action == "continue" || q.Action == "retry" {
+		return s.decide(q, false)
+	}
 	s.activityMu.Lock()
 	s.mu.Lock()
 	f, err := s.workflowLocked(q)
@@ -167,16 +191,70 @@ func (s *Control) workflowLocked(q WorkflowRequest) (Workflow, error) {
 			}
 			return f, errors.New("dist_workflow 仅允许已登记的跨机项目；当前没有已登记的跨机项目，请先在面板挂载跨机工作区")
 		}
-		stages, err := stageTemplate(q.Level)
-		if err != nil {
-			return f, err
+		var stages []WorkflowStage
+		var def Template
+		var err error
+		if q.Template == "" && q.Level == "" {
+			q.Template = s.projects[q.ProjectID].Workflow
+		}
+		if q.Template != "" {
+			if def, err = s.lookupTemplate(q.Template); err != nil {
+				return f, err
+			}
+			stages = append(stages, def.Stages...)
+			if q.Level == "" {
+				q.Level = def.Label
+			}
+			for i := range stages {
+				stages[i].Status = "pending"
+			}
+		} else {
+			stages, err = stageTemplate(q.Level)
+			if err != nil {
+				return f, err
+			}
 		}
 		f = Workflow{WorkflowID: q.WorkflowID, ProjectID: q.ProjectID, SessionID: q.SessionID, SessionIDs: appendSessionID(nil, q.SessionID), Title: q.Title, Level: q.Level, LevelReason: q.Reason, LevelHistory: []LevelChange{}, CurrentStage: "intake", Status: "active", Stages: stages, CreatedAt: now}
-		f.Stages[0].Status = "in_progress"
+		f.Template, f.Mode = q.Template, def.Mode
+		if def.Mode == "automatic" {
+			if q.Input == nil || strings.TrimSpace(q.Input.Prompt) == "" || len(q.Input.Prompt) > 32<<10 {
+				return f, errors.New("自动流程需要 input.prompt，最多 32 KiB")
+			}
+			f.Input = q.Input
+			f.DecisionOwner = q.SessionID
+			f.CatalogHash, err = s.flowCatalogHash()
+			if err != nil {
+				return f, err
+			}
+		} else {
+			f.Stages[0].Status = "in_progress"
+		}
 	} else {
 		old, ok := s.workflows[q.WorkflowID]
 		if !ok {
 			return f, errors.New("未知或已关闭流程")
+		}
+		if old.Mode == "automatic" {
+			if q.Action != "close" {
+				return old, errors.New("自动流程使用 start、continue、retry，不能手工跳过阶段")
+			}
+			if st := old.current(); st != nil && (st.Status == "running" || st.Status == "queued" || st.Status == "dispatching") {
+				return old, errors.New("请先处理在途派单")
+			}
+			for _, task := range s.tasks {
+				if task.Request.WorkflowID == old.WorkflowID && !protocol.IsTerminal(task.Event.Event) {
+					return old, errors.New("请先处理在途及等待输入的派单")
+				}
+			}
+			if st := old.current(); st != nil && st.AwaitingTerminal && !protocol.IsTerminal(s.tasks[st.DispatchID].Event.Event) {
+				return old, errors.New("原派单尚未确认终态，请先对账")
+			}
+			if old.CurrentStage != "" && strings.TrimSpace(q.Note) == "" {
+				return old, errors.New("提前关闭须填写原因，关闭不表示通过验收")
+			}
+		}
+		if old.Template != "" && q.Action == "reclassify" {
+			return old, errors.New("自定义模板不使用固定分级，请新建流程")
 		}
 		f = old
 		f.Stages = append([]WorkflowStage{}, old.Stages...)
@@ -249,6 +327,9 @@ func (s *Control) workflowLocked(q WorkflowRequest) (Workflow, error) {
 			}
 			f.SessionIDs = appendSessionID(f.SessionIDs, q.SessionID)
 		case "close":
+			if f.Mode == "automatic" && f.current() != nil {
+				f.current().Note = worker.BoundedText(q.Note, 2048)
+			}
 			f.Status = "closed"
 		default:
 			return f, errors.New("action 必须为 init/advance/reclassify/close")

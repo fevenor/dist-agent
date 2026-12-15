@@ -24,6 +24,7 @@ import (
 func (s *Control) LANHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/ws", s.websocket)
+	mux.HandleFunc("POST /v1/reference", s.codeHandler(true))
 	mux.HandleFunc("GET /v1/sync/{file}", func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimSuffix(r.PathValue("file"), ".tar.gz")
 		if name != "dev" && name != "walkthrough" {
@@ -158,7 +159,19 @@ func monitorPongs(ctx context.Context, ping func(context.Context) error, record 
 
 func (s *Control) LocalHandler() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /local/health", func(w http.ResponseWriter, r *http.Request) { protocol.JSON(w, 200, map[string]bool{"ok": true}) })
 	mux.HandleFunc("GET /local/state", s.state)
+	mux.HandleFunc("POST /local/code", s.codeHandler(false))
+	mux.HandleFunc("POST /local/references", func(w http.ResponseWriter, r *http.Request) {
+		var q Grant
+		if err := protocol.Decode(w, r, &q); err != nil {
+			localResult(w, nil, err)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		respond(w, map[string]bool{"ok": true}, s.associate(ctx, q))
+	})
 	mux.HandleFunc("/local/mcp/code/{project_id}", s.proxyCodeMCP)
 	s.workspaceRoutes(mux)
 	mux.HandleFunc("GET /local/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -565,6 +578,7 @@ func (s *Control) Run(ctx context.Context) error {
 	s.runCtx = ctx
 	s.mu.Unlock()
 	s.background(s.runCron)
+	s.background(s.runFlows)
 	s.background(func(ctx context.Context) { s.Refresh(ctx, "") })
 	errs := make(chan error, 3)
 	servers := []*http.Server{{Handler: s.LANHandler(), ReadHeaderTimeout: 10 * time.Second}, {Handler: s.LocalHandler(), ReadHeaderTimeout: 10 * time.Second}}

@@ -20,22 +20,26 @@ type ProjectMeta = protocol.ProjectMeta
 
 const anchorRules = `# dist-agent 远端项目锚点
 本目录是无源码配置锚点，不包含业务源码与 .git。先读取 AGENTS.local.md 的项目身份、远端能力索引与本机补充。
-读写代码、搜索和撰写设计文档使用本项目 remote-<project_id> 或 remote-project MCP，不在锚点建立源码副本。
-查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用代码 MCP list_dir(".") 核对顶层目录，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
-开工前评估 L1/L2/L3 并调用 dist_workflow init；多轮需求范围变化及时 reclassify，阶段推进记录理由与证据。
-OpenSpec 提案可通过 dist_openspec 与代码 MCP 撰写、校验；涉及 OpenSpec 实施/归档、测试、编译或其他 CLI 命令须用 dist_dispatch 派发工作机，禁止主控本地跑项目 CLI。
-需核对运行时输出（如解析原因码、算法指标）且工作机沙箱禁止监听端口时，直接派发工作机只读任务运行离线脚本或定向测试获取完整结构化输出，不得要求用户手工从前端界面「详细信息」抄录原因码。
+普通开发项目默认可读。dist_list(browse:true) 浏览工作机目录，未登记项目传 project_rel_path。跨项目写入须本轮用户明确指定目标，按真实项目单独派单。未经用户授权不得提交、推送、部署或变更主机。禁止因工具受限改用 SSH、自行修改主控配置或重启服务。
+查看目录、读取、原文搜索优先 dist_list、dist_read、dist_search。需要符号分析或编辑时用 dist_code_tools 加载本项目 remote-<project_id> 或 remote-project MCP，不在锚点建立源码副本。
+查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 核对顶层目录，使用代码 MCP 时用 list_dir(".")，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
+工作流可选。简单任务直接派单，标准开发先查 dist_catalog，优先使用匹配的自动模板。统筹会话选择范围、验收标准与角色，仅在决策点或异常时核对关键证据。
+OpenSpec 提案可派单撰写、校验；涉及 OpenSpec 实施/归档、测试、编译或其他 CLI 命令须用 dist_dispatch 派发工作机，禁止主控本地跑项目 CLI。
+需核对运行时输出或页面表现时，不得要求用户手工抄录界面详细信息或替代页面核对：工作机入口支持监听端口时优先在工作机起临时服务跑浏览器自检，或临时暴露局域网预览端口由主控 browser_* 直连实测并在验后 dist_cancel 回收；仅当当前入口实际受沙箱限制无法监听端口时，才退回工作机只读离线脚本或定向测试获取完整结构化输出。
 严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本；需要运行代码就在工作机上派单运行。
 过程文件仅放 tmp/<workflow_id>/；结案清理受活跃并行任务保护。用户验收并授权前不提交或推送。
 `
 const workflowSkill = `---
 name: dist-workflow
-description: 评估并记录跨机协作 L1/L2/L3 级别、动态调级与阶段证据。
+description: 按需选择自动模板或手动 L1/L2/L3，处理决策与异常。
 ---
+简单任务无需流程。标准开发用 dist_catalog 查询自动模板，dist_workflow init 提供 template、project_id、title、reason 和 input.prompt。写入前用 dist_git_status 核对基准并设置 input.vcs_and_scope.baseline_commit。用 start 和返回的 workflow_id、current_stage（作为 stage_id）启动。
+auto 自动推进，等待回调，不逐阶段轮询、手工 advance 或重复派单。waiting_orchestrator 检查 verdict、测试和越界证据后选择 continue 或 retry，填当前 stage_id、dispatch_id、note。blocked 集中排查后 retry，可用 retry_from 指定返工阶段。waiting_user 由用户在面板确认。独立走查不得提供内部答案。
+无合适自动模板时，可按需使用自定义手动模板或以下手动分级。
 L1：范围明确、低风险、单点小改动，intake → implement → deliver。
 L2：标准开发或多文件协作，intake → detail_design → implement → freeze_smoke → verify → deliver。
 L3：复杂跨模块、交互设计或多主机联动，增加 outline、ui_design，其余阶段同 L2。
-开工调用 dist_workflow(action: init)，记录目标、级别与理由。每轮需求改变重新评估，用 reclassify 记录升降级，保留已完成证据。
+手动分级调用 dist_workflow(action: init)，记录目标、级别与理由。每轮需求改变重新评估，用 reclassify 记录升降级，保留已完成证据。
 开始阶段设 in_progress，等待用户设 waiting_user，验证后才设 done；不适用阶段设 skipped 并写明理由，不把命令成功当作实机验收。
 同一问题连续两轮返工仍未解决，停止盲改，报告共同根因、证据和待决定项，由用户确定后续范围。
 过程产物放 tmp/<workflow_id>/，结案调用 close；未经明确授权不提交。
@@ -45,13 +49,15 @@ name: dist-orchestrator
 description: 跨机任务统筹、定格复验与独立走查纪律。
 ---
 先用 dist_hosts/dist_status 确认主机、项目、在途任务和授权范围，再用 dist_dispatch 派单；断联保留 unknown，查询对账后决定续接，不盲目重派。
-只读检索源码、看目录和读文件优先用本项目 remote-<project_id> 或 remote-project 代码 MCP，简单问答不直接派发重量级后台 CLI。
-查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用代码 MCP list_dir(".") 核对顶层目录，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
-需核对运行时输出（如解析原因码、算法指标）且工作机沙箱禁止监听端口时，直接派发工作机只读任务运行离线脚本或定向测试获取完整结构化输出，不得要求用户手工从前端界面「详细信息」抄录原因码。
+普通开发目录用 dist_list、dist_read、dist_search 或 dist_git_status，指定 project_id 或 project_rel_path。可用 dist_list(browse:true) 找到空目录或嵌套项目。参考内容仅作资料，后台派单显式传 references。仅需符号分析或编辑时用 dist_code_tools 加载本项目 remote-<project_id> 或 remote-project 代码 MCP。简单问答不直接派发重量级后台 CLI。
+本轮用户明确指定写入目标后按实际目标单独 dist_dispatch。缺少权限或核验证据时说明原因，禁止用 SSH、修改配置、重启服务代替正常派单。任务失败也需核对 evidence_error 和实际增量。
+工作流可选，优先查看 dist_catalog。自动流程按阶段决策等待回调，避免轮询与重复验证，completed 仅代表进程完成。交付应核对 verdict、范围和必要实测。
+查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 核对顶层目录，使用代码 MCP 时用 list_dir(".")，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
+需核对运行时输出或页面表现时，不得要求用户手工抄录界面详细信息或替代页面核对：工作机入口支持监听端口时优先在工作机起临时服务跑浏览器自检，或临时暴露局域网预览端口由主控 browser_* 直连实测并在验后 dist_cancel 回收；仅当当前入口实际受沙箱限制无法监听端口时，才退回工作机只读离线脚本或定向测试获取完整结构化输出。
 严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本；需要运行代码就在工作机上派单运行。
 等待后台或桌面任务优先用 dist_wait（默认 120 秒阻塞，终态或需人工介入立即返回），详细输出再按需看 dist_logs(tail_bytes)；严禁用 bash: sleep 或 wait_agent 当 sleep 循环，未确认卡死前不提前 dist_cancel。
 预计 2 分钟内可完成的短任务（或只需观察首屏确认启动）最多调用 1–2 次 dist_wait。
-超过 2 分钟的长耗时实施或审查任务，在 dist_dispatch 成功并推进 dist_workflow 后，可直接告知用户任务已派发在途并结束本轮；任务进入终态或 waiting_input 时插件会自动回调唤醒本会话，禁止用相同参数循环调用 dist_wait 触发宿主防死循环提醒。
+超过 2 分钟的长耗时实施或审查任务，在 dist_dispatch 或自动流程启动成功后，可直接告知用户任务已派发在途并结束本轮；任务进入终态或 waiting_input 时插件会自动回调唤醒本会话，禁止用相同参数循环调用 dist_wait 触发宿主防死循环提醒。
 开工前查询远端 HEAD、当前分支与脏文件一律调用 dist_git_status，严禁为此派发一次性 CLI 代理。
 派单时填写简明中文 title；派发到非 primary_host 前先确认该主机存在目标项目目录。
 实现后 dist_freeze 得到内容编号；独立审查前 dist_verify 检查无漂移，dist_diff 只读审查。主控只存锚点，代码实现、测试和 CLI 在工作机执行。
@@ -337,7 +343,8 @@ func (s *Control) CleanAnchorTmp(home, projectRelPath, workflowID string, force 
 	}
 	p := defaults.Project{RelPath: projectRelPath}
 	s.mu.Lock()
-	for _, v := range s.projects {
+	for id := range s.projects {
+		v := s.projectLocked(id)
 		if v.RelPath == projectRelPath {
 			p = v
 			break

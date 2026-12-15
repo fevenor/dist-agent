@@ -39,7 +39,7 @@ export function createBridge(config = {}) {
     return data;
   }
   async function ensure() {
-    try { await request('/local/state'); return; } catch (error) {
+    try { await request('/local/health'); return; } catch (error) {
       if (config.autoStartControl === false) throw error;
     }
     starting ??= (async () => {
@@ -55,7 +55,7 @@ export function createBridge(config = {}) {
       } finally { await log.close(); }
       for (let i = 0; i < 30; i++) {
         await new Promise(resolve => setTimeout(resolve, 200));
-        try { await request('/local/state'); return; } catch {}
+        try { await request('/local/health'); return; } catch {}
       }
       throw new Error('dist-agent control 未启动，查看 ~/.dist-agent/logs/control.log');
     })().finally(() => { starting = undefined; });

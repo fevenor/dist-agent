@@ -43,6 +43,9 @@ type AttachRequest struct {
 func (s *Control) saveProjectsLocked() error {
 	list := []defaults.Project{}
 	for _, p := range s.projects {
+		if !s.diskProjects[p.ID] {
+			continue
+		}
 		list = append(list, p)
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
@@ -75,6 +78,7 @@ func (s *Control) Attach(ctx context.Context, q AttachRequest) (ProjectView, err
 	p := defaults.Project{ID: q.ProjectID, RelPath: q.RelPath, PrimaryHost: q.HostID, MCPBackend: q.MCPBackend}
 	s.mu.Lock()
 	old, had := s.projects[p.ID]
+	p.References, p.Workflow = old.References, old.Workflow
 	for id, other := range s.projects {
 		if id != p.ID && other.RelPath == p.RelPath {
 			s.mu.Unlock()
@@ -86,8 +90,11 @@ func (s *Control) Attach(ctx context.Context, q AttachRequest) (ProjectView, err
 		return ProjectView{}, errors.New("project_id 已关联其他工作区")
 	}
 	s.projects[p.ID] = p
+	persisted := s.diskProjects[p.ID]
+	s.diskProjects[p.ID] = true
 	err := s.saveProjectsLocked()
 	if err != nil {
+		s.diskProjects[p.ID] = persisted
 		if had {
 			s.projects[p.ID] = old
 		} else {
@@ -101,6 +108,7 @@ func (s *Control) Attach(ctx context.Context, q AttachRequest) (ProjectView, err
 	err = s.refreshProject(ctx, p)
 	if err != nil {
 		s.mu.Lock()
+		s.diskProjects[p.ID] = persisted
 		if had {
 			s.projects[p.ID] = old
 		} else {
@@ -152,11 +160,47 @@ func (s *Control) refreshProject(ctx context.Context, p defaults.Project) error 
 	s.mu.Unlock()
 	return nil
 }
+
+// 仅替换磁盘维护的条目，保留 Worker 自动发现的项目。解析失败时不动现有映射。
+func (s *Control) reloadProjects() error {
+	list, err := defaults.LoadProjects(filepath.Join(s.Home, "projects.yaml"))
+	if err != nil {
+		return err
+	}
+	ids := map[string]bool{}
+	paths := map[string]bool{}
+	for _, p := range list {
+		if ids[p.ID] || paths[p.RelPath] {
+			return errors.New("项目编号或锚点路径重复")
+		}
+		ids[p.ID], paths[p.RelPath] = true, true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, managed := range s.diskProjects {
+		if managed && !ids[id] {
+			delete(s.projects, id)
+			delete(s.projectViews, id)
+		}
+	}
+	for _, p := range list {
+		if old := s.projectLocked(p.ID); old.RelPath != p.RelPath || old.PrimaryHost != p.PrimaryHost {
+			delete(s.projectViews, p.ID)
+		}
+		s.projects[p.ID] = p
+	}
+	s.diskProjects = ids
+	return nil
+}
 func (s *Control) Refresh(ctx context.Context, id string) ([]string, map[string]string) {
 	s.workspaceMu.Lock()
 	defer s.workspaceMu.Unlock()
 	refreshed := []string{}
 	failures := map[string]string{}
+	if err := s.reloadProjects(); err != nil {
+		failures["projects.yaml"] = err.Error()
+		return refreshed, failures
+	}
 	if err := EnsureSharedAnchorAssets(s.Home); err != nil {
 		failures["shared"] = err.Error()
 		return refreshed, failures

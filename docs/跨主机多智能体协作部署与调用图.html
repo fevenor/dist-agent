@@ -173,7 +173,7 @@
       <rect class="host-box" x="968" y="596" width="400" height="530" rx="16"/>
 
       <text class="host-title blue" x="390" y="120">主控主机（control）</text>
-      <text class="host-sub" x="1010" y="120" text-anchor="end">固定供电 · 有线常开 · 锚点目录仅存 MCP 配置</text>
+      <text class="host-sub" x="1010" y="120" text-anchor="end">固定供电 · 有线常开 · 锚点目录不存业务代码</text>
       <text class="host-title" x="76" y="632">Windows 工作机</text>
       <text class="host-sub" x="76" y="656">worker --tray（mygo 托盘 · 开机自启）</text>
       <text class="host-title" x="498" y="632">Linux 主工作机 · 无头</text>
@@ -258,7 +258,7 @@
       <rect class="nd-plugin" x="588" y="238" width="240" height="70" rx="10"/>
       <text class="nt nt-blue" x="708" y="264">dsh-dist-agent + control</text>
       <text class="ns-ink" x="708" y="283">极薄插件拉起纯 Go control</text>
-      <text class="ns-ink" x="708" y="298">纯内存台账 · 自动生成锚点 MCP</text>
+      <text class="ns-ink" x="708" y="298">流程调度 · 按需挂载 MCP</text>
 
       <rect class="nd-local" x="424" y="372" width="180" height="70" rx="10"/>
       <text class="nt" x="514" y="401">本机 Codex CLI</text>
@@ -338,7 +338,7 @@
       <h2>v1 架构最核心的四件事</h2>
       <ul>
         <li><strong>两平面极简通讯。</strong>1 条工作机出站 WebSocket 跑完所有控制信令（派单、事件、对账、升级、全局同步）；工作机开 1 个 HTTP 端口统一提供 MCP 网关与本机免鉴权 Hook 回调。</li>
-        <li><strong>代码访问走 MCP 网关，不靠网盘挂载。</strong>Linux <code>worker</code> 托管过滤转发 Serena / DesktopCommanderMCP（屏蔽终端命令、支持审查期一键只读），主控本地只保留放配置的轻量锚点；人工看代码走 VS Code Remote-SSH。</li>
+        <li><strong>跨项目访问。</strong>开发会话通过原生接口按项目 ID 或相对目录查阅，遵守长期只读策略。用户在对话中授权写入后，主控向目标目录单独派发后台任务，工作机回传 Git 变更或核验缺口。符号分析和编辑仅按需挂载当前项目代码 MCP。主控只保留轻量锚点。</li>
         <li><strong>桌面端自带能力优先，外部 CUA 只做“点火”。</strong>由主控 DSH 的 <code>cua_ignite</code> 子代理经 <code>/mcp/cua</code> 粘贴发任务后立刻释放；桌面端用自带浏览器/操作能力干活，干完触发本机 Hook 通知 <code>worker</code> 回报，零空等轮询。</li>
         <li><strong>约定优于配置 + 纯内存台账。</strong>零 SQLite，<code>worker.yaml</code> 仅 3 行必填，<code>projects.yaml</code> 可选覆盖；<code>control</code> 纯内存重建全局状态，<code>worker</code> 归档自动裁剪（30 条 / 7 天）。</li>
       </ul>
@@ -363,7 +363,7 @@
     <div class="legend-grid">
       <div class="legend-item"><span class="swatch box2"></span><p><strong>虚线大框 — 一台独立电脑。</strong>框顶写着机器角色与 <code>dist-agent</code> 常驻方式；跨框的线代表跨主机通讯。</p></div>
       <div class="legend-item"><span class="swatch"></span><p><strong>绿色实线 — WS 控制面（+ 桌面 <code>/mcp/cua</code>）。</strong>工作机主动出站连主控的 WebSocket 通道，承载派单、事件、对账、配置同步与升级；桌面机同时经 <code>/mcp/cua</code> 接收主控点火。</p></div>
-      <div class="legend-item"><span class="swatch rose-dash"></span><p><strong>洋红虚线 — 远程代码 MCP。</strong>主控工具按锚点配置直连 Linux <code>worker</code> 转发的 Serena / DesktopCommanderMCP，高效读代码并允许写入少量设计文档。</p></div>
+      <div class="legend-item"><span class="swatch rose-dash"></span><p><strong>洋红虚线 — 远程代码 MCP。</strong>主控工具经本机反代连接 Linux <code>worker</code> 转发的 Serena / DesktopCommanderMCP，高效读代码并允许写入少量设计文档。</p></div>
       <div class="legend-item"><span class="swatch blue"></span><p><strong>蓝色实线 — Web 界面 / 后台模式。</strong>用户经 Web 与主控对话；框内蓝线表示 <code>worker</code> 以后台模式（ACP/CLI）拉起本地智能体。</p></div>
       <div class="legend-item"><span class="swatch dash"></span><p><strong>黄色虚线 — 远程桌面。</strong>用户亲自接管某台电脑的桌面应用时走的路，点托盘暂停即可让智能体避让。</p></div>
       <div class="legend-item"><span class="swatch amber-solid"></span><p><strong>黄色块 / 黄色实线 — 桌面模式（CUA 点火 + Hook 回收）。</strong>主控子智能体点火发起，桌面端用自带能力干活，完成后通过本机 Hook 通知 <code>worker</code>。</p></div>

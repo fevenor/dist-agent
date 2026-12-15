@@ -1,0 +1,40 @@
+# 主控可选文件 ~/.dist-agent/workflows.yaml。角色见 agents.example.yaml。
+workflows:
+  standard:
+    label: L2
+    mode: automatic
+    stages:
+      - id: analyze
+        label: 需求分析
+        role: analyst
+        read_only: true
+        decision: auto
+        prompt: 仅分析，给出验收条件与范围限制。
+      - id: design
+        label: 方案设计
+        role: designer
+        read_only: true
+        decision: auto  # 需由用户先确认设计才能实施时改为 user
+        prompt: 仅设计，说明建议改动和验证方式。
+      - id: implement
+        label: 实施与自检
+        role: implementer
+        decision: auto
+        prompt: 完成实施，执行约定测试。在结果中用 tests.total、tests.passed、tests.failed 报告实际数量。
+      - id: review
+        label: 独立审查
+        role: reviewer
+        independent: true
+        freeze: true
+        decision: orchestrator
+        prompt: 只读核对候选内容、测试覆盖和验收条件，说明实测与未测项。
+      - id: accept
+        label: 用户确认
+        decision: user  # 无角色，沿用审查结果，不再派单，也不触发提交
+
+  checklist:
+    label: 简单检查
+    mode: manual
+    stages:
+      - {id: inspect, label: 核对范围}
+      - {id: report, label: 汇报结论}

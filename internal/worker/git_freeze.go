@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,6 +180,72 @@ func incrementalChanges(dir, preTree, tree string) (files []string, known bool, 
 	}
 	files, err = ChangedFiles(dir, preTree, tree)
 	return files, err == nil, err
+}
+
+func (r *Run) requiresGit() bool {
+	return r.Request.Reporting.RequireTreeHash || r.Request.Reporting.RequireChangedFiles
+}
+
+func (r *Run) collectGit() bool {
+	return r.requiresGit() || r.Request.Mode == "background" && !r.Request.VCSAndScope.ReadOnly
+}
+
+func (r *Run) snapshotBefore() {
+	if !r.collectGit() || r.PreTreeHash != "" {
+		return
+	}
+	// 默认取证不向上寻找其他项目的仓库。空目录在任务中初始化 Git 时可用空树核验。
+	if _, err := os.Stat(filepath.Join(r.ProjectDir, ".git")); os.IsNotExist(err) && !r.requiresGit() {
+		if dir, err := os.Open(r.ProjectDir); err == nil {
+			_, err = dir.Readdirnames(1)
+			r.PreEmpty = err == io.EOF
+			dir.Close()
+		}
+		return
+	}
+	if r.Request.VCSAndScope.BaselineCommit == "" {
+		r.PreHead, _ = Head(r.ProjectDir)
+	}
+	r.PreTreeHash, _ = Tree(r.ProjectDir)
+}
+
+func (r *Run) collectEvidence() error {
+	if !r.collectGit() {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(r.ProjectDir, ".git")); os.IsNotExist(err) && !r.requiresGit() {
+		return errors.New("项目目录未初始化 Git，无法核验变更")
+	}
+	tree, err := Tree(r.ProjectDir)
+	if err != nil {
+		return err
+	}
+	r.Event.NewTreeHash = tree
+	if r.PreEmpty && r.PreTreeHash == "" {
+		// 使用当前仓库对象格式，兼容 SHA-1 和 SHA-256。
+		r.PreTreeHash, err = git(r.ProjectDir, nil, "mktree")
+		if err != nil {
+			return err
+		}
+	}
+	// 未产生首次提交时仍能独立核对本轮增量，缺失基准须如实标记。
+	r.Event.TaskChangedFiles, r.Event.TaskChangedFilesKnown, err = incrementalChanges(r.ProjectDir, r.PreTreeHash, tree)
+	if err != nil {
+		return err
+	}
+	base := first(r.Request.VCSAndScope.BaselineCommit, r.PreHead)
+	if base == "" {
+		if base, err = Head(r.ProjectDir); err != nil {
+			return errors.New("无法读取 Git HEAD，缺少基准提交")
+		}
+	}
+	if r.Event.ChangedFiles, err = ChangedFiles(r.ProjectDir, base, tree); err != nil {
+		return err
+	}
+	if !r.Event.TaskChangedFilesKnown {
+		return errors.New("缺少启动前的 Git 快照，无法核验本轮增量")
+	}
+	return nil
 }
 
 // GitStatus 只读汇总仓库状态。路径相对仓库根目录；分离 HEAD 时 branch 为空串，

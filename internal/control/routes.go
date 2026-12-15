@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 )
 
@@ -156,6 +157,25 @@ func (s *Control) workspaceRoutes(mux *http.ServeMux) {
 		defer c()
 		data, e := s.Call(ctx, host, "git.status", q)
 		localResult(w, data, e)
+	})
+	mux.HandleFunc("GET /local/catalog", func(w http.ResponseWriter, r *http.Request) {
+		agents, e := defaults.LoadAgents(s.Home)
+		if e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		flows, e := s.templates()
+		respond(w, map[string]any{"agents": agents, "workflows": flows}, e)
+	})
+	mux.HandleFunc("POST /local/workflow/approve", func(w http.ResponseWriter, r *http.Request) {
+		var q WorkflowRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		q.Action = "approve"
+		f, e := s.decide(q, true)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
 	})
 	mux.HandleFunc("POST /local/workflow", func(w http.ResponseWriter, r *http.Request) {
 		var q WorkflowRequest

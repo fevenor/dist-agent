@@ -256,7 +256,7 @@ test('shortSessionId strips the fixed session- prefix before taking the short ha
 test('client.js renders through views.js and leaves no scope switcher or superseded inline components behind', async () => {
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8');
   assert.match(source, /from '\.\/views\.js'/);
-  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'AgentSessionCard', 'LogDrawer',
+  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'Formation', 'WorkflowDecision', 'References', 'Catalog', 'LogDrawer',
     'OverviewTaskTreeSection', 'OverviewHostsSection', 'OverviewAssetsSection', 'SettingsView']) {
     assert.match(source, new RegExp(`\\bh\\(${component},`), component);
   }
