@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 )
 
@@ -38,20 +39,18 @@ func TestProjectGrantAndSummary(t *testing.T) {
 	s := routeControl(t)
 	q := protocol.TaskDispatch{ProjectID: "other", SourceProject: "demo", TargetHost: "another", OwnerSessionID: "main", Mode: "background"}
 	p := s.Project("other")
-	if s.checkTargetLocked(q, p) == nil {
-		t.Fatal("不可无授权跨项目派单")
+	if err := s.checkTargetLocked(q, p); err != nil {
+		t.Fatalf("跨项目派单不应依赖临时写授权: %v", err)
 	}
-	g := Grant{Source: "demo", Owner: "main", Project: "other", Turn: "abc", Action: "write", Scope: "turn"}
-	if err := s.grant(g); err != nil || s.checkTargetLocked(q, p) != nil {
-		t.Fatal(err)
+	demo := s.projects["demo"]
+	demo.References = []protocol.Reference{{Project: "other", Access: "read"}}
+	s.projects["demo"] = demo
+	if err := s.checkTargetLocked(q, p); err == nil || !strings.Contains(err.Error(), "长期只读策略") {
+		t.Fatalf("显式只读参考项目应拦截跨项目写派单, got %v", err)
 	}
-	g.Turn, g.Action = "previous", "revoke"
-	if err := s.grant(g); err != nil || s.checkTargetLocked(q, p) != nil {
-		t.Fatal("上一轮的撤销误伤本轮")
-	}
-	g.Turn = "abc"
-	if err := s.grant(g); err != nil || s.checkTargetLocked(q, p) == nil {
-		t.Fatal("撤销后仍能派单")
+	badProj := defaults.Project{ID: p.ID, PrimaryHost: p.PrimaryHost, RelPath: "../other"}
+	if err := s.checkTargetLocked(q, badProj); err == nil {
+		t.Fatal("非法相对路径应被拦截")
 	}
 	q.VCSAndScope.AllowedWritePaths = []string{"../other/**"}
 	if _, err := s.Dispatch(context.Background(), q); err == nil || !strings.Contains(err.Error(), "相对 glob") {
@@ -60,5 +59,71 @@ func TestProjectGrantAndSummary(t *testing.T) {
 	view := compactTask(TaskView{Event: protocol.TaskEvent{TaskChangedFilesKnown: true, TaskChangedFiles: []string{"test"}}})
 	if view.Event.TaskChangedFilesKnown || view.ChangedCount == nil || *view.ChangedCount != 1 {
 		t.Fatal(view)
+	}
+}
+
+func TestUnregisteredOpsDirectoryDispatchAndBrowseCode(t *testing.T) {
+	s := testControl(t)
+	var configuredRelPath, dispatchedRelPath, codePathRoot string
+	scriptedPeer(t, s, "worker", func(m protocol.Envelope) (any, string, bool) {
+		switch m.Type {
+		case "project.configure":
+			var p struct {
+				RelPath string `json:"rel_path"`
+			}
+			_ = json.Unmarshal(m.Payload, &p)
+			configuredRelPath = p.RelPath
+			return map[string]any{"ok": true}, "", false
+		case "task.dispatch":
+			var q protocol.TaskDispatch
+			_ = json.Unmarshal(m.Payload, &q)
+			dispatchedRelPath = q.ProjectRelPath
+			return protocol.TaskEvent{DispatchID: q.DispatchID, Event: "accepted"}, "", false
+		case "fs.code_path":
+			var c protocol.BrowseCode
+			_ = json.Unmarshal(m.Payload, &c)
+			codePathRoot = c.Root
+			return map[string]any{"ok": true, "root": c.Root}, "", false
+		}
+		return nil, "", false
+	})
+
+	// 未在 projects.yaml 登记的运维目录可直接 Dispatch 成功，无需临时写授权。
+	res, err := s.Dispatch(context.Background(), protocol.TaskDispatch{
+		ProjectID:      "ops-deploy",
+		ProjectRelPath: "ops/deploy",
+		TargetHost:     "worker",
+		SourceProject:  "demo",
+		Payload:        protocol.DispatchPayload{Prompt: "检查部署脚本"},
+	})
+	if err != nil {
+		t.Fatalf("unregistered ops dir dispatch failed: %v %s", err, string(res))
+	}
+	if configuredRelPath != "ops/deploy" || dispatchedRelPath != "ops/deploy" {
+		t.Fatalf("unexpected rel paths: configured=%q dispatched=%q", configuredRelPath, dispatchedRelPath)
+	}
+
+	// 非法相对路径仍应拒绝。
+	if _, err := s.Dispatch(context.Background(), protocol.TaskDispatch{
+		ProjectID:      "ops-bad",
+		ProjectRelPath: "../etc",
+		TargetHost:     "worker",
+	}); err == nil {
+		t.Fatal("expected invalid project_rel_path rejected")
+	}
+
+	// 只读 browseCode 直接支持未登记目录，不依赖内存 grants。
+	for _, action := range []string{"list", "read", "git_status"} {
+		codePathRoot = ""
+		out, err := s.browseCode(context.Background(), protocol.BrowseCode{
+			Host:    "worker",
+			Root:    "ops/deploy",
+			Project: "ops-deploy",
+			Action:  action,
+			Path:    "deploy.sh",
+		}, false)
+		if err != nil || codePathRoot != "ops/deploy" || !strings.Contains(string(out), `"ops/deploy"`) {
+			t.Fatalf("browseCode(%s) on unregistered ops dir failed: err=%v root=%q out=%s", action, err, codePathRoot, string(out))
+		}
 	}
 }

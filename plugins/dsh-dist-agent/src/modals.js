@@ -815,6 +815,7 @@ export function UpgradeModal({ open, state, bridge, onClose, onDone, t }) {
       }, `${plat}${pkg.ready && pkg.binary_hash ? ` #${shortHash(pkg.binary_hash)}` : ''}${pkg.ready && pkg.size_bytes ? ` (${formatBytes(pkg.size_bytes)})` : pkg.ready ? ' ✓' : ' ✗'}`)))),
 
   error && h('div', { className: 'da-banner da-banner-error', role: 'alert' }, Icons.warning(14), error),
+  running && h('div', { className: 'da-banner da-banner-info', role: 'status' }, Icons.clock(14), t('upgrade.runningHint')),
 
   h('div', { className: 'da-grid' },
     !hosts.length

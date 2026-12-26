@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -68,8 +69,12 @@ func run(args []string) error {
 	config := f.String("config", "", "配置文件")
 	withTray := f.Bool("tray", false, "启用桌面托盘与剪贴板")
 	headless := f.Bool("headless", false, "无头运行")
+	managedBy := f.String("managed-by", "", "进程托管来源（如 systemd、plugin-fallback）")
 	if e := f.Parse(args[1:]); e != nil {
 		return e
+	}
+	if args[0] == "control" && *managedBy == "" && os.Getenv("INVOCATION_ID") != "" && os.Getenv("SYSTEMD_EXEC_PID") == strconv.Itoa(os.Getpid()) {
+		*managedBy = "systemd"
 	}
 	if *withTray && *headless {
 		return errors.New("--tray 和 --headless 不能同时使用")
@@ -94,6 +99,7 @@ func run(args []string) error {
 		if e != nil {
 			return e
 		}
+		w.ConfigPath = *config
 		start = w.Run
 	} else {
 		cfg, e := defaults.LoadControl(*config)
@@ -103,6 +109,9 @@ func run(args []string) error {
 		c, e := control.New(*home, cfg, Version)
 		if c != nil {
 			c.ConfigPath = *config
+			c.ManagedBy = *managedBy
+			c.WithTray = *withTray
+			c.SetShutdown(cancel)
 		}
 		if e != nil {
 			return e
@@ -139,6 +148,23 @@ func run(args []string) error {
 	if runtime.GOOS == "windows" {
 		if exe, e := os.Executable(); e == nil {
 			_ = os.Remove(exe + ".old")
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if exe, e := os.Executable(); e == nil {
+			if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+				exe = resolved
+			}
+			if changed, ierr := tray.EnsureDarwinAppIcon(exe); ierr != nil {
+				fmt.Fprintf(os.Stderr, "补齐 macOS 应用图标失败（不影响运行）: %v\n", ierr)
+			} else if changed {
+				appDir := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+				if filepath.Base(filepath.Dir(exe)) == "MacOS" && filepath.Base(filepath.Dir(filepath.Dir(exe))) == "Contents" && strings.HasSuffix(appDir, ".app") {
+					if out, serr := exec.Command("codesign", "--force", "--deep", "--sign", "-", appDir).CombinedOutput(); serr != nil {
+						fmt.Fprintf(os.Stderr, "补齐图标后重签 macOS 应用失败（不影响运行）: %v %s\n", serr, strings.TrimSpace(string(out)))
+					}
+				}
+			}
 		}
 	}
 	if !*withTray {

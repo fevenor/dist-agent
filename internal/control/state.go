@@ -124,6 +124,14 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 		projects[id] = p
 		v := s.projectViews[id]
 		v.Project = p
+		switch {
+		case s.diskProjects[id]:
+			v.Source = "disk"
+		case s.discoveredProjects[id]:
+			v.Source = "discovered"
+		case s.sessionProjects[id]:
+			v.Source = "session"
+		}
 		views[id] = v
 	}
 	workflows := []Workflow{}
@@ -217,7 +225,48 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 	b, _ := os.ReadFile(filepath.Join(shared, "AGENTS.md"))
 	hash, _ := protocol.BinaryInfo()
 	globalAssets := s.assetInventory(nil, ProjectView{}, HostView{}, false)
-	protocol.JSON(w, 200, map[string]any{"version": s.Version, "control_binary_hash": hash, "reference_grants": grants, "write_grants": writes, "hosts": hosts, "tasks": tasks, "candidates": candidates, "projects": views, "workflows": workflows, "release": s.releaseState(), "sync": syncState, "settings": settings, "assets": map[string]any{"anchor_shared_dir": shared, "shared_agents_md_hash": Hash(b), "managed_skills": []string{"dist-orchestrator", "dist-workflow"}, "skills_count": len(globalAssets.Skills), "anchor_shared_skills_count": len(globalAssets.Skills), "agents_docs_count": len(globalAssets.AgentsDocs)}})
+	s.mu.Lock()
+	corrupted := map[string]string{}
+	for k, v := range s.corruptedWorkflows {
+		corrupted[k] = v
+	}
+	probes := map[string]protocol.EntryProbeResult{}
+	for k, v := range s.entryProbes {
+		probes[k] = v
+	}
+	s.mu.Unlock()
+	catalog, _ := s.catalogSnapshot()
+	// 已归档流程不在内存台账里，按需只读加载（可选字段：旧插件忽略，无归档时为空数组）。
+	recentWorkflows := s.loadRecentWorkflows(time.Now())
+	resp := map[string]any{
+		"version":             s.Version,
+		"control_binary_hash": hash,
+		"reference_grants":    grants,
+		"write_grants":        writes,
+		"hosts":               hosts,
+		"tasks":               tasks,
+		"candidates":          candidates,
+		"projects":            views,
+		"workflows":           workflows,
+		"recent_workflows":    recentWorkflows,
+		"corrupted_workflows": corrupted,
+		"entry_probes":        probes,
+		"release":             s.releaseState(),
+		"sync":                syncState,
+		"settings":            settings,
+		"assets":              map[string]any{"anchor_shared_dir": shared, "shared_agents_md_hash": Hash(b), "managed_skills": []string{"dist-orchestrator", "dist-workflow"}, "skills_count": len(globalAssets.Skills), "anchor_shared_skills_count": len(globalAssets.Skills), "agents_docs_count": len(globalAssets.AgentsDocs)},
+	}
+	for k, v := range catalog {
+		resp[k] = v
+	}
+	if view == "panel" {
+		if preview, perr := s.PreviewWorkflow(WorkflowPreviewRequest{ProjectID: projectID}); perr == nil {
+			resp["workflow_previews"] = preview.Templates
+		} else if preview, perr := s.PreviewWorkflow(WorkflowPreviewRequest{}); perr == nil {
+			resp["workflow_previews"] = preview.Templates
+		}
+	}
+	protocol.JSON(w, 200, resp)
 }
 
 type AssetDocument struct {

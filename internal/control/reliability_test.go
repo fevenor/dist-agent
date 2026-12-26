@@ -2,7 +2,7 @@ package control
 
 import (
 	"context"
-	"strings"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -42,6 +42,11 @@ func TestHelloCacheAndDraining(t *testing.T) {
 		if m.Type == "project.meta_pull" {
 			return ProjectMeta{}, "", false
 		}
+		if m.Type == "task.dispatch" {
+			var q protocol.TaskDispatch
+			_ = json.Unmarshal(m.Payload, &q)
+			return protocol.TaskEvent{DispatchID: q.DispatchID, Event: "accepted"}, "", false
+		}
 		return nil, "", false
 	})
 	poll(t, func() bool { return calls.Load() == 1 })
@@ -63,9 +68,10 @@ func TestHelloCacheAndDraining(t *testing.T) {
 			t.Fatal("project.configure", calls.Load(), want)
 		}
 	}
+	// 即使兼容字段 Draining 为 true，控制端也不再阻断派单，且 hello 仍走缓存。
 	h.Draining = true
 	check(1)
-	if _, err := s.Dispatch(t.Context(), protocol.TaskDispatch{ProjectID: "demo"}); err == nil || !strings.Contains(err.Error(), "排水") {
+	if _, err := s.Dispatch(t.Context(), protocol.TaskDispatch{ProjectID: "demo"}); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()

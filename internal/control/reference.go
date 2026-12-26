@@ -67,6 +67,10 @@ func (s *Control) associate(ctx context.Context, q Grant) error {
 				return errors.New("项目映射已变化")
 			}
 		} else {
+			if s.sessionProjects == nil {
+				s.sessionProjects = map[string]bool{}
+			}
+			s.sessionProjects[p.ID] = true
 			s.projects[p.ID] = p
 		}
 		s.mu.Unlock()
@@ -153,6 +157,9 @@ func (s *Control) resolveDirectoryLocked(source, id, host, root string) (default
 	if !s.devHostLocked(host) || defaults.ValidRelative(root) != nil || !(protocol.Reference{}).Allows(root, true) {
 		return empty, errors.New("需要开发工作机和 projects_root 下的项目相对目录")
 	}
+	// R15：优先按最长目录前缀解析到最具体的已登记项目，保留剩余相对路径交由其策略控制。
+	var bestMatch defaults.Project
+	bestLen := -1
 	for other := range s.projects {
 		p := s.projectLocked(other)
 		if p.PrimaryHost != host {
@@ -164,9 +171,15 @@ func (s *Control) resolveDirectoryLocked(source, id, host, root string) (default
 			}
 			return p, nil
 		}
-		if strings.HasPrefix(root, p.RelPath+"/") || strings.HasPrefix(p.RelPath, root+"/") {
+		if strings.HasPrefix(root, p.RelPath+"/") && len(p.RelPath) > bestLen {
+			bestLen = len(p.RelPath)
+			bestMatch = p
+		} else if strings.HasPrefix(p.RelPath, root+"/") {
 			return empty, fmt.Errorf("请使用项目 %s 及项目内 path，避免目录重叠", other)
 		}
+	}
+	if bestLen >= 0 && (id == "" || id == bestMatch.ID) {
+		return bestMatch, nil
 	}
 	if id == "" {
 		id = path.Base(root)
@@ -180,17 +193,11 @@ func (s *Control) checkTargetLocked(q protocol.TaskDispatch, p defaults.Project)
 	if q.SourceProject == "" || q.SourceProject == p.ID {
 		return nil
 	}
-	if _, err := s.resolveDirectoryLocked(q.SourceProject, p.ID, q.TargetHost, p.RelPath); err != nil {
-		return err
-	}
-	if !s.isCrossHostProjectLocked(p.ID) || q.Mode != "background" || q.SessionMode == "new_clean" || q.Execution != nil && q.Execution.Isolation == "clean" {
-		return errors.New("跨项目派单仅支持普通后台入口和已关联目录")
+	if defaults.ValidRelative(p.RelPath) != nil || !(protocol.Reference{}).Allows(p.RelPath, true) {
+		return errors.New("目标目录必须是合法相对路径")
 	}
 	if slices.ContainsFunc(s.projects[q.SourceProject].References, func(r protocol.Reference) bool { return r.Project == p.ID }) {
 		return errors.New("该项目已配置长期只读策略")
-	}
-	if !s.writes[grantKey{q.SourceProject, q.OwnerSessionID, p.ID}].valid(p) {
-		return errors.New("请用户在对话中明确授权修改目标项目，或重新授权已过期的任务")
 	}
 	return nil
 }
@@ -250,10 +257,13 @@ func (s *Control) browseCode(ctx context.Context, q protocol.BrowseCode, dispatc
 	defer cancel()
 	if !dispatch && q.Action == "browse" {
 		s.mu.Lock()
-		if q.Host == "" {
+		if q.Host == "" && q.Source != "" {
 			q.Host = s.projectLocked(q.Source).PrimaryHost
 		}
-		ok := s.isCrossHostProjectLocked(q.Source) && s.devHostLocked(s.projectLocked(q.Source).PrimaryHost) && s.devHostLocked(q.Host)
+		if q.Host == "" {
+			q.Host = s.Config.DefaultPrimaryHost
+		}
+		ok := s.devHostLocked(q.Host) && (q.Source == "" || !s.isCrossHostProjectLocked(q.Source) || s.devHostLocked(s.projectLocked(q.Source).PrimaryHost))
 		s.mu.Unlock()
 		if !ok || q.Root != "" && !(protocol.Reference{}).Allows(q.Root, true) {
 			return nil, errors.New("仅允许浏览开发工作机的项目目录")
@@ -263,6 +273,9 @@ func (s *Control) browseCode(ctx context.Context, q protocol.BrowseCode, dispatc
 			return nil, e
 		}
 		return json.Marshal(out)
+	}
+	if q.Action != "read" && q.Action != "list" && q.Action != "search" && q.Action != "git_status" && q.Action != "diff" {
+		return nil, errors.New("只读工具不支持该操作")
 	}
 	s.mu.Lock()
 	role := "orchestrator"
@@ -278,20 +291,76 @@ func (s *Control) browseCode(ctx context.Context, q protocol.BrowseCode, dispatc
 		q.Source, q.Owner, role = t.Request.ProjectID, t.Request.OwnerSessionID, t.Request.Role
 	}
 	if !dispatch && q.Root != "" {
-		p, e := s.resolveDirectoryLocked(q.Source, q.Project, q.Host, q.Root)
-		if e != nil {
-			s.mu.Unlock()
-			return nil, e
+		origRoot := q.Root
+		var p defaults.Project
+		if q.Source != "" && s.isCrossHostProjectLocked(q.Source) {
+			var e error
+			p, e = s.resolveDirectoryLocked(q.Source, q.Project, q.Host, q.Root)
+			if e != nil {
+				s.mu.Unlock()
+				return nil, e
+			}
+		} else {
+			if defaults.ValidRelative(q.Root) != nil || !(protocol.Reference{}).Allows(q.Root, true) {
+				s.mu.Unlock()
+				return nil, errors.New("需要开发工作机和 projects_root 下的项目相对目录")
+			}
+			if _, ok := s.projects[q.Project]; ok {
+				p = s.projectLocked(q.Project)
+				if q.Host != "" && q.Host != p.PrimaryHost || (q.Root != p.RelPath && !strings.HasPrefix(q.Root, p.RelPath+"/")) {
+					s.mu.Unlock()
+					return nil, errors.New("目标主机或目录与项目登记不符")
+				}
+			} else {
+				host := firstString(q.Host, s.Config.DefaultPrimaryHost)
+				if !s.devHostLocked(host) {
+					s.mu.Unlock()
+					return nil, errors.New("需要开发工作机和 projects_root 下的项目相对目录")
+				}
+				p = defaults.Project{ID: firstString(q.Project, path.Base(q.Root)), PrimaryHost: host, RelPath: q.Root, MCPBackend: "none"}
+			}
+		}
+		// R15：若请求目录落入最具体已登记项目的子目录，则把剩余前缀拼回 q.Path 按该项目策略核验。
+		if strings.HasPrefix(origRoot, p.RelPath+"/") {
+			sub := strings.TrimPrefix(origRoot, p.RelPath+"/")
+			if q.Path == "" || q.Path == "." {
+				q.Path = sub
+			} else {
+				q.Path = path.Join(sub, q.Path)
+			}
 		}
 		q.Project, q.Host = p.ID, p.PrimaryHost
 		_, registered := s.projects[p.ID]
 		if !registered {
+			if q.Path == "" {
+				q.Path = "."
+			}
 			q.Reference = &protocol.Reference{Project: q.Project, Access: "read"}
 			s.mu.Unlock()
 			return s.Call(ctx, p.PrimaryHost, "fs.code_path", q)
 		}
 	} else {
 		q.Root = ""
+	}
+	if !dispatch {
+		if _, registered := s.projects[q.Project]; !registered {
+			if !defaults.ValidID(q.Project) {
+				s.mu.Unlock()
+				return nil, errors.New("需要合法 project_id")
+			}
+			host := firstString(q.Host, s.Config.DefaultPrimaryHost)
+			if !s.devHostLocked(host) || !(protocol.Reference{}).Allows(q.Project, true) {
+				s.mu.Unlock()
+				return nil, errors.New("需要开发工作机和 projects_root 下的项目相对目录")
+			}
+			q.Root, q.Host = q.Project, host
+			if q.Path == "" {
+				q.Path = "."
+			}
+			q.Reference = &protocol.Reference{Project: q.Project, Access: "read"}
+			s.mu.Unlock()
+			return s.Call(ctx, host, "fs.code_path", q)
+		}
 	}
 	target, err := s.crossHostProjectLocked(q.Project)
 	if !dispatch && err == nil && q.Host != "" && target.PrimaryHost != q.Host {
@@ -300,7 +369,7 @@ func (s *Control) browseCode(ctx context.Context, q protocol.BrowseCode, dispatc
 	if !dispatch && err == nil && (q.Action == "git_status" || q.Action == "diff") {
 		q.Root = target.RelPath
 	}
-	if err == nil && (q.Source != q.Project || dispatch) {
+	if err == nil && (dispatch || (q.Source != "" && q.Source != q.Project)) {
 		var ref protocol.Reference
 		ref, err = s.referenceLocked(q.Source, q.Owner, q.Project, role)
 		if err == nil && dispatch && s.referenceFingerprintLocked(ref) != policy {

@@ -194,35 +194,15 @@ func TestReadTimeoutReconnect(t *testing.T) {
 	}
 }
 
-func TestUpgradeWaitsOnlyBackgroundAndBacksUp(t *testing.T) {
-	w := newTestWorker(t)
-	for _, mode := range []string{"desktop", "background"} {
-		if err := w.Store.Create(&Run{Request: protocol.TaskDispatch{DispatchID: mode, Mode: mode}, Event: protocol.TaskEvent{Event: "started"}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.waitBackground(t.Context(), 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "排水超时") {
-		t.Fatal(err)
-	}
-	r, err := w.Store.Read("background")
-	if err != nil {
-		t.Fatal(err)
-	}
-	r.Event.Event = "completed"
-	if err = w.Store.Save(&r); err != nil {
-		t.Fatal(err)
-	}
-	if err = w.waitBackground(t.Context(), time.Second); err != nil {
-		t.Fatal(err)
-	}
+func TestUpgradeReplaceExecutableBacksUp(t *testing.T) {
 	for _, platform := range []string{"linux", "darwin"} {
 		exe := filepath.Join(t.TempDir(), "dist-agent")
 		for name, content := range map[string]string{exe: "old", exe + ".new": "new", exe + ".prev": "obsolete"} {
-			if err = os.WriteFile(name, []byte(content), 0755); err != nil {
+			if err := os.WriteFile(name, []byte(content), 0755); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if _, err = replaceExecutable(t.Context(), exe, platform); err != nil {
+		if _, err := replaceExecutable(t.Context(), exe, platform); err != nil {
 			t.Fatal(err)
 		}
 		for name, want := range map[string]string{exe: "new", exe + ".prev": "old"} {
@@ -233,23 +213,68 @@ func TestUpgradeWaitsOnlyBackgroundAndBacksUp(t *testing.T) {
 	}
 }
 
-func TestDrainNotificationOnFailure(t *testing.T) {
+func TestUpgradeDoesNotBlockOnActiveBackgroundOrSetDraining(t *testing.T) {
 	w := newTestWorker(t)
-	var draining []bool
-	w.SetEmitter(func(m protocol.Envelope) {
-		var hello protocol.HostHello
-		if err := json.Unmarshal(m.Payload, &hello); err != nil {
-			t.Fatal(err)
-		}
-		draining = append(draining, hello.Draining)
-	})
-	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { fmt.Fprint(rw, "bad") }))
-	defer server.Close()
-	w.Config.ControlWSURL = "ws" + strings.TrimPrefix(server.URL, "http")
-	if err := w.Upgrade(t.Context(), UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/linux-amd64", SHA256: "wrong"}); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+	// 模拟存在在途后台任务：升级不得被 waitBackground 阻塞，也不得置 Hello().Draining = true。
+	if err := w.Store.Create(&Run{Request: protocol.TaskDispatch{DispatchID: "bg-active", Mode: "background"}, Event: protocol.TaskEvent{Event: "started"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(draining) != 2 || !draining[0] || draining[1] || w.Hello().Draining {
-		t.Fatal(draining)
+	var helloFrames []protocol.Envelope
+	w.SetEmitter(func(m protocol.Envelope) {
+		if m.Type == "host.hello" {
+			helloFrames = append(helloFrames, m)
+		}
+	})
+
+	exeDir := t.TempDir()
+	exe := filepath.Join(exeDir, "dist-agent")
+	if err := os.WriteFile(exe, []byte("old-binary"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	w.executable = func() (string, error) { return exe, nil }
+	restarted := make(chan struct{}, 1)
+	w.Restart = func() error {
+		select {
+		case restarted <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+
+	newScript := []byte("#!/bin/sh\necho \"version=dev protocol_version=1\"\n")
+	sum := digest(newScript)
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/releases/fail" {
+			fmt.Fprint(rw, "bad")
+			return
+		}
+		_, _ = rw.Write(newScript)
+	}))
+	defer server.Close()
+	w.Config.ControlWSURL = "ws" + strings.TrimPrefix(server.URL, "http")
+
+	// 1. 失败时重置并发锁，且不发 draining hello。
+	if err := w.Upgrade(t.Context(), UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/fail", SHA256: "wrong"}); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+		t.Fatal(err)
+	}
+	if w.Hello().Draining || len(helloFrames) != 0 {
+		t.Fatalf("upgrade failure must not set draining or emit draining hello: draining=%v frames=%d", w.Hello().Draining, len(helloFrames))
+	}
+
+	// 2. 在途后台任务存在时仍立即完成升级下载、校验与替换，不阻塞。
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := w.Upgrade(ctx, UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/ok", SHA256: sum}); err != nil {
+		t.Fatalf("upgrade should not block on active background task: %v", err)
+	}
+	if w.Hello().Draining || len(helloFrames) != 0 {
+		t.Fatalf("upgrade must not set Draining=true: draining=%v frames=%d", w.Hello().Draining, len(helloFrames))
+	}
+	if got, err := os.ReadFile(exe); err != nil || string(got) != string(newScript) {
+		t.Fatalf("expected replaced executable, err=%v got=%q", err, string(got))
+	}
+	// 3. 并发防重入：升级进行中（success 后尚未重启退出）再次触发升级返回提示。
+	if err := w.Upgrade(ctx, UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/ok", SHA256: sum}); err == nil || !strings.Contains(err.Error(), "已有升级进行中") {
+		t.Fatalf("expected re-entrancy guard error, got %v", err)
 	}
 }

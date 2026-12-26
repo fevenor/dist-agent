@@ -54,3 +54,82 @@ func TestGitStatusJSONShape(t *testing.T) {
 		t.Fatalf("got %s want %s (%v)", raw, want, err)
 	}
 }
+
+func TestCapabilitiesAndLoadoutRoundTrip(t *testing.T) {
+	hello := HostHello{
+		ProtocolVersion: ProtocolVersion,
+		HostID:          "linux-main",
+		Harnesses: []HarnessCapability{
+			{
+				Name:      "zcode-cli",
+				Driver:    "acp",
+				Surface:   "cli",
+				Available: true,
+				Status:    "available",
+				Version:   "1.2.0",
+				Models: []ModelCapability{
+					{
+						ID:               "glm-5",
+						Label:            "GLM-5",
+						Provider:         "zhipu",
+						ReasoningLevels:  []string{"low", "medium", "high"},
+						DefaultReasoning: "high",
+						IsDefault:        true,
+					},
+				},
+			},
+		},
+	}
+	b, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotHello HostHello
+	if err := json.Unmarshal(b, &gotHello); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotHello.Harnesses) != 1 || gotHello.Harnesses[0].Name != "zcode-cli" || len(gotHello.Harnesses[0].Models) != 1 || !gotHello.Harnesses[0].Models[0].IsDefault {
+		t.Fatalf("unexpected hello roundtrip: %+v", gotHello)
+	}
+
+	exec := Execution{
+		Harness: "zcode-cli",
+		Driver:  "acp",
+		Surface: "cli",
+		Model:   "glm-5",
+		Loadout: &Loadout{
+			Persona:         "reviewer",
+			Instructions:    "只读核查",
+			InjectSkills:    []string{"clear-expression"},
+			EnableHeavyMCPs: []string{"db-inspector"},
+			BlockNative:     []string{"memory"},
+			Isolation:       "independent_ro",
+		},
+	}
+	eb, err := json.Marshal(exec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotExec Execution
+	if err := json.Unmarshal(eb, &gotExec); err != nil {
+		t.Fatal(err)
+	}
+	if gotExec.Driver != "acp" || gotExec.Surface != "cli" || gotExec.Loadout == nil || gotExec.Loadout.Isolation != "independent_ro" {
+		t.Fatalf("unexpected execution roundtrip: %+v", gotExec)
+	}
+
+	ev := TaskEvent{
+		DispatchID:         "d1",
+		Event:              "completed",
+		NewTreeHash:        "sha256:abc",
+		ContentFingerprint: "sha256:abc",
+	}
+	evb, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotEv TaskEvent
+	if err := json.Unmarshal(evb, &gotEv); err != nil || gotEv.ContentFingerprint != "sha256:abc" {
+		t.Fatalf("unexpected task event roundtrip: %+v err=%v", gotEv, err)
+	}
+}

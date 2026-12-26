@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,11 +149,18 @@ func TestAgentRuntimeConfigIsolation(t *testing.T) {
 	if bytes.Contains(b, []byte("dsh-persona")) || bytes.Contains(b, []byte("{{project_dir}}")) || out.PromptPrefix != rules {
 		t.Fatalf("DSH 规则未作为原文提示词前缀传入: prefix=%q patch=%s", out.PromptPrefix, b)
 	}
-	if _, e = PrepareAgentRuntime(home, "dev", "antigravity-cli", "new_clean", project, extra); e == nil {
-		t.Fatal("unverified agy isolation accepted")
+	// 新基线：AGY ACP 与通用 ACP 解除一刀切拒绝，支持按需 zero_spoiler 隔离与会话级 Skill/MCP 注入。
+	agyClean, e := prepareRuntime(home, "dev", "antigravity-cli", "new_clean", project, map[string]string{"dispatch_id": "clean-agy-acp", "runtime": "agy", "transport": "acp", "executable": "agy"}, nil)
+	if e != nil || !slices.Contains(agyClean.Args, "--include-default-customizations=false") || len(agyClean.MCPServers) != 0 {
+		t.Fatalf("AGY ACP zero_spoiler isolation failed: %+v err=%v", agyClean, e)
 	}
-	if _, e = PrepareAgentRuntime(home, "dev", "antigravity-cli", "new", project, extra); e == nil {
-		t.Fatal("missing agy MCP injection ignored")
+	zClean, e := prepareRuntime(home, "dev", "z-cli", "new_clean", project, map[string]string{"dispatch_id": "clean-zcli", "runtime": "acp", "executable": "z-cli"}, nil)
+	if e != nil || !strings.Contains(zClean.PromptPrefix, "零剧透隔离模式") || len(zClean.MCPServers) != 0 {
+		t.Fatalf("ACP clean isolation failed: %+v err=%v", zClean, e)
+	}
+	zAssets, e := prepareRuntime(home, "dev", "z-cli", "new", project, map[string]string{"dispatch_id": "assets-zcli", "runtime": "acp", "executable": "z-cli"}, &protocol.Execution{Runtime: "acp", Assets: &protocol.Assets{Skills: []string{"demo"}}})
+	if e != nil || !strings.Contains(zAssets.PromptPrefix, "dev skill") {
+		t.Fatalf("ACP skill prompt injection failed: %+v err=%v", zAssets, e)
 	}
 	b, _ = os.ReadFile(filepath.Join(native, ".codex/config.toml"))
 	if string(b) != original {
@@ -173,7 +181,12 @@ func TestReadOnlyAndRuntimeOptionsBeforePositionals(t *testing.T) {
 			}
 		}
 	}
-	resume := commandOption(templates["dsh"].ResumeCmd, "--permission-mode", "read-only")
+	legacyDSH := defaults.AgentTemplate{
+		Cmd:       []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "-"},
+		Stdin:     true,
+		ResumeCmd: []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "--session-id", "{{session_id}}", "-"},
+	}
+	resume := commandOption(legacyDSH.ResumeCmd, "--permission-mode", "read-only")
 	resume = dshLauncherOptions(resume, []string{"--patch", "runtime-patch.yml"})
 	want := []string{"dsh", "--profile", "headless", "--patch", "runtime-patch.yml", "--json", "--approval-policy", "never", "--permission-mode", "read-only", "--session-id", "{{session_id}}", "-"}
 	if !reflect.DeepEqual(resume, want) {
@@ -188,10 +201,15 @@ func TestReadOnlyAndRuntimeOptionsBeforePositionals(t *testing.T) {
 	if !reflect.DeepEqual(expanded, want) {
 		t.Fatalf("DSH 展开后的参数错误: %q", expanded)
 	}
-	cmd := dshLauncherOptions(commandOption(templates["dsh"].Cmd, "--permission-mode", "read-only"), []string{"--patch", "runtime-patch.yml"})
+	cmd := dshLauncherOptions(commandOption(legacyDSH.Cmd, "--permission-mode", "read-only"), []string{"--patch", "runtime-patch.yml"})
 	want = []string{"dsh", "--profile", "headless", "--patch", "runtime-patch.yml", "--json", "--approval-policy", "never", "--permission-mode", "read-only", "-"}
 	if !reflect.DeepEqual(cmd, want) {
 		t.Fatalf("DSH 新任务参数错误: %q", cmd)
+	}
+	defaultCmd := dshLauncherOptions(templates["dsh"].Cmd, []string{"--patch", "runtime-patch.yml"})
+	wantDefault := []string{"dsh", "--profile", "acp", "--patch", "runtime-patch.yml"}
+	if !reflect.DeepEqual(defaultCmd, wantDefault) {
+		t.Fatalf("DSH 默认参数错误: got %q want %q", defaultCmd, wantDefault)
 	}
 	out := commandOption(templates["codex-cli"].Cmd, "--sandbox", "read-only")
 	if strings.Count(strings.Join(out, " "), "--sandbox") != 1 {
@@ -553,7 +571,12 @@ func TestMCPFailedInitializationIsRemovedAndFailedCallsAreNotReplayed(t *testing
 	expireMCPUpstream(t, w, sid)
 	for _, marker := range []string{"fail-init", "hang-init"} {
 		params, _ := json.Marshal(map[string]any{"protocolVersion": "2025-11-25", "clientInfo": map[string]string{"name": marker}})
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		// fail-init 要等 fixture 子进程真实返回错误码：高负载下拉起 python3 可能超过 150ms，只有 hang-init 需要短时限。
+		limit := 150 * time.Millisecond
+		if marker == "fail-init" {
+			limit = 5 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), limit)
 		_, _, err := w.proxy.process(ctx, "code/demo", params)
 		cancel()
 		if err == nil {
@@ -837,19 +860,24 @@ func TestRuntimeAliasesRetainIsolationAndModelCatalog(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, runtime, executable string }{{"my-agy-alias", "", "agy"}, {"wrapped", "agy", "wrapper"}} {
 		_, err := PrepareAgentRuntime(home, "dev", tc.name, "new_clean", project, map[string]string{"dispatch_id": "clean-agy", "user_home": native, "runtime": tc.runtime, "executable": tc.executable})
-		if err == nil || !strings.Contains(err.Error(), "new_clean") {
+		if err == nil || !strings.Contains(err.Error(), "clean") {
 			t.Fatal("别名绕过 agy 隔离拒绝", err)
 		}
 	}
 	custom, err := PrepareAgentRuntime(home, "dev", "codex-cli", "new_clean", project, map[string]string{"dispatch_id": "custom", "user_home": native, "runtime": "custom", "executable": "codex"})
-	if err != nil || !reflect.DeepEqual(custom, AgentRuntime{}) {
-		t.Fatal("custom 被注入运行时", custom, err)
+	if err == nil || !strings.Contains(err.Error(), "clean") || !reflect.DeepEqual(custom, AgentRuntime{}) {
+		t.Fatal("custom 不得静默接受未验证 clean 隔离", custom, err)
 	}
 }
 
 func TestRuntimeAliasReadOnlyOptions(t *testing.T) {
+	legacy := map[string]defaults.AgentTemplate{
+		"codex-cli":       defaults.DefaultAgentTemplates()["codex-cli"],
+		"dsh":             {Cmd: []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "-"}, Stdin: true, ResumeCmd: []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "--session-id", "{{session_id}}", "-"}},
+		"antigravity-cli": {Cmd: []string{"agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "accept-edits"}, Stdin: true, ResumeArgs: []string{"--conversation", "{{session_id}}"}},
+	}
 	for _, tc := range []struct{ alias, builtin string }{{"my-codex-alias", "codex-cli"}, {"my-dsh-alias", "dsh"}, {"my-agy-alias", "antigravity-cli"}} {
-		template := defaults.DefaultAgentTemplates()[tc.builtin]
+		template := legacy[tc.builtin]
 		got := readOnlyAgentTemplate(tc.alias, template)
 		want := readOnlyAgentTemplate(tc.builtin, template)
 		if !reflect.DeepEqual(got, want) {
@@ -872,6 +900,13 @@ func TestRuntimeAliasReadOnlyOptions(t *testing.T) {
 		template.Runtime = "custom"
 		if got := readOnlyAgentTemplate(tc.builtin, template); !reflect.DeepEqual(got, template) {
 			t.Fatal("custom 仍受家族注入", got)
+		}
+	}
+	// ACP transports 通过协议选项或 family-specific runtime patch 设定只读模式。
+	for _, name := range []string{"z-cli", "codebuddy"} {
+		tpl := defaults.DefaultAgentTemplates()[name]
+		if got := readOnlyAgentTemplate(name, tpl); !reflect.DeepEqual(got, tpl) {
+			t.Fatalf("ACP 模板不应被注入命令行只读参数: %s got=%+v", name, got)
 		}
 	}
 }
@@ -1110,11 +1145,16 @@ func TestClassifyFailureQuotaAndNegativeCases(t *testing.T) {
 
 func TestDSHLauncherOptionsAndDispatchPlacement(t *testing.T) {
 	templates := defaults.DefaultAgentTemplates()
+	legacyDSH := defaults.AgentTemplate{
+		Cmd:       []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "-"},
+		Stdin:     true,
+		ResumeCmd: []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "--session-id", "{{session_id}}", "-"},
+	}
 	runtimePatch := []string{"--patch", "/runtime/dsh-patch.yml"}
 
-	// 1. 内置 dsh 模板 Cmd，且不修改原切片底层数组。
-	orig := make([]string, len(templates["dsh"].Cmd), len(templates["dsh"].Cmd)+4)
-	copy(orig, templates["dsh"].Cmd)
+	// 1. 传统 headless dsh 模板 Cmd，且不修改原切片底层数组。
+	orig := make([]string, len(legacyDSH.Cmd), len(legacyDSH.Cmd)+4)
+	copy(orig, legacyDSH.Cmd)
 	origSnap := append([]string{}, orig...)
 	gotBuiltinCmd := dshLauncherOptions(orig, runtimePatch)
 	wantBuiltinCmd := []string{"dsh", "--profile", "headless", "--patch", "/runtime/dsh-patch.yml", "--json", "--approval-policy", "never", "-"}
@@ -1125,11 +1165,14 @@ func TestDSHLauncherOptionsAndDispatchPlacement(t *testing.T) {
 		t.Fatalf("原切片被就地修改: got %q want %q", orig, origSnap)
 	}
 
-	// 2. 内置 dsh 模板 ResumeCmd。
-	gotBuiltinResume := dshLauncherOptions(templates["dsh"].ResumeCmd, runtimePatch)
+	// 2. DSH 继续使用现有 headless 模板，ACP 新入口由通用 ACP 运行器处理。
+	gotBuiltinResume := dshLauncherOptions(legacyDSH.ResumeCmd, runtimePatch)
 	wantBuiltinResume := []string{"dsh", "--profile", "headless", "--patch", "/runtime/dsh-patch.yml", "--json", "--approval-policy", "never", "--session-id", "{{session_id}}", "-"}
 	if !reflect.DeepEqual(gotBuiltinResume, wantBuiltinResume) {
 		t.Fatalf("内置 dsh ResumeCmd 插入错误: got %q want %q", gotBuiltinResume, wantBuiltinResume)
+	}
+	if gotDefault := dshLauncherOptions(templates["dsh"].Cmd, runtimePatch); !reflect.DeepEqual(gotDefault, []string{"dsh", "--profile", "acp", "--patch", "/runtime/dsh-patch.yml"}) {
+		t.Fatalf("默认 DSH Cmd 插入错误: got %q", gotDefault)
 	}
 
 	// 5. 位置 profile 名形式（含与不含模板级 --patch）。
@@ -1316,13 +1359,12 @@ func TestDSHLauncherOptionsAcceptedByRealDSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	dshHome := filepath.Join(dir, "dsh-home")
-	templates := defaults.DefaultAgentTemplates()
 	cases := []struct {
 		name           string
 		base           []string
 		wantModelPatch bool
 	}{
-		{"builtin", templates["dsh"].Cmd, false},
+		{"builtin", []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "-"}, false},
 		{"custom-with-template-patch", []string{"dsh", "--profile", "headless", "--patch", modelPatch, "--json", "--permission-mode", "read-only", "-"}, true},
 		{"positional-profile", []string{"dsh", "headless", "--json", "--approval-policy", "never", "-"}, false},
 	}

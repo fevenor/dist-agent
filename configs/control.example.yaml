@@ -1,21 +1,29 @@
+# 主控全局配置文件 ~/.dist-agent/control.yaml
 projects_root: "~/projects"
 control_listen: "0.0.0.0:7700"
 local_api: "127.0.0.1:7701"
 auth_token: "replace-with-strong-lan-token"
 default_primary_host: "linux-main"
-default_mcp_backend: "serena"   # serena | desktop-commander | none
-sync_cron: "0 9,21 * * *"   # 标准五段 Cron；空串关闭
+default_mcp_backend: "serena"         # serena | desktop-commander | none
+no_progress_min: 10                   # 无进展超时提醒分钟数（0 表示关闭）
+sync_cron: "0 9,21 * * *"             # 每天 2 次差异定时同步；空串 "" 表示关闭
 
-# 全局固定主机元数据（未登记的主机上线时默认以 host_id 展示并归为 dev 同步组）
+# 外层 CUA 点火小助手固定使用的高性价比视觉小模型，只负责打开窗口/切模型/发指令，与里层桌面软件自己选用的模型互不干扰
+cua_operator:
+  model: "vision-fast"
+  provider: "example-provider"
+  max_steps: 12
+
+# 固定主机清单（未登记的新主机连上来时，默认按 host_id 展示并归入 dev 同步组）
 hosts:
   control-local:
     display_name: "主控本机"
   linux-main:
-    display_name: "Linux 主开发机"
+    display_name: "Linux 主工作机"
     sync_bundle: "dev"
   win-dev:
-    display_name: "Windows 开发机"
+    display_name: "Windows 工作机"
     sync_bundle: "dev"
   mac-walk:
-    display_name: "macOS 走查机"
+    display_name: "macOS 桌面体验机"
     sync_bundle: "walkthrough"

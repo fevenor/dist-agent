@@ -2,17 +2,118 @@ package worker
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 )
+
+// isGitRepo 仅检查当前项目根目录自身是否包含 .git，避免向上误命中父目录的 Git 仓库。
+func isGitRepo(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, ".git"))
+	return err == nil
+}
+
+// DirSnapshot 扫描普通文件夹（自动排除 .git/、tmp/ 与符号链接），
+// 按相对路径字典序计算每个文件的 SHA-256 及整体确定性清单指纹 sha256:<hex>。
+func DirSnapshot(dir string) (string, map[string]string, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.IsDir() {
+		return "", nil, fmt.Errorf("项目路径不是目录: %s", dir)
+	}
+	files := map[string]string{}
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		slashRel := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || slashRel == "tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		files[slashRel] = hex.EncodeToString(h.Sum(nil))
+		return nil
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	manifest := sha256.New()
+	for _, k := range keys {
+		_, _ = manifest.Write([]byte(k))
+		_, _ = manifest.Write([]byte{0})
+		_, _ = manifest.Write([]byte(files[k]))
+		_, _ = manifest.Write([]byte{'\n'})
+	}
+	return "sha256:" + hex.EncodeToString(manifest.Sum(nil)), files, nil
+}
+
+// diffFileDigests 计算两次非 Git 目录快照之间新增、修改或删除的相对路径列表。
+func diffFileDigests(before, after map[string]string) []string {
+	seen := make(map[string]bool, len(before)+len(after))
+	out := []string{}
+	for k, v := range after {
+		seen[k] = true
+		if bv, ok := before[k]; !ok || bv != v {
+			out = append(out, k)
+		}
+	}
+	for k := range before {
+		if !seen[k] {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func git(dir string, env []string, args ...string) (string, error) {
 	c := exec.Command("git", args...)
@@ -44,6 +145,10 @@ func checkBaseline(dir, baseline string) (string, error) {
 	return head, nil
 }
 func Tree(dir string) (string, error) {
+	if !isGitRepo(dir) {
+		fp, _, err := DirSnapshot(dir)
+		return fp, err
+	}
 	index, e := git(dir, nil, "rev-parse", "--git-path", "index")
 	if e != nil {
 		return "", e
@@ -82,6 +187,16 @@ func Freeze(dir string, q protocol.GitRequest) (protocol.Candidate, error) {
 	if !defaults.ValidID(q.TaskID) {
 		return c, errors.New("冻结需要合法 task_id")
 	}
+	if !isGitRepo(dir) {
+		if q.BaselineCommit != "" {
+			return c, errors.New("非 Git 目录不支持 baseline_commit")
+		}
+		fp, _, e := DirSnapshot(dir)
+		if e != nil {
+			return c, e
+		}
+		return protocol.Candidate{ProjectID: q.ProjectID, TaskID: q.TaskID, TreeHash: fp}, nil
+	}
 	base, e := checkBaseline(dir, q.BaselineCommit)
 	if e != nil {
 		return c, e
@@ -102,6 +217,19 @@ func Freeze(dir string, q protocol.GitRequest) (protocol.Candidate, error) {
 func Verify(dir string, q protocol.GitRequest) error {
 	if q.CandidateTreeHash == "" {
 		return errors.New("缺少 candidate_tree_hash")
+	}
+	if !isGitRepo(dir) {
+		if q.BaselineCommit != "" {
+			return errors.New("非 Git 目录不支持 baseline_commit")
+		}
+		fp, _, e := DirSnapshot(dir)
+		if e != nil {
+			return e
+		}
+		if fp != q.CandidateTreeHash {
+			return errors.New("待验内容编号已漂移")
+		}
+		return nil
 	}
 	if _, e := checkBaseline(dir, q.BaselineCommit); e != nil {
 		return e
@@ -194,12 +322,13 @@ func (r *Run) snapshotBefore() {
 	if !r.collectGit() || r.PreTreeHash != "" {
 		return
 	}
-	// 默认取证不向上寻找其他项目的仓库。空目录在任务中初始化 Git 时可用空树核验。
-	if _, err := os.Stat(filepath.Join(r.ProjectDir, ".git")); os.IsNotExist(err) && !r.requiresGit() {
-		if dir, err := os.Open(r.ProjectDir); err == nil {
-			_, err = dir.Readdirnames(1)
-			r.PreEmpty = err == io.EOF
-			dir.Close()
+	// 非 Git 普通文件夹直接拍摄清单指纹与文件哈希快照，不强迫初始化 Git。
+	if !isGitRepo(r.ProjectDir) {
+		fp, files, err := DirSnapshot(r.ProjectDir)
+		if err == nil {
+			r.PreTreeHash = fp
+			r.PreFileDigests = files
+			r.PreEmpty = len(files) == 0
 		}
 		return
 	}
@@ -213,16 +342,32 @@ func (r *Run) collectEvidence() error {
 	if !r.collectGit() {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(r.ProjectDir, ".git")); os.IsNotExist(err) && !r.requiresGit() {
-		return errors.New("项目目录未初始化 Git，无法核验变更")
+	if !isGitRepo(r.ProjectDir) {
+		if r.Request.VCSAndScope.BaselineCommit != "" {
+			return errors.New("非 Git 目录不支持 baseline_commit 核对")
+		}
+		fp, curFiles, err := DirSnapshot(r.ProjectDir)
+		if err != nil {
+			return err
+		}
+		r.Event.NewTreeHash = fp
+		r.Event.ContentFingerprint = fp
+		if r.PreTreeHash == "" {
+			return errors.New("缺少启动前的文件快照，无法核验本轮增量")
+		}
+		diff := diffFileDigests(r.PreFileDigests, curFiles)
+		r.Event.TaskChangedFiles = diff
+		r.Event.TaskChangedFilesKnown = true
+		r.Event.ChangedFiles = diff
+		return nil
 	}
 	tree, err := Tree(r.ProjectDir)
 	if err != nil {
 		return err
 	}
 	r.Event.NewTreeHash = tree
-	if r.PreEmpty && r.PreTreeHash == "" {
-		// 使用当前仓库对象格式，兼容 SHA-1 和 SHA-256。
+	if r.PreEmpty && (r.PreTreeHash == "" || strings.HasPrefix(r.PreTreeHash, "sha256:")) {
+		// 使用当前仓库对象格式，兼容 SHA-1 和 SHA-256（含启动时为空目录随后 git init 的情况）。
 		r.PreTreeHash, err = git(r.ProjectDir, nil, "mktree")
 		if err != nil {
 			return err

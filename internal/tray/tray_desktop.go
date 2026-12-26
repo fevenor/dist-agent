@@ -16,10 +16,15 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
+
+	"dist-agent/assets"
 )
 
 func Available() bool { return true }
 func icon(state string) []byte {
+	if data, err := RenderTrayPNG(assets.LogoPNG, state); err == nil {
+		return data
+	}
 	img := image.NewRGBA(image.Rect(0, 0, 32, 32))
 	blue := color.RGBA{37, 99, 235, 255}
 	dot := func(cx, cy, r int, c color.RGBA) {

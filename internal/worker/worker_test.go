@@ -131,7 +131,7 @@ func TestDesktopHookPauseAndCancel(t *testing.T) {
 		t.Fatal(e)
 	}
 	_ = w.Pause(false)
-	if e := w.Cancel(q.DispatchID); e != nil {
+	if _, e := w.Cancel(q.DispatchID); e != nil {
 		t.Fatal(e)
 	}
 	r, _ := w.Store.Read(q.DispatchID)

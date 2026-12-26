@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"dist-agent/internal/defaults"
@@ -59,9 +60,10 @@ func TestDefaultWriteEvidence(t *testing.T) {
 func TestDefaultWriteMissingEvidence(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	// 非 Git 普通目录使用 DirSnapshot 算出确定性内容指纹，不因缺少 .git 失败。
 	for _, strict := range []bool{false, true} {
 		r := runEvidenceTask(t, dir, "pass", strict)
-		if r.Event.EvidenceError == "" || r.Event.TaskChangedFilesKnown || (r.Event.Event == "failed") != strict {
+		if r.Event.EvidenceError != "" || !r.Event.TaskChangedFilesKnown || r.Event.Event != "completed" || !strings.HasPrefix(r.Event.NewTreeHash, "sha256:") || r.Event.ContentFingerprint != r.Event.NewTreeHash {
 			t.Fatal(r.Event)
 		}
 	}

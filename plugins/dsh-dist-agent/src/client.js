@@ -3,18 +3,19 @@ import remoteInfo from './remote-info.js';
 import en from '../locale/en.json' with { type: 'json' };
 import zh from '../locale/zh.json' with { type: 'json' };
 import styles from './styles.js';
-import { Catalog, Formation, References, WorkflowDecision } from './formation.js';
+import { Formation, WorkflowDecision } from './formation.js';
 import { Icons } from './icons.js';
 import {
+  basicFromSettings,
   classifyHostVersion,
   computeOverviewBadge,
   copyText,
   filterTasks,
-  nextCronRun,
+  normalizePresets,
   resolveScope,
   safeParseJSON,
   shortHash,
-  validateCron,
+  workflowBelongsToSession,
 } from './utils.js';
 import { AddHostModal, AssetsModal, UpgradeModal, WorkspacePickerModal } from './modals.js';
 import {
@@ -24,6 +25,7 @@ import {
   OverviewHostsSection,
   OverviewTaskTreeSection,
   PanelHeader,
+  RecentWorkflowsSection,
   SettingsView,
   WorkflowCard,
   WorkspaceContextBar,
@@ -63,11 +65,13 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
   const [copiedKey, setCopiedKey] = useState('');
   const [notice, setNotice] = useState('');
 
-  // 设置页草稿
-  const [cronDraft, setCronDraft] = useState('');
-  const [defaultHostDraft, setDefaultHostDraft] = useState('');
-  const [defaultBackendDraft, setDefaultBackendDraft] = useState('serena');
-  const settingsSyncedRef = useRef('');
+  // 设置 Tab 的热配置草稿：独立于轮询 state，切 Tab 不丢、刷新不冲掉未保存改动。
+  // { agents, agentsDirty, basic?, basicDirty? }；basic 未改动时直接读 state.settings。
+  const [settingsDraft, setSettingsDraft] = useState(null);
+  const [agentsMeta, setAgentsMeta] = useState({ revision: '', builtin: [] });
+  const [agentsLoading, setAgentsLoading] = useState(false);
+  const [agentsError, setAgentsError] = useState('');
+  const [agentsReloadKey, setAgentsReloadKey] = useState(0);
 
   // 宿主未挂载 shell.overlay 时的内联弹窗兜底
   const [inlineModal, setInlineModal] = useState(null);
@@ -125,17 +129,31 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     };
   }, [refresh, sessionId, active]);
 
-  useEffect(() => {
-    const cfg = state?.settings;
-    if (!cfg) return;
-    const sig = JSON.stringify([cfg.sync_cron ?? '', cfg.default_primary_host ?? '', cfg.default_mcp_backend ?? 'serena']);
-    if (settingsSyncedRef.current !== sig) {
-      settingsSyncedRef.current = sig;
-      setCronDraft(cfg.sync_cron ?? '');
-      setDefaultHostDraft(cfg.default_primary_host ?? '');
-      setDefaultBackendDraft(cfg.default_mcp_backend ?? 'serena');
+  // 进入设置 Tab（或保存/放弃改动）时读取 agents.yaml 的合并结果与 revision；已有未保存改动时不覆盖草稿。
+  const loadAgents = useCallback(async () => {
+    const current = generation.current;
+    setAgentsLoading(true);
+    setAgentsError('');
+    try {
+      const res = safeParseJSON(await bridge.action('config/get', JSON.stringify({ kind: 'agents' })), null);
+      if (current !== generation.current) return;
+      if (!res?.data || typeof res.data !== 'object') throw new Error(res?.error || t('settings.loadFailed'));
+      setAgentsMeta({
+        revision: res.revision || '',
+        builtin: Array.isArray(res.builtin_presets) ? res.builtin_presets : [],
+      });
+      setSettingsDraft(prev => (prev?.agentsDirty ? prev : { ...prev, agents: res.data, agentsDirty: false }));
+    } catch (e) {
+      if (current === generation.current) setAgentsError(e?.message || String(e));
+    } finally {
+      if (current === generation.current) setAgentsLoading(false);
     }
-  }, [state]);
+  }, [bridge, t]);
+
+  useEffect(() => {
+    if (mainTab !== 'settings' || !active) return;
+    void loadAgents();
+  }, [mainTab, active, agentsReloadKey, loadAgents]);
 
   async function runAction(name, body, okMsg = '') {
     setBusy(true);
@@ -144,7 +162,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
       const raw = await bridge.action(name, JSON.stringify(body));
       const res = safeParseJSON(raw, {});
       if (res?.error) throw new Error(res.error);
-      if (typeof res === 'object' && res !== null && !('ok' in res) && !('workflow' in res)) {
+      if ((name === 'sync' || name === 'upgrade') && typeof res === 'object' && res !== null && !('ok' in res)) {
         const failures = Object.entries(res).filter(([, v]) => typeof v === 'string' && !['ok', 'accepted'].includes(v));
         if (failures.length) throw new Error(failures.map(([k, v]) => `${k}: ${v}`).join('\n'));
       }
@@ -172,9 +190,10 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         ? await bridge.logs(dispatchId)
         : await bridge.action('logs', JSON.stringify({ dispatch_id: dispatchId, file }));
       const result = safeParseJSON(raw, {});
-      if (current === generation.current) setLog({ id: dispatchId, file, timeMeta, text: result?.text ?? '' });
+      if (current === generation.current) setLog({ id: dispatchId, file, timeMeta, text: result?.text ?? '', error: '' });
     } catch (e) {
-      if (current === generation.current) setError(e?.message || String(e));
+      // 可选日志（如 runner.log）缺失不应将控制面连接状态误标为「连接异常」。
+      if (current === generation.current) setLog({ id: dispatchId, file, timeMeta, text: '', error: e?.message || String(e) });
     } finally {
       if (current === generation.current) setBusy(false);
     }
@@ -219,7 +238,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     classifyVersion: host => classifyHostVersion(host, controlVersion, controlHash, release),
   });
 
-  // 范围切换已收口为顶部三个主 Tab：当前 Tab 仅由会话是否已有活动自动决定会话/工作区范围
+  // 范围切换已收口为主 Tab（当前 / 总览 / 设置）：当前 Tab 仅由会话是否已有活动自动决定会话/工作区范围
   const scopeInfo = resolveScope({ sessionId, state });
   const { tasks, workflows, effectiveProjectId } = filterTasks({
     tasks: state?.tasks ?? [],
@@ -229,15 +248,46 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     currentProjectId: scopeInfo.currentProjectId,
   });
   const currentRunningCount = tasks.filter(x => x.state === 'running').length;
-  const currentWaitingCount = workflows.filter(wf => wf.stages?.some(stage => ['waiting_user', 'waiting_orchestrator', 'blocked'].includes(stage.status))).length;
+  const currentWaitingCount = workflows.filter(wf =>
+    ['plan_draft', 'waiting_user', 'waiting_triage', 'blocked'].includes(wf.status || wf.state)
+    || wf.stages?.some(stage => ['waiting_user', 'waiting_orchestrator', 'waiting_triage', 'blocked'].includes(stage.status))).length;
+  const presets = useMemo(
+    () => normalizePresets(state?.presets ?? state?.catalog?.presets ?? state?.agents?.presets),
+    [state],
+  );
+  const activePreset = state?.active_preset ?? state?.catalog?.active_preset ?? '';
 
   const projectMap = state?.projects ?? {};
   const hostMap = state?.hosts ?? {};
   const sessionMap = state?.sessions ?? {};
+  const allWorkflows = useMemo(() => {
+    const map = new Map();
+    for (const wf of state?.recent_workflows ?? []) {
+      if (wf?.workflow_id) map.set(wf.workflow_id, wf);
+    }
+    for (const wf of state?.workflows ?? []) {
+      if (wf?.workflow_id) map.set(wf.workflow_id, wf);
+    }
+    return [...map.values()];
+  }, [state]);
   const workflowsById = useMemo(
-    () => Object.fromEntries((state?.workflows ?? []).map(wf => [wf.workflow_id, wf])),
-    [state],
+    () => Object.fromEntries(allWorkflows.map(wf => [wf.workflow_id, wf])),
+    [allWorkflows],
   );
+
+  // 工作流模板 × 当前阵容：直接消费主控下发的 workflow_previews（单真相源）。
+  const workflowTemplates = state?.workflow_templates ?? {};
+  const activePresetLabel = presets.find(item => item.id === activePreset)?.label || '';
+  // 当前会话的历史工作流严格按当前 scope 隔离：session 范围仅保留属于当前会话的流程，workspace 范围按项目，global 为空。
+  const recentWorkflows = useMemo(() => {
+    const list = Array.isArray(state?.recent_workflows) ? state.recent_workflows : [];
+    const filtered = scopeInfo.scope === 'session'
+      ? list.filter(wf => workflowBelongsToSession(wf, sessionId))
+      : scopeInfo.scope === 'workspace' && effectiveProjectId
+        ? list.filter(wf => wf.project_id === effectiveProjectId)
+        : [];
+    return [...filtered].sort((a, b) => (Date.parse(b.updated_at || '') || 0) - (Date.parse(a.updated_at || '') || 0));
+  }, [state, scopeInfo.scope, sessionId, effectiveProjectId]);
 
   const activeProject = effectiveProjectId ? projectMap[effectiveProjectId] : null;
   const activeHostId = activeProject?.primary_host
@@ -246,35 +296,95 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
   const activeCandidate = effectiveProjectId ? state?.candidates?.[effectiveProjectId] : null;
   const overviewGroups = useMemo(() => {
     const grouped = new Map();
+    const ensureProject = projectId => {
+      if (!grouped.has(projectId)) {
+        grouped.set(projectId, {
+          projectId,
+          sessions: new Map(),
+          direct: [],
+          sessionWorkflows: new Map(),
+          directWorkflows: [],
+        });
+      }
+      return grouped.get(projectId);
+    };
     for (const task of state?.tasks ?? []) {
-      const projectId = task.request?.project_id || 'unknown';
+      const wf = workflowsById[task.request?.workflow_id];
+      const projectId = task.request?.project_id || wf?.project_id || 'unknown';
       const ownerSessionId = task.request?.owner_session_id || '';
-      if (!grouped.has(projectId)) grouped.set(projectId, { projectId, sessions: new Map(), direct: [] });
-      const project = grouped.get(projectId);
+      const project = ensureProject(projectId);
       if (!ownerSessionId) project.direct.push(task);
       else {
         if (!project.sessions.has(ownerSessionId)) project.sessions.set(ownerSessionId, []);
         project.sessions.get(ownerSessionId).push(task);
       }
     }
+    for (const wf of allWorkflows) {
+      const projectId = wf.project_id || 'unknown';
+      const ownerSessionId = wf.owner_session_id || wf.session_id || '';
+      const project = ensureProject(projectId);
+      if (!ownerSessionId) project.directWorkflows.push(wf);
+      else {
+        if (!project.sessions.has(ownerSessionId)) project.sessions.set(ownerSessionId, []);
+        if (!project.sessionWorkflows.has(ownerSessionId)) project.sessionWorkflows.set(ownerSessionId, []);
+        project.sessionWorkflows.get(ownerSessionId).push(wf);
+      }
+    }
     return [...grouped.values()].sort((a, b) => {
-      const time = group => Math.max(0, ...[...group.sessions.values()].flat().concat(group.direct).map(task => Date.parse(task.started_at || task.updated_at || '') || 0));
+      const time = group => Math.max(
+        0,
+        ...[...group.sessions.values()].flat().concat(group.direct).map(task => Date.parse(task.started_at || task.updated_at || '') || 0),
+        ...[...group.sessionWorkflows.values()].flat().concat(group.directWorkflows).map(wf => Date.parse(wf.updated_at || wf.created_at || '') || 0),
+      );
       return time(b) - time(a);
     });
-  }, [state]);
-
-  const cronValidation = validateCron(cronDraft);
-  const cronNextDate = useMemo(() => (cronValidation.valid && !cronValidation.disabled ? nextCronRun(cronDraft) : null), [cronDraft]);
+  }, [state, allWorkflows, workflowsById]);
 
   // 任务卡上的通用快捷操作
   function copyDispatchId(id) { void handleCopy(id, id); }
   function cancelTask(id) { void runAction('cancel', { dispatch_id: id }); }
+  function extendTask(id, expectedRevision, addSec) { void runAction('extend', { dispatch_id: id, operation_id: 'ext-' + Date.now(), expected_revision: expectedRevision, add_sec: addSec }, t('notice.extended')); }
   function openLogs(id, timeMeta) { void loadLogs(id, 'output.log', timeMeta); }
+  function selectPreset(preset) {
+    if (!preset) return;
+    void runAction('preset/active', { preset }, t('notice.presetUpdated'));
+  }
+  function updateWorkflowNode(wf, stage, patch) {
+    void runAction('workflow/update-node', {
+      workflow_id: wf.workflow_id,
+      project_id: wf.project_id,
+      stage_id: stage.id,
+      ...patch,
+    }, t('notice.nodeUpdated'));
+  }
+
+  // 设置 Tab 回调：保存带 base_revision，被外部修改（409）或校验失败（422）时保留草稿并由横幅提示重新加载。
+  const patchSettingsDraft = patch => setSettingsDraft(prev => ({ ...(prev ?? {}), ...patch }));
+  const changeAgents = nextAgents => patchSettingsDraft({ agents: nextAgents, agentsDirty: true });
+  const changeBasic = patch => {
+    const base = settingsDraft?.basicDirty ? settingsDraft.basic : basicFromSettings(state?.settings);
+    patchSettingsDraft({ basic: { ...base, ...patch }, basicDirty: true });
+  };
+  const reloadAgents = () => {
+    patchSettingsDraft({ agentsDirty: false });
+    setAgentsReloadKey(key => key + 1);
+  };
+  async function saveAgents(data) {
+    const res = await runAction('config/save', { kind: 'agents', base_revision: agentsMeta.revision, data }, t('settings.agentsSaved'));
+    if (res) {
+      patchSettingsDraft({ agentsDirty: false });
+      setAgentsReloadKey(key => key + 1);
+    }
+  }
+  async function saveBasic(values) {
+    if (await runAction('settings/update', values, t('notice.settingsSaved'))) patchSettingsDraft({ basicDirty: false });
+  }
+  const basic = settingsDraft?.basicDirty ? settingsDraft.basic : basicFromSettings(state?.settings);
 
   return h('section', { className: 'da-panel', 'aria-label': t('title') },
     h('style', null, styles),
     h('div', { className: 'da-body', style: { containerType: 'inline-size' } },
-      /* 顶部品牌与连接状态 */
+      /* 顶部品牌、连接状态与默认模型预设下拉 */
       h(PanelHeader, {
         logo,
         title: t('title'),
@@ -287,6 +397,10 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         busy,
         refreshLabel: t('refresh'),
         onRefresh: refresh,
+        presets,
+        activePreset,
+        onSelectPreset: selectPreset,
+        t,
       }),
 
       /* 主切换：当前 / 总览 / 设置；总览角标仅来自 computeOverviewBadge */
@@ -325,16 +439,24 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           t,
         }),
 
-        h(References, { key: 'references:' + sessionId + ':' + effectiveProjectId, source: effectiveProjectId, owner: sessionId, projects: projectMap,
-          hosts: hostMap, bridge, writes: state?.write_grants?.[effectiveProjectId],
-          grants: state?.reference_grants?.[effectiveProjectId], busy, runAction, t }),
-        workflows.length > 0 && h('div', { className: 'da-grid' },
-          workflows.map(wf => h('div', { key: wf.workflow_id },
-            h(WorkflowCard, { wf, t }),
-            h(WorkflowDecision, { key: wf.updated_at, wf, busy, runAction, t })))),
+        workflows.length > 0
+          ? h('div', { className: 'da-grid' },
+            workflows.map(wf => h('div', { key: wf.workflow_id },
+              h(WorkflowCard, { wf, state, busy, onUpdateNode: updateWorkflowNode, t }),
+              h(WorkflowDecision, { key: wf.updated_at || wf.status || wf.state, wf, busy, runAction, t }))))
+          : h('div', { className: 'da-banner da-banner-info da-wf-none-bar', role: 'status' },
+            Icons.layers(13),
+            h('span', { className: 'da-wf-none-text' },
+              tasks.length > 0 ? t('current.noActiveWorkflowWithTasks') : t('current.noActiveWorkflowEmpty')),
+            h('button', {
+              type: 'button',
+              className: 'da-btn da-btn-sm da-btn-ghost',
+              onClick: () => setMainTab('settings'),
+            }, t('current.openSettingsLineup'))),
+        h(RecentWorkflowsSection, { workflows: recentWorkflows, templates: workflowTemplates, projectMap, scope: scopeInfo.scope, t }),
         tasks.length > 0
           ? h(Formation, { key: 'formation:' + sessionId, bridge, tasks, hostMap, sessionMap, workflowMap: workflowsById,
-            busy, copiedId: copiedKey, onCopy: copyDispatchId, onLogs: openLogs, onCancel: cancelTask, t })
+            busy, copiedId: copiedKey, onCopy: copyDispatchId, onLogs: openLogs, onCancel: cancelTask, onExtend: extendTask, t })
           : h('div', { className: 'da-empty' },
             scopeInfo.scope === 'session' && !sessionId ? t('noSession') : t('noTasks')),
 
@@ -351,7 +473,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           t,
         })),
 
-      /* Tab 2：总览（工作区 → 主会话 → 子会话 → 任务树、主机与升级、资产） */
+      /* Tab 2：总览（工作区 → 主会话 → 工作流 / 直接派单 → 子代理与任务、主机与升级、资产） */
       mainTab === 'overview' && h('div', { className: 'da-stack' },
         h(OverviewTaskTreeSection, {
           groups: overviewGroups,
@@ -359,6 +481,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           hostMap,
           sessionMap,
           workflowMap: workflowsById,
+          templates: workflowTemplates,
           busy,
           copiedKey,
           onCopy: copyDispatchId,
@@ -368,6 +491,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         }),
         h(OverviewHostsSection, {
           hosts,
+          state,
           controlVersion,
           controlHash,
           release,
@@ -375,10 +499,15 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           busy,
           classifyVersion: host => classifyHostVersion(host, controlVersion, controlHash, release),
           onAddHost: () => openModal({ type: 'add-host' }),
+          onRefreshCapabilities: () => void runAction('capabilities/refresh', {}, t('notice.capabilitiesRefreshed')),
           onSyncAll: () => void runAction('sync', {}, t('notice.synced')),
           onOpenUpgrade: () => openModal({ type: 'upgrade' }),
           onSyncOne: hostId => void runAction('sync', { host_id: hostId }, t('notice.synced')),
-          onUpgradeOne: hostId => void runAction('upgrade', { host_ids: [hostId], version: release?.version || '' }, t('notice.upgradeSent')),
+          onUpgradeOne: hostId => {
+            setNotice(t('notice.upgradeRunning', { host: hostId }));
+            void runAction('upgrade', { host_ids: [hostId], version: release?.version || '' }, t('notice.upgradeSent'));
+          },
+          routing: state?.model_routing ?? {},
           t,
         }),
         h(OverviewAssetsSection, {
@@ -390,25 +519,29 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
           t,
         })),
 
-      /* Tab 3：基础设置与全局维护 */
-      mainTab === 'settings' && h('div', { className: 'da-stack' }, h(Catalog, { bridge, t }), h(SettingsView, {
-        cronDraft,
-        defaultHostDraft,
-        defaultBackendDraft,
-        cronValidation,
-        cronNextDate,
-        hosts,
-        settings: state?.settings,
+      /* Tab 3：设置（轻量热配置：模型优先、全下拉免手敲；草稿独立于轮询） */
+      mainTab === 'settings' && h(SettingsView, {
+        state: state ?? {},
+        draft: settingsDraft?.agents ?? null,
+        revision: agentsMeta.revision,
+        builtinPresets: agentsMeta.builtin,
+        basic,
+        agentsDirty: Boolean(settingsDraft?.agentsDirty),
+        basicDirty: Boolean(settingsDraft?.basicDirty),
+        loading: agentsLoading,
+        loadError: agentsError,
         busy,
-        onCronChange: setCronDraft,
-        onHostChange: setDefaultHostDraft,
-        onBackendChange: setDefaultBackendDraft,
-        onSave: () => void runAction('settings/update', { sync_cron: cronDraft.trim(), default_primary_host: defaultHostDraft, default_mcp_backend: defaultBackendDraft }, t('notice.settingsSaved')),
-        onRefreshAll: () => void runAction('workspace/refresh', {}, t('notice.refreshed')),
-        onSyncAll: () => void runAction('sync', {}, t('notice.synced')),
-        onCleanTmp: () => void runAction('workspace/clean-tmp', { force: false }, t('notice.tmpCleaned')),
+        bridge,
+        onAgentsChange: changeAgents,
+        onBasicChange: changeBasic,
+        onSaveAgents: saveAgents,
+        onReloadAgents: reloadAgents,
+        onSaveSettings: saveBasic,
+        onRefreshAnchors: () => void runAction('workspace/refresh', {}, t('notice.refreshed')),
+        onSyncNow: () => void runAction('sync', {}, t('notice.synced')),
+        onRefreshCapabilities: () => void runAction('capabilities/refresh', {}, t('notice.capabilitiesRefreshed')),
         t,
-      })),
+      }),
     ),
 
     /* 宿主未挂载 shell.overlay 时的内联弹窗兜底 */

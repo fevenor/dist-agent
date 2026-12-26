@@ -148,7 +148,51 @@ func (s *Control) cuaTools(w http.ResponseWriter, r *http.Request) {
 		localResult(w, nil, e)
 		return
 	}
-	protocol.JSON(w, 200, reply)
+	var taskTarget map[string]any
+	s.mu.Lock()
+	if t, ok := s.tasks[q.DispatchID]; ok {
+		var harness, model, reasoning, isolation string
+		if t.Request.Execution != nil {
+			harness = t.Request.Execution.Harness
+			model = firstString(t.Request.Execution.ModelID, t.Request.Execution.Model)
+			reasoning = t.Request.Execution.Reasoning
+			isolation = t.Request.Execution.Isolation
+		}
+		if harness == "" {
+			harness = t.Request.AgentName
+		}
+		zeroSpoiler := s.hosts[t.Request.TargetHost].SyncBundle == "walkthrough"
+		if !zeroSpoiler {
+			if t.Request.Execution != nil && t.Request.Execution.Loadout != nil && t.Request.Execution.Loadout.Isolation != "" {
+				zeroSpoiler = t.Request.Execution.Loadout.Isolation == "zero_spoiler" || t.Request.Execution.Loadout.Isolation == "clean"
+			} else if isolation != "" {
+				zeroSpoiler = isolation == "zero_spoiler" || isolation == "clean"
+			} else {
+				zeroSpoiler = t.Request.SessionMode == "new_clean"
+			}
+		}
+		taskTarget = map[string]any{
+			"dispatch_id":      q.DispatchID,
+			"host_id":          t.Request.TargetHost,
+			"project_id":       t.Request.ProjectID,
+			"project_rel_path": t.Request.ProjectRelPath,
+			"harness":          harness,
+			"model":            model,
+			"reasoning":        reasoning,
+			"zero_spoiler":     zeroSpoiler,
+		}
+	}
+	s.mu.Unlock()
+	resp := map[string]any{
+		"jsonrpc": reply.JSONRPC,
+		"id":      reply.ID,
+		"result":  reply.Result,
+		"error":   reply.Error,
+	}
+	if taskTarget != nil {
+		resp["task_target"] = taskTarget
+	}
+	protocol.JSON(w, 200, resp)
 }
 func (s *Control) cuaCall(w http.ResponseWriter, r *http.Request) {
 	var q struct {

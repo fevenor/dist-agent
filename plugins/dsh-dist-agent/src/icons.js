@@ -98,4 +98,7 @@ export const Icons = {
     h('circle', { cx: 7, cy: 7, r: 4.3 }),
     h('path', { d: 'M10.2 10.2L13.5 13.5' }),
   ]),
+  message: (size = 14) => svg(size, [
+    h('path', { d: 'M2.5 3.3h11v7.4H6.8L3.7 13.2v-2.5H2.5V3.3z' }),
+  ]),
 };

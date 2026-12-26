@@ -32,6 +32,12 @@ func DeriveTaskState(hostState HostState, f RunFacts, lastEvent string) TaskStat
 	if hostState == HostUnreachable && !isTerminal(lastEvent) {
 		return StateUnknown
 	}
+	if f.TerminationPending && !isTerminal(lastEvent) {
+		if f.ProcessAlive {
+			return StateRunning
+		}
+		return StateUnknown
+	}
 	if lastEvent == "cancelled" {
 		return StateCancelled
 	}

@@ -3,6 +3,8 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -159,13 +161,101 @@ func (s *Control) workspaceRoutes(mux *http.ServeMux) {
 		localResult(w, data, e)
 	})
 	mux.HandleFunc("GET /local/catalog", func(w http.ResponseWriter, r *http.Request) {
-		agents, e := defaults.LoadAgents(s.Home)
-		if e != nil {
+		out, err := s.catalogSnapshot()
+		if err != nil {
+			localResult(w, nil, err)
+			return
+		}
+		// 仅当 agents.yaml 明确为旧版 harnesses/executors 结构时附带旧版兼容视图，避免 V2 配置出现假 syntax_error。
+		if _, _, v2Err := defaults.LoadAgentsV2(s.Home); v2Err != nil && strings.Contains(v2Err.Error(), "旧版 harnesses/executors") {
+			if report, e := defaults.LoadAgentsReport(s.Home); e == nil {
+				out["agents"] = report.ValidAgents
+				out["revision"] = report.Revision
+				out["diagnostics"] = report.Diagnostics
+				out["broken_roles"] = report.BrokenRoles
+				if report.SyntaxError != "" {
+					out["syntax_error"] = report.SyntaxError
+				}
+			}
+			if flows, fe := s.templates(); fe == nil {
+				out["workflows"] = flows
+			} else if _, has := out["workflows_error"]; !has {
+				out["workflows_error"] = fe.Error()
+			}
+		} else {
+			if tpls, terr := s.workflowTemplatesV2(); terr == nil {
+				out["workflows"] = tpls
+			}
+		}
+		protocol.JSON(w, 200, out)
+	})
+	mux.HandleFunc("POST /local/preset/active", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Preset string `json:"preset"`
+		}
+		if e := protocol.Decode(w, r, &q); e != nil {
 			localResult(w, nil, e)
 			return
 		}
-		flows, e := s.templates()
-		respond(w, map[string]any{"agents": agents, "workflows": flows}, e)
+		active, e := s.SetActivePreset(q.Preset)
+		respond(w, map[string]any{"ok": true, "active_preset": active}, e)
+	})
+	mux.HandleFunc("POST /local/capabilities/refresh", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			HostID string `json:"host_id"`
+		}
+		if e := protocol.Decode(w, r, &q); e != nil && !errors.Is(e, io.EOF) {
+			localResult(w, nil, e)
+			return
+		}
+		out, e := s.refreshCapabilities(r.Context(), q.HostID)
+		respond(w, out, e)
+	})
+	s.configRoutes(mux)
+	mux.HandleFunc("POST /local/workflow/preview", func(w http.ResponseWriter, r *http.Request) {
+		var q WorkflowPreviewRequest
+		if e := protocol.Decode(w, r, &q); e != nil && !errors.Is(e, io.EOF) {
+			localResult(w, nil, e)
+			return
+		}
+		out, e := s.PreviewWorkflow(q)
+		respond(w, out, e)
+	})
+	mux.HandleFunc("POST /local/workflow/plan", func(w http.ResponseWriter, r *http.Request) {
+		var q WorkflowPlanRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		f, e := s.PlanWorkflow(r.Context(), q)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
+	})
+	mux.HandleFunc("POST /local/workflow/update-node", func(w http.ResponseWriter, r *http.Request) {
+		var q UpdateNodeRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		f, e := s.UpdateWorkflowNode(q)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
+	})
+	mux.HandleFunc("POST /local/workflow/start", func(w http.ResponseWriter, r *http.Request) {
+		var q WorkflowRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		f, e := s.StartWorkflow(r.Context(), q)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
+	})
+	mux.HandleFunc("POST /local/workflow/triage", func(w http.ResponseWriter, r *http.Request) {
+		var q TriageRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		f, e := s.TriageWorkflow(r.Context(), q)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
 	})
 	mux.HandleFunc("POST /local/workflow/approve", func(w http.ResponseWriter, r *http.Request) {
 		var q WorkflowRequest
@@ -173,8 +263,17 @@ func (s *Control) workspaceRoutes(mux *http.ServeMux) {
 			localResult(w, nil, e)
 			return
 		}
-		q.Action = "approve"
-		f, e := s.decide(q, true)
+		f, e := s.ApproveWorkflow(r.Context(), q)
+		respond(w, map[string]any{"ok": true, "workflow": f}, e)
+	})
+	mux.HandleFunc("POST /local/workflow/close", func(w http.ResponseWriter, r *http.Request) {
+		var q WorkflowRequest
+		if e := protocol.Decode(w, r, &q); e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		q.Action = "close"
+		f, e := s.Workflow(q)
 		respond(w, map[string]any{"ok": true, "workflow": f}, e)
 	})
 	mux.HandleFunc("POST /local/workflow", func(w http.ResponseWriter, r *http.Request) {

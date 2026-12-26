@@ -88,6 +88,16 @@ async function fixture(t) {
   const server = http.createServer(async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     calls.push({ path: req.url, body: body ? JSON.parse(body) : undefined, at: Date.now() });
+    if (calls.at(-1).body?.base_revision === 'stale') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: '外部修改', current_revision: 'new', conflict_kind: 'workflows', changed_fields: ['workflows.standard'] }));
+      return;
+    }
+    if (calls.at(-1).body?.base_revision === 'invalid') {
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: '草稿错误', diagnostics: [{ message: '缺少角色' }] }));
+      return;
+    }
     const held = [...events.held].find(([prefix]) => req.url.startsWith(prefix));
     if (held) { held[1].push({ url: req.url, res }); return; }
     respond(req.url, res);
@@ -114,8 +124,8 @@ test('host tools register on real Cordis context; no orchestration state in plug
   ctx.provide('systemPrompt', { context() {} });
   t.after(() => ctx.fiber.dispose());
   await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
-  assert.equal(tools.size, 18);
-  assert.ok(['dist_verify', 'dist_logs', 'dist_diff', 'dist_workflow', 'dist_git_status'].every(name => tools.has(name)));
+  assert.equal(tools.size, 19);
+  assert.ok(['dist_plan', 'dist_verify', 'dist_logs', 'dist_diff', 'dist_workflow', 'dist_git_status'].every(name => tools.has(name)));
   const exec = { agent: { session: { header: { id: 'main-session' } } }, signal: new AbortController().signal };
   await tools.get('dist_status').execute({ project_id: 'demo', owner_session_id: null }, exec);
   assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo&view=summary');
@@ -129,19 +139,44 @@ test('host tools register on real Cordis context; no orchestration state in plug
   const remote = ctx.get('distAgent');
   assert.deepEqual(JSON.parse(await remote.state('project_id=demo')).tasks, []);
   await assert.rejects(remote.action('commit', '{}'), /不允许/);
-  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state?view=registry' : '/local/'+route); }
+  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow','preset/active','capabilities/refresh','workflow/plan','workflow/update-node','workflow/start','workflow/triage','workflow/approve']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state?view=registry' : '/local/'+route); }
+  await remote.action('catalog', '{}'); assert.equal(f.calls.at(-1).path, '/local/catalog');
   await remote.action('settings/update','{"sync_cron":""}'); assert.equal(f.calls.at(-1).path,'/local/settings');
+  await remote.action('config/get','{"kind":"agents"}'); assert.equal(f.calls.at(-1).path,'/local/config/agents');
+  await remote.action('config/get','{"kind":"workflows"}'); assert.equal(f.calls.at(-1).path,'/local/config/workflows');
+  await assert.rejects(remote.action('config/get','{"kind":"control"}'), /不支持的配置类别/);
+  for (const route of ['config/preview','config/save','workflow/preview','extend']) {
+    await remote.action(route,'{}');
+    assert.equal(f.calls.at(-1).path, '/local/'+route);
+  }
+  for (const deprecated of ['workflow/rebind', 'entries/probe', 'entries/reload', 'references']) {
+    await assert.rejects(remote.action(deprecated, '{}'), /不允许/);
+  }
+  for (const route of ['config/save']) {
+    const conflict = JSON.parse(await remote.action(route, '{"base_revision":"stale"}'));
+    assert.deepEqual(conflict, { error: '外部修改', current_revision: 'new', conflict_kind: 'workflows', changed_fields: ['workflows.standard'] });
+    const invalid = JSON.parse(await remote.action(route, '{"base_revision":"invalid"}'));
+    assert.deepEqual(invalid.diagnostics, [{ message: '缺少角色' }]);
+  }
+  await assert.rejects(remote.action('config/preview', '{"base_revision":"stale"}'), /外部修改/);
   await remote.action('logs','{"dispatch_id":"dsp-a","file":"result.json"}'); assert.equal(f.calls.at(-1).path,'/local/logs?dispatch_id=dsp-a&file=result.json');
   assert.ok(Object.keys(TYPERT.invocations).length || TYPERT.invocations.length);
 });
-test('CUA uses official MCP content adapter and desktop-only bridge tools', async t => {
+test('CUA uses official MCP content adapter and desktop-only bridge tools with 5-step model selection', async t => {
   const f = await fixture(t), tools = new Map();
   const ctx = { tools: { register(tool) { tools.set(tool.name, tool); } }, get() {} };
   await applyCUA(ctx, { controlApiUrl: f.url });
   assert.deepEqual([...tools.keys()], ['dist_cua_tools', 'dist_cua_report', 'dist_cua_call']);
+  assert.match(tools.get('dist_cua_tools').description, /目标模型与思考档位/);
+  assert.match(tools.get('dist_cua_report').description, /5 步选模点火.*严禁默认模型冒充/);
+  assert.match(tools.get('dist_cua_call').description, /模型与思考档位选择器/);
   const result = await tools.get('dist_cua_call').execute({ dispatch_id: 'desktop-a', name: 'click', arguments: {} }, { signal: new AbortController().signal });
   assert.equal(result.content[0].text, 'clicked');
   assert.equal(f.calls.at(-1).body.dispatch_id, 'desktop-a');
+  const patch = await (await import('node:fs/promises')).readFile(new URL('../presets/dist-cua-igniter.patch.yml', import.meta.url), 'utf8');
+  assert.match(patch, /order: 99/);
+  assert.match(patch, /5 步选模点火规矩/);
+  assert.match(patch, /严禁偷偷用默认模型冒充/);
 });
 test('client contributes a conversation view and right sidebar tab, preserving host navigation', async () => {
   const slots = [], tabTypes = [], disposers = [];
@@ -179,6 +214,12 @@ test('package exposes localized bundle and CUA metadata with a valid packaged SV
   const icon = await readFile(new URL('../icon.svg', import.meta.url), 'utf8');
   assert.match(icon, /<svg[^>]+viewBox=/); assert.ok(Buffer.byteLength(icon) < 256 * 1024);
   assert.ok(manifest.files.includes('icon.svg') && manifest.files.includes('locale'));
+  assert.equal(manifest.engines.dsh, '>=0.2.3-alpha.2 <0.4.0-0');
+  for (const pkg of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-mcp-client', '@deepseek-ai/dsh-typert-protocol']) {
+    assert.match(manifest.peerDependencies[pkg], />=0\.3\.0-rc\.1 <0\.4\.0-0/);
+  }
+  assert.match(manifest.peerDependencies['@deepseek-ai/cordis'], /^\^4\.2\.0/);
+  assert.match(manifest.peerDependencies['@deepseek-ai/schemastery'], /^\^3\.20\.0/);
 });
 
 test('workspace attach registers MCP and state binds session cwd with directory boundaries', async t => {
@@ -376,7 +417,8 @@ test('all orchestration tools describe fields and require only unconditional inp
     dist_hosts: [], dist_status: [], dist_wait: ['dispatch_id'], dist_dispatch: ['payload', 'project_id'], dist_cancel: ['dispatch_id'],
     dist_mcp_readonly: ['project_id', 'read_only'], dist_freeze: ['baseline_commit', 'project_id', 'task_id'],
     dist_verify: ['baseline_commit', 'candidate_tree_hash', 'project_id'], dist_diff: ['baseline_commit', 'candidate_tree_hash'],
-    dist_commit: ['baseline_commit', 'candidate_tree_hash', 'message', 'project_id', 'task_id'], dist_logs: ['dispatch_id'], dist_workflow: ['action'],
+    dist_commit: ['baseline_commit', 'candidate_tree_hash', 'message', 'project_id', 'task_id'], dist_logs: ['dispatch_id'],
+    dist_plan: ['action'], dist_workflow: ['action'],
     dist_git_status: [], dist_list: [], dist_search: ['query'], dist_read: ['path'], dist_catalog: [], dist_code_tools: [],
   };
   const inspectFields = (properties, path) => {
@@ -386,7 +428,7 @@ test('all orchestration tools describe fields and require only unconditional inp
       if (spec.properties) inspectFields(spec.properties, `${path}.${name}`);
     }
   };
-  assert.equal(tools.size, 18);
+  assert.equal(tools.size, 19);
   for (const [name, tool] of tools) {
     assert.ok(tool.description.length > 0);
     assert.deepEqual([...(tool.parameters.required ?? [])].sort(), required[name]);
@@ -401,11 +443,34 @@ test('all orchestration tools describe fields and require only unconditional inp
   assert.deepEqual(dispatch.properties.session_mode.enum, ['new', 'new_clean', 'resume']);
   assert.equal(dispatch.properties.title.type, 'string');
   assert.match(dispatch.properties.title.description, /^可选.*中文任务标题.*双门禁后端与前端实现.*门禁实现首轮审查/);
+  const plan = tools.get('dist_plan').parameters;
+  assert.deepEqual(plan.properties.action.enum, ['create', 'escalate', 'update_node', 'start']);
   const workflow = tools.get('dist_workflow').parameters;
-  assert.deepEqual(workflow.properties.action.enum, ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry']);
+  assert.deepEqual(workflow.properties.action.enum, ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry', 'triage']);
+  assert.deepEqual(workflow.properties.triage_action.enum, ['auto_fix', 'dispute', 'ask_user', 'ready_to_deliver', 'takeover']);
   assert.match(workflow.properties.reason.description, /init\/reclassify 必填/);
   assert.match(workflow.properties.note.description, /skipped.*必填/);
-  const exec = { signal: new AbortController().signal };
+  const exec = { agent: { session: { header: { id: 'main-session' } } }, signal: new AbortController().signal };
+  await tools.get('dist_plan').execute({ action: 'create', project_id: 'demo', template: 'l2-standard', prompt: '调研并出报告' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/plan');
+  assert.equal(f.calls.at(-1).body.template, 'l2-standard');
+  await tools.get('dist_plan').execute({ action: 'escalate', project_id: 'demo', escalate_from: 'wf-l1', template: 'l2-standard' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/plan');
+  assert.equal(f.calls.at(-1).body.escalate_from, 'wf-l1');
+  await tools.get('dist_plan').execute({ action: 'update_node', workflow_id: 'wf-one', stage_id: 'execute', model: 'glm-5', reasoning_level: 'high' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/update-node');
+  assert.equal(f.calls.at(-1).body.model, 'glm-5');
+  assert.equal(f.calls.at(-1).body.reasoning, 'high');
+  await tools.get('dist_plan').execute({ action: 'start', workflow_id: 'wf-one' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/start');
+  await tools.get('dist_workflow').execute({ action: 'triage', workflow_id: 'wf-one', stage_id: 'execute', triage_action: 'auto_fix', note: '修复单测' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/triage');
+  assert.equal(f.calls.at(-1).body.action, 'auto_fix');
+  await tools.get('dist_workflow').execute({ action: 'triage', workflow_id: 'wf-one', stage_id: 'execute', triage_action: 'takeover', reset_mode: 'continue_from_diff', model: 'gpt-5.x', reasoning_level: 'xhigh', harness: 'codex-cli' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/triage');
+  assert.equal(f.calls.at(-1).body.action, 'takeover');
+  assert.deepEqual(f.calls.at(-1).body.new_target, { model: 'gpt-5.x', reasoning: 'xhigh', harness: 'codex-cli' });
+  await assert.rejects(tools.get('dist_workflow').execute({ action: 'triage', workflow_id: 'wf-one' }, exec), /triage_action/);
   await tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-one' }, exec);
   await tools.get('dist_workflow').execute({ action: 'advance', workflow_id: 'wf-one', stage_id: 'implement', stage_status: 'done' }, exec);
   await tools.get('dist_dispatch').execute({ project_id: 'demo', mode: 'desktop', payload: { prompt: 'task', completion_mode: 'hook' } }, exec);
@@ -425,7 +490,9 @@ test('all orchestration tools describe fields and require only unconditional inp
   const registered = scope.prompt('dist-agent-workflow');
   assert.equal(registered.length, 1); assert.equal(promptSections.length, 0);
   const prompt = registered[0].section.text();
-  for (const text of ['remote-<project_id>', 'remote-project', 'dist_wait', 'dist_logs(tail_bytes)', 'bash: sleep', 'wait_agent', '未确认卡死前',
+  for (const text of ['remote-<project_id>', 'remote-project', 'dist_plan', 'dist_workflow', 'auto_fix', 'ask_user', 'takeover',
+    'needs_ignition', 'cua_ignite', '深度调研', '写报告', '非 Git 文件夹',
+    'dist_wait', 'dist_logs(tail_bytes)', 'bash: sleep', 'wait_agent', '未确认卡死前',
     '2 分钟内的短任务最多调用 1–2 次 dist_wait', '已派发在途', '自动回调唤醒本会话', '禁止用相同参数连续循环调用 dist_wait', 'waiting_input',
     'dist_git_status', '严禁派发一次性 CLI 代理执行 git status', '简明中文 title', '非 primary_host', '目标项目目录',
     'skip_ignored_files', 'list_dir(".")', '离线脚本', 'git archive', 'base64']) assert.ok(prompt.includes(text), text);
@@ -863,7 +930,7 @@ test('callback suppresses redundant wakeup when active dist_wait consumes the ta
   assert.deepEqual(warnings, []);
 });
 
-test('dist_cancel and dist_status acknowledge tasks and suppress later callbacks', async t => {
+test('dist_cancel does not wildcard-suppress unconsumed terminal events; dist_status acknowledges concrete states', async t => {
   const f = await fixture(t), ctx = new Context(), tools = new Map(), warnings = collectWarnings(ctx);
   const ownerFollowups = [], otherFollowups = [], flushed = [];
   const ownerAgent = { session: { header: { id: 'session-owner' } }, status: 'idle', followup: message => ownerFollowups.push(message) };
@@ -876,7 +943,7 @@ test('dist_cancel and dist_status acknowledge tasks and suppress later callbacks
   await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
   await until(() => f.events.waiting.length === 1);
   const exec = { agent: ownerAgent, signal: new AbortController().signal };
-  // 1. dist_cancel 写入通配确认，后续 cancelled 或竞争终态均不再唤醒。
+  // 1. R10：dist_cancel 未返回终态时不得通配吞掉后续抢先完成或失败事件。
   await tools.get('dist_cancel').execute({ dispatch_id: 'dsp-cancel' }, exec);
   // 2. dist_status 只确认当前会话已进入回调态的任务，不影响运行中任务与其他会话的任务。
   f.state.tasks = [
@@ -887,8 +954,7 @@ test('dist_cancel and dist_status acknowledge tasks and suppress later callbacks
   ];
   await tools.get('dist_status').execute({}, exec);
   // 推送已消费与未消费事件。
-  f.events.push({ dispatch_id: 'dsp-cancel', owner_session_id: 'session-owner', state: 'cancelled', event: 'cancelled' });
-  f.events.push({ dispatch_id: 'dsp-cancel', owner_session_id: 'session-owner', state: 'failed', event: 'failed' });
+  f.events.push({ dispatch_id: 'dsp-cancel', owner_session_id: 'session-owner', state: 'failed', event: 'failed', title: '取消前抢先失败' });
   f.events.push({ dispatch_id: 'dsp-seen-done', owner_session_id: 'session-owner', state: 'completed', event: 'completed' });
   f.events.push({ dispatch_id: 'dsp-seen-wait', owner_session_id: 'session-owner', state: 'waiting_input', event: 'needs_input' });
   f.events.push({ dispatch_id: 'dsp-still-run', owner_session_id: 'session-owner', state: 'completed', event: 'completed', title: '先前运行中现已完工' });
@@ -896,8 +962,10 @@ test('dist_cancel and dist_status acknowledge tasks and suppress later callbacks
   await until(() => ownerFollowups.length === 1 && otherFollowups.length === 1);
   await new Promise(resolve => setTimeout(resolve, 400));
   assert.equal(ownerFollowups.length, 1);
-  assert.equal(ownerFollowups[0].source.summary, '任务 completed：先前运行中现已完工');
+  assert.ok(ownerFollowups[0].content[0].text.includes('dispatch_id：dsp-cancel'));
   assert.ok(ownerFollowups[0].content[0].text.includes('dispatch_id：dsp-still-run'));
+  assert.ok(!ownerFollowups[0].content[0].text.includes('dispatch_id：dsp-seen-done'));
+  assert.ok(!ownerFollowups[0].content[0].text.includes('dispatch_id：dsp-seen-wait'));
   assert.equal(otherFollowups.length, 1);
   assert.ok(otherFollowups[0].content[0].text.includes('dispatch_id：dsp-other'));
   assert.deepEqual(warnings, []);
@@ -1091,32 +1159,169 @@ test('普通读取不挂载代码 MCP，显式挂载仅作用于当前项目', a
   assert.equal(f.calls.at(-1).body.action, 'browse');
   await tools.get('dist_git_status').execute({ project_id: 'demo-b' }, exec);
   assert.equal(f.calls.at(-1).body.action, 'git_status');
-  const dispatch = (extra = {}) => tools.get('dist_dispatch').execute({project_id:'demo-b', payload:{prompt:'test'}, ...extra},exec);
-  for (const [kind, text] of [['user','禁止修改 demo-b'], ['user','参照 ~/projects/org/demo-b'], ['user','> 修改 demo-b'], ['dist-agent','修改 demo-b'], ['user','修改 demo-b？']]) {
-    message(kind,text);
-    await assert.rejects(dispatch(), /默认只读/);
-  }
-  message('user','允许修改 demo-b');
-  await dispatch();
-  assert.equal(refs().length, 1);
-  assert.equal(f.calls.at(-1).body.source_project, 'demo');
-  ctx.emit('session/event',session,{type:'turn/end'});
-  await assert.rejects(dispatch(), /默认只读/);
-  message('user','请在 `~/projects/taixu/avatar-deploy` 中创建部署脚本');
-  await dispatch({ project_id:'avatar-deploy', project_rel_path:'taixu/avatar-deploy' });
-  assert.equal(refs().at(-1).body.project_rel_path,'taixu/avatar-deploy');
-  assert.equal(refs().at(-1).body.action,'write');
+  const dispatch = (extra = {}) => tools.get('dist_dispatch').execute({ project_id: 'demo-b', payload: { prompt: 'test' }, ...extra }, exec);
+  // 跨项目与未登记运维目录派单直接透传 project_id / project_rel_path / host_id 与归属信息，不再由正则拦截
+  await dispatch({ host_id: 'worker-2' });
+  assert.equal(f.calls.at(-1).path, '/local/dispatch');
+  assert.deepEqual(f.calls.at(-1).body, {
+    project_id: 'demo-b', host_id: 'worker-2', payload: { prompt: 'test' }, source: 'demo', owner_session_id: 'user-a',
+  });
+  await dispatch({ project_id: 'avatar-deploy', project_rel_path: 'taixu/avatar-deploy' });
+  assert.equal(f.calls.at(-1).body.project_rel_path, 'taixu/avatar-deploy');
+  assert.equal(f.calls.at(-1).body.source, 'demo');
+  assert.equal(f.calls.at(-1).body.owner_session_id, 'user-a');
+  assert.equal(refs().length, 0);
   assert.equal(servers.size, 0);
   await tools.get('dist_code_tools').execute({}, exec);
   await tools.get('dist_code_tools').execute({}, exec);
   assert.deepEqual([...servers], ['remote-demo']);
-  message('user', '请访问 demo-b 做参考');
   await tools.get('dist_workflow').execute({ action: 'init', project_id: 'demo', template: 'read', input: {
     prompt: 'test', references: ['demo-b'], overrides: { analyst: { preset: 'quick' } },
   } }, exec);
-  await until(() => refs().some(x=>x.body.action==='revoke'));
-  assert.equal(refs().filter(x=>x.body.action==='write').length, 2);
+  assert.equal(refs().length, 0);
   assert.equal(f.calls.findLast(call => call.path === '/local/workflow').body.input.overrides.analyst.preset, 'quick');
   await assert.rejects(tools.get('dist_workflow').execute({ action: 'approve' }, exec), /action/);
   assert.deepEqual(JSON.parse(await ctx.get('distAgent').action('workflow/approve', '{}')), { ok: true });
+});
+
+test('DistAgentRemote.state 读取任务、活跃与历史工作流的主会话真实标题并兼容 session- 前缀', async t => {
+  const f = await fixture(t), ctx = new Context();
+  f.state.projects = { demo: { id: 'demo', anchor_path: '/projects/demo', primary_host: 'worker' } };
+  f.state.tasks = [
+    { request: { dispatch_id: 'd-1', owner_session_id: 'session-1111aaaa', project_id: 'demo' } },
+  ];
+  f.state.workflows = [
+    { workflow_id: 'wf-live', owner_session_id: '2222bbbb', session_ids: ['session-3333cccc'], project_id: 'demo' },
+  ];
+  f.state.recent_workflows = [
+    { workflow_id: 'wf-old', session_id: 'session-4444dddd', project_id: 'demo' },
+    { workflow_id: 'wf-stat', owner_session_id: 'session-5555eeee', project_id: 'demo' },
+    { workflow_id: 'wf-proj', owner_session_id: 'session-6666ffff', project_id: 'demo' },
+  ];
+  ctx.provide('tools', { register() { return () => {}; }, definitions() { return []; } });
+  ctx.provide('systemPrompt', { context() {} });
+  ctx.provide('workspaceRegistry', {
+    list: () => [{
+      id: 'ws-demo',
+      path: '/projects/demo',
+      getSessionHeaders: () => [
+        // 工作区返回的 header.id 不带 session- 前缀
+        { id: '1111aaaa', title: '修复会话标题读取', cwd: '/projects/demo' },
+        // 带前缀，用 name 字段
+        { id: 'session-2222bbbb', name: '重构工作流列表', cwd: '/projects/demo' },
+        // 用 summary 字段
+        { id: '3333cccc', summary: '接力排查日志', cwd: '/projects/demo' },
+        // header 存在但 title 为空：仍须回退 sessionTitle / sessionProjectionCache
+        { id: 'session-6666ffff', cwd: '/projects/demo' },
+      ],
+    }],
+  });
+  ctx.provide('sessionTitle', {
+    get: session => session?.id === '4444dddd' ? { title: '来自 sessionTitle 的标题' } : undefined,
+  });
+  ctx.provide('sessionProjectionCache', {
+    table: {
+      get: id => id === 'session-6666ffff' ? { record: { rows: { title: { val: '来自投影缓存的标题' } } } } : undefined,
+    },
+  });
+  ctx.provide('sessions', {
+    get: id => id === '4444dddd' ? { id: '4444dddd', header: { id: '4444dddd' } } : undefined,
+  });
+  ctx.provide('sessionPersistence', {
+    stat: async id => id === 'session-5555eeee' ? { header: { title: '持久化会话标题', cwd: '/projects/demo' } } : undefined,
+  });
+  t.after(() => ctx.fiber.dispose());
+  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  const state = JSON.parse(await ctx.get('distAgent').state('session_id=session-1111aaaa'));
+  assert.equal(state.sessions['session-1111aaaa']?.title, '修复会话标题读取');
+  assert.equal(state.sessions['session-1111aaaa']?.session_id, 'session-1111aaaa');
+  assert.equal(state.sessions['2222bbbb']?.title, '重构工作流列表');
+  assert.equal(state.sessions['session-3333cccc']?.title, '接力排查日志');
+  assert.equal(state.sessions['session-4444dddd']?.title, '来自 sessionTitle 的标题');
+  assert.equal(state.sessions['session-5555eeee']?.title, '持久化会话标题');
+  assert.equal(state.sessions['session-6666ffff']?.title, '来自投影缓存的标题');
+});
+
+test('bridge retries transient outage, skips raw spawn for system service, and marks fallback launcher', async t => {
+  const { EventEmitter } = await import('node:events');
+  const spawnCalls = [];
+  let serviceStarts = 0;
+  const makeFakeSpawn = () => (cmd, args, opts) => {
+    spawnCalls.push({ cmd, args, opts });
+    const child = new EventEmitter();
+    child.unref = () => {};
+    process.nextTick(() => child.emit('spawn'));
+    return child;
+  };
+
+  // 1. 瞬断重试内恢复 -> 不 spawn、不拉服务
+  let hits = 0;
+  const flakyServer = http.createServer((req, res) => {
+    hits++;
+    if (hits < 3) { res.statusCode = 503; res.end('{}'); return; }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => flakyServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { flakyServer.closeAllConnections?.(); flakyServer.close(); });
+  const flakyBridge = createBridge({
+    controlApiUrl: `http://127.0.0.1:${flakyServer.address().port}`,
+    healthRetryAttempts: 4,
+    healthRetryDelayMs: 5,
+    detectSystemService: async () => false,
+    spawnProcess: makeFakeSpawn(),
+  });
+  await flakyBridge.ensure();
+  assert.equal(hits, 3);
+  assert.equal(spawnCalls.length, 0);
+
+  // 2. 端口不可达且系统服务存在 -> 仅调用 startSystemService，不 spawn 裸进程
+  const deadPortServer = http.createServer();
+  await new Promise(resolve => deadPortServer.listen(0, '127.0.0.1', resolve));
+  const deadPort = deadPortServer.address().port;
+  await new Promise(resolve => deadPortServer.close(resolve));
+  const svcBridge = createBridge({
+    controlApiUrl: `http://127.0.0.1:${deadPort}`,
+    healthRetryAttempts: 1,
+    healthRetryDelayMs: 5,
+    serviceWaitAttempts: 2,
+    serviceWaitDelayMs: 5,
+    detectSystemService: async () => true,
+    startSystemService: async () => { serviceStarts++; return true; },
+    spawnProcess: makeFakeSpawn(),
+  });
+  await assert.rejects(() => svcBridge.ensure(), /系统服务未就绪/);
+  assert.equal(serviceStarts, 1);
+  assert.equal(spawnCalls.length, 0);
+
+  // 3. 无系统服务 -> 带 --managed-by plugin-fallback 拉起
+  const tmpHome = await mkdtemp(join(tmpdir(), 'da-bridge-'));
+  t.after(() => rm(tmpHome, { recursive: true, force: true }));
+  let healthUp = false;
+  const fallbackServer = http.createServer((req, res) => {
+    if (!healthUp) { res.statusCode = 503; res.end('{}'); return; }
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => fallbackServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { fallbackServer.closeAllConnections?.(); fallbackServer.close(); });
+  const fbBridge = createBridge({
+    controlApiUrl: `http://127.0.0.1:${fallbackServer.address().port}`,
+    home: tmpHome,
+    healthRetryAttempts: 1,
+    healthRetryDelayMs: 5,
+    detectSystemService: async () => false,
+    spawnProcess: (cmd, args, opts) => {
+      healthUp = true;
+      return makeFakeSpawn()(cmd, args, opts);
+    },
+  });
+  process.env.INVOCATION_ID = 'fake-invocation';
+  process.env.SYSTEMD_EXEC_PID = '99999';
+  t.after(() => { delete process.env.INVOCATION_ID; delete process.env.SYSTEMD_EXEC_PID; });
+  await fbBridge.ensure();
+  assert.equal(spawnCalls.length, 1);
+  assert.deepEqual(spawnCalls[0].args, ['control', '--home', tmpHome, '--managed-by', 'plugin-fallback']);
+  assert.equal(spawnCalls[0].opts.env.INVOCATION_ID, undefined);
+  assert.equal(spawnCalls[0].opts.env.SYSTEMD_EXEC_PID, undefined);
 });

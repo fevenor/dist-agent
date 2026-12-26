@@ -17,13 +17,14 @@
 3. **内外鉴权边界**：
    - 跨主机局域网接口统一使用静态 `Authorization: Bearer <auth_token>`。
    - 本机环回接口（`127.0.0.1:7701`、`/internal/hook`、`/local/desktop/*`）**免鉴权**（仅校验 `RemoteAddr` 为环回地址），严禁引入 `hook.secret` 或三层动态凭证。
-4. **约定优于配置与解耦**：
-   - 常用 `agent_templates` 与 `mcp_upstreams` 默认规则维护在 `internal/defaults/defaults.go`，保持 `worker.yaml` 仅 3 行必填、无 `profile` 字段、`projects.yaml` 可选。
+4. **约定优于配置、通用协作与解耦**：
+   - 面向写代码、深度调研、写报告、审校、数据处理、跨机运维、网页/桌面操作等通用多智能体协作（兼容 Git 仓库与普通非 Git 文件夹）。
+   - 常用 `agent_templates`、`mcp_upstreams` 与默认规则维护在 `internal/defaults/defaults.go`，保持 `worker.yaml` 仅 3 行必填、无 `profile` 字段、`projects.yaml` 可选；实测 `/usr/bin/zcode` 为 Electron 桌面程序，`zcode-cli` 默认命令必须用 `z-cli acp`，严禁默认调用裸 `zcode`。
    - 严禁在代码或配置中耦合 Hindsight 等外部记忆系统。
-   - `~/.dist-agent/runs/archive/` 必须执行自动清理（最多保留 30 条且不超过 7 天），严禁永久堆积。
+   - `~/.dist-agent/runs/archive/` 与 `~/.dist-agent/workflows/archive/` 必须执行自动清理（最多保留 30 条且不超过 7 天），严禁永久堆积。
 5. **DSH 插件边界（`plugins/dsh-dist-agent`）**：
-   - 保持极薄胶水层，核心状态机与调度全部留在 Go 二进制中。
-   - **不要**为主控统筹会话新建或 fork DSH Agent Preset；仅保留 `dist-cua-igniter` 精简预设（`order: 99`）配 `@deepseek-ai/dsh-tool-subagent`（`provider: spawn`, `toolName: cua_ignite`）。
+   - 保持极薄胶水层与轻量侧边栏（顶部默认模型预设下拉 + `当前` / `总览` / `设置` 三 Tab；`设置` 只做模型优先、全下拉免手敲的热配置——排班预设、模型载体路由、角色装备与隔离、基础运行项，不做重型四层原始 YAML 编辑台），核心状态机与调度全部留在 Go 二进制中。
+   - **不要**为主控统筹会话新建或 fork DSH Agent Preset；仅保留 `dist-cua-igniter` 精简预设（`order: 99`，5 步选模点火后立刻退出）配 `@deepseek-ai/dsh-tool-subagent`（`provider: spawn`, `toolName: cua_ignite`）。
 6. **命名规范**：
    - 主控模式统一称 `control`（不再使用 `hub`），示例与项目标识统一使用 `kebab-case`（如 `start-a`、`demo-b`）。
    - 默认使用中文回复与中文文档注释（代码标识符使用英文）。

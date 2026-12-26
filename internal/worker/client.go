@@ -218,6 +218,7 @@ func (w *Worker) runSession(ctx context.Context, conn *websocket.Conn, events <-
 	}
 	w.setConnected(true)
 	defer w.setConnected(false)
+	w.StartCapabilityProbe(session)
 	var writers sync.WaitGroup
 	writers.Go(func() {
 		defer cancel()
@@ -378,11 +379,32 @@ func (w *Worker) HandleCommand(ctx context.Context, kind string, raw json.RawMes
 			return nil, e
 		}
 		if kind == "task.cancel" {
-			return nil, w.Cancel(q.DispatchID)
+			return w.Cancel(q.DispatchID)
 		}
 		w.dispatchMu.Lock()
 		defer w.dispatchMu.Unlock()
 		return nil, w.Store.Ack(q.DispatchID)
+	case "task.extend":
+		var q protocol.ExtendRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.Extend(ctx, q)
+	case "entry.probe":
+		var q protocol.EntryProbeRequest
+		if e := json.Unmarshal(raw, &q); e != nil {
+			return nil, e
+		}
+		return w.ProbeEntry(ctx, q)
+	case "capabilities.probe":
+		harnesses := w.ProbeAllHarnesses(ctx)
+		return map[string]any{"harnesses": harnesses}, nil
+	case "entries.reload":
+		entries, agents, e := w.ReloadEntries()
+		if e != nil {
+			return nil, e
+		}
+		return map[string]any{"ok": true, "entries": entries, "agents": agents}, nil
 	case "mcp.set_readonly":
 		var q struct {
 			ProjectID string `json:"project_id"`

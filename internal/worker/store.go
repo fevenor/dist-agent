@@ -16,21 +16,29 @@ import (
 
 // Run 是执行端的恢复事实；执行进程负责后台任务的最终落盘。
 type Run struct {
-	InvalidSentinel bool                   `json:"invalid_sentinel,omitempty"`
-	RuntimeEnv      []string               `json:"runtime_env,omitempty"`
-	Request         protocol.TaskDispatch  `json:"request"`
-	Prompt          string                 `json:"prompt,omitempty"`
-	Template        defaults.AgentTemplate `json:"template,omitempty"`
-	ProjectDir      string                 `json:"project_dir"`
-	PreTreeHash     string                 `json:"pre_tree_hash,omitempty"` // 本派单启动瞬间的工作树快照，用于计算单次派单的增量改动。
-	PreHead         string                 `json:"pre_head,omitempty"`
-	PreEmpty        bool                   `json:"pre_empty,omitempty"`
-	CreatedAt       time.Time              `json:"created_at"`
-	UpdatedAt       time.Time              `json:"updated_at"`
-	RunnerPID       int                    `json:"runner_pid,omitempty"`
-	ProcessPID      int                    `json:"process_pid,omitempty"`
-	Stage           string                 `json:"stage"`
-	Event           protocol.TaskEvent     `json:"event"`
+	InvalidSentinel   bool                               `json:"invalid_sentinel,omitempty"`
+	RuntimeEnv        []string                           `json:"runtime_env,omitempty"`
+	RuntimeMCPServers []acpMCPServerSpec                 `json:"runtime_mcp_servers,omitempty"` // 按需挂载的会话级重型 MCP（仅本次任务有效）。
+	Request           protocol.TaskDispatch              `json:"request"`
+	Prompt            string                             `json:"prompt,omitempty"`
+	Template          defaults.AgentTemplate             `json:"template,omitempty"`
+	ProjectDir        string                             `json:"project_dir"`
+	PreTreeHash       string                             `json:"pre_tree_hash,omitempty"`    // 本派单启动瞬间的工作树快照或目录指纹，用于计算单次派单的增量改动。
+	PreFileDigests    map[string]string                  `json:"pre_file_digests,omitempty"` // 非 Git 目录启动前各文件 SHA-256，用于计算本轮增量改动。
+	PreHead           string                             `json:"pre_head,omitempty"`
+	PreEmpty          bool                               `json:"pre_empty,omitempty"`
+	CreatedAt        time.Time                          `json:"created_at"`
+	UpdatedAt        time.Time                          `json:"updated_at"`
+	StartedAt        time.Time                          `json:"started_at,omitempty"`
+	DeadlineAt       time.Time                          `json:"deadline_at,omitempty"`
+	DeadlineRevision int                                `json:"deadline_revision,omitempty"`
+	LastProgressAt   time.Time                          `json:"last_progress_at,omitempty"`
+	TimeoutSource    string                             `json:"timeout_source,omitempty"`
+	AppliedOps       map[string]protocol.ExtendResponse `json:"applied_ops,omitempty"`
+	RunnerPID        int                                `json:"runner_pid,omitempty"`
+	ProcessPID       int                                `json:"process_pid,omitempty"`
+	Stage            string                             `json:"stage"`
+	Event            protocol.TaskEvent                 `json:"event"`
 }
 type Store struct{ Home string }
 

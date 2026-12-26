@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"dist-agent/internal/protocol"
+	"dist-agent/internal/tray"
 )
 
 type UpgradeRequest struct {
@@ -21,31 +21,26 @@ type UpgradeRequest struct {
 }
 
 func (w *Worker) Upgrade(ctx context.Context, q UpgradeRequest) error {
-	return w.upgrade(ctx, q, 10*time.Minute)
+	return w.upgrade(ctx, q)
 }
-func (w *Worker) upgrade(ctx context.Context, q UpgradeRequest, drainTimeout time.Duration) error {
+func (w *Worker) upgrade(ctx context.Context, q UpgradeRequest) error {
 	if q.Version == "" || q.SHA256 == "" {
 		return errors.New("升级缺少 version 或 sha256")
 	}
-	// 与派单的“检查排水状态 → 落盘”互斥，防止漏等已接受的任务。
-	w.dispatchMu.Lock()
+	// 纯并发防重入标志，避免同一时刻并发执行两次升级。
 	w.mu.Lock()
-	if w.draining {
-		w.dispatchMu.Unlock()
+	if w.upgrading {
 		w.mu.Unlock()
 		return errors.New("已有升级进行中")
 	}
-	w.draining = true
+	w.upgrading = true
 	w.mu.Unlock()
-	w.dispatchMu.Unlock()
-	w.send("host.hello", w.Hello())
 	success := false
 	defer func() {
 		if !success {
 			w.mu.Lock()
-			w.draining = false
+			w.upgrading = false
 			w.mu.Unlock()
-			w.send("host.hello", w.Hello())
 		}
 	}()
 	b, e := w.download(ctx, q.DownloadURL, 256<<20)
@@ -55,13 +50,21 @@ func (w *Worker) upgrade(ctx context.Context, q UpgradeRequest, drainTimeout tim
 	if strings.TrimPrefix(digest(b), "sha256:") != strings.TrimPrefix(q.SHA256, "sha256:") {
 		return errors.New("升级包 SHA-256 不匹配")
 	}
-	exe, e := os.Executable()
-	if e != nil {
-		return e
-	}
-	exe, e = filepath.EvalSymlinks(exe)
-	if e != nil {
-		return e
+	var exe string
+	if w.executable != nil {
+		exe, e = w.executable()
+		if e != nil {
+			return e
+		}
+	} else {
+		exe, e = os.Executable()
+		if e != nil {
+			return e
+		}
+		exe, e = filepath.EvalSymlinks(exe)
+		if e != nil {
+			return e
+		}
 	}
 	if e = AtomicWrite(exe+".new", b, 0755); e != nil {
 		return e
@@ -76,11 +79,6 @@ func (w *Worker) upgrade(ctx context.Context, q UpgradeRequest, drainTimeout tim
 	if !strings.Contains(string(out), "version="+q.Version+" ") || !strings.Contains(string(out), "protocol_version=1") {
 		return errors.New("升级包版本或协议不符")
 	}
-	if err := w.waitBackground(ctx, drainTimeout); err != nil {
-		return err
-	}
-	// 主动回传排水结果，不依赖重启前最后一次 Watch 轮询。
-	w.send("host.hello", w.Hello())
 	resigned, e := replaceExecutable(ctx, exe, runtime.GOOS)
 	if e != nil {
 		return e
@@ -96,32 +94,6 @@ func (w *Worker) upgrade(ctx context.Context, q UpgradeRequest, drainTimeout tim
 		}
 	}()
 	return nil
-}
-
-func (w *Worker) waitBackground(ctx context.Context, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	for {
-		runs, err := w.Store.Active()
-		if err != nil {
-			return err
-		}
-		pending := 0
-		for _, r := range runs {
-			if r.Request.Mode == "background" && !protocol.IsTerminal(r.Event.Event) {
-				pending++
-			}
-		}
-		if pending == 0 {
-			return ctx.Err()
-		}
-		if !waitContext(ctx, time.Second) {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return fmt.Errorf("升级排水超时，仍有 %d 个后台任务未结束，已中止升级", pending)
-			}
-			return ctx.Err()
-		}
-	}
 }
 
 func (w *Worker) recordInstalledHashes(exe, releaseSHA string, resigned bool) {
@@ -178,6 +150,7 @@ func replaceExecutable(ctx context.Context, exe, goos string) (bool, error) {
 			if e := os.Rename(exe+".new", exe); e != nil {
 				return false, e
 			}
+			_, _ = tray.EnsureDarwinAppIcon(exe)
 			if e := signDarwinBundle(ctx, app); e != nil {
 				if err := AtomicWrite(exe, prev, 0755); err != nil {
 					return false, errors.Join(e, fmt.Errorf("恢复原程序失败: %w", err))

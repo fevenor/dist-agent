@@ -5,79 +5,36 @@
 
 ## [Unreleased]
 
-### 跨项目协作与执行核验
-- 普通开发工作区可按项目 ID 或工作机相对目录直接查阅代码及 Git 信息。关联面板可浏览嵌套和空目录、收藏项目并撤销对话写授权。刷新时重读项目配置并保留发现项。
-- 支持用户在对话中明确授权向其他开发项目单独派发后台写任务，限定来源会话、目标主机和目录。保留长期只读策略与独立、走查隔离。
-- 后台写任务默认核对 Git 全量与本轮增量，失败、超时也收集证据。新增可选 `evidence_error` 报告核验缺口，普通非 Git 任务保留执行结果。
-- 自动流程预检限定主工作机，按角色结果继承定格并要求取证。修复非法测试统计误判通过、人工确认和断联漏通知、等待输入时误结案。
-- 续接继承基准、候选树与取证要求并检查并发。通过可选 `resume_from` 标明等待输入的旧单，工作机受理续单后收尾旧单。
-- 插件适配 DSH 0.2.3-alpha.2 和 0.2.3-alpha.4。补齐 Intel Mac 和 Linux amd64 桌面构建，`make test` 限定 `cmd` 和 `internal`。
+## [v1.4] - 2026-12-27
 
-### 角色与协作流程
-- 支持可选 `agents.yaml` 与 `workflows.yaml`。按工作机、harness 及模型能力选择执行入口，逐单记录模型、推理强度、Skills、MCP 和隔离配置，续接时核对原始快照。
-- Go 调度器支持自动交接、定格、独立审查、统筹决策、用户确认及集中返工。区分进程状态和业务结论，遇到测试统计冲突、范围越界或证据不足时暂停。
-- 新增原生目录、按行读取与文本搜索，后台任务按需加载只读参考工具。DSH 默认按需挂载项目 MCP。
-- 代码 MCP 延迟启动，默认最多保留两个上游，Serena 和 Desktop Commander 默认空闲三分钟后回收。周期性工作机快照省去归档读取，状态接口支持摘要与单笔详情。
-- DSH 当前页增加编队、时间线、发起要求、执行回报和证据查看。面板可管理临时参考和确认流程阶段，设置页展示个人执行配置。
-- 修复未配置可选项目字段时 DSH 拒收角色目录、面板刷新后重复显示只读参考，以及执行时序缺失起止时间的问题。
+### 架构与文档重构
+- **面向通用多智能体协作重写权威文档**：以第一性原理重写 `docs/workflow.md`、`docs/implementation.md`、`docs/detailed-design.md` 与 `docs/跨主机多智能体协作部署与调用图.html`（及 `AGENTS.md` / `README.md`），覆盖写代码、深度调研、写报告、审校、数据处理、跨机运维与网页/桌面操作，兼容 Git 仓库与普通非 Git 文件夹。
+- **正交配置与双层执行模型**：`agents.yaml` 收敛为「家族级 `model_routing` 配对 + 岗位精确到具体 `model` 与思考档位的 `presets` + `heavy_mcps` + `roles`（支持 `standard` / `independent_ro` / `zero_spoiler`）」；工作流模板与预设彻底解耦，由主控按 `active_preset < verbal_overrides < node_overrides` 三级叠加合成 `ExecutionPlan` 并支持 `L1 → L2/L3` 动态升级、冒烟初检、多路收齐、2 轮硬熔断与冷接手（`takeover`）。
+- **主控识别能力错配与反画蛇添足原则**：在 `WORKFLOW_PROMPT`、`docs/implementation.md` 与 `docs/detailed-design.md` 明确——区分普通实现小毛病（`auto_fix` 内部消化）与连续理解偏差、架构漂移、过度工程等能力错配（不等满 2 轮，直接交由用户拍板是否中途 `takeover` 换模型）；独立审查兼顾最小必要、分层红线与界面实机核验。
 
-### 可靠性与侧边栏
-- Control 区分 Pong 和 hello 时间，按连续失败次数与 45 秒期限判定失联。Worker 读超时后主动断开并随机退避重连。
-- Worker 隔离损坏的任务记录。异常 `.done` 连续 3 次解析失败或编号不匹配时报告工具错误并保留原文件。补齐上游网关与连接超时分类。
-- 后台任务取消或超时先请求正常退出。桌面 Hook 追加日志，`output.log` 达到 64 MiB 时保留一份轮转备份，增量读取支持跨文件续行。
-- 升级期间双方拒绝新单。校验通过后等待后台任务，最多 10 分钟。Unix 独立程序保留 `.prev`，macOS 应用包重签失败时回滚。CLI 与 DSH 升级请求支持长时间排水。
-- 按主机、实例与项目内容跳过重复配置，Worker 跳过无变化的策略写入，Control 复用日志 HTTP 客户端。
-- DSH 当前页合并子会话派单，总览按工作区、主会话、子会话和任务展示，在途分支默认展开。优化会话短编号、流程步骤、错误翻译、摘要预览及底部留白。
+### ACP 统一驱动、跨主机路由与预览单一真相源
+- **默认 Harness 统一走 ACP stdio（`internal/worker/acp.go`）**：DSH、Antigravity、`z-cli`（严格区分 `/usr/bin/zcode` 桌面程序与 `z-cli acp` CLI）及 CodeBuddy 均经 ACP 运行并自动探测真实模型与思考档位；Codex 保留专用驱动与 `app-server model/list` 探测。
+- **非交互权限治理与动态模式协商**：`session/request_permission` 通过 `toolCallId` 元数据关联（兼容 CodeBuddy 等省略 `kind`/`title` 的工具）即时应答——只读放行安全白名单，高危命令拦截，放行仅回 `allow_once`（仅提供 `allow_always` 一律 `cancelled`），非白名单优先 `reject_once`（累计超过 3 次才 `needs_input`）；`resolveACPMode` 按 `session/new` 返回的真实选项动态协商只读/可写模式。
+- **工作机入口降噪**：支持 `worker.yaml` 的 `disabled_harnesses`；`buildInitialHarnessesWithKeys` 跳过本机未安装的内置默认 CLI 模板（仅保留已安装入口与显式覆盖但缺失的入口），消除纯桌面机/走查机上的「未就绪」噪声。
+- **跨主机阶段路由与 `POST /local/workflow/preview`**：`planner.go` 区分显式钉死主机与默认回退主机，桌面阶段（`surface == "desktop"`）自动跨在线主机匹配可用桌面机（如项目在 `worker` 时自动落到 `macos`），CLI 阶段在默认主机缺失时按在线能力池匹配；新增只读无副作用 `POST /local/workflow/preview`，`GET /local/state?view=panel` 附带可选字段 `workflow_previews` 与 `recent_workflows`（≤30 条且 ≤7 天、裁剪提示词；保持 `ProtocolVersion = 1`、`Version = "dev"`）。
+- **四类时钟与配置热加载**：支持 `started_at`/`deadline_at`/`deadline_revision`/`last_progress_at`/`timeout_source`、幂等 `task.extend`、`no_progress_min` 单次提醒、严格 YAML 校验与 `POST /local/config/{preview,save}`（`409` / `422` / 原子写入）。
 
-### 新增
-- AgentTemplate 增加可选 runtime 家族声明；自定义入口按声明、内置名或可执行文件基名继承只读、隔离及 stdin 策略，支持 cmd: [] 屏蔽入口；Codex 隔离配置保留并展开 model_catalog_json 路径。
-- DSH Host 支持热读取本机 orchestrator.local.md 统筹补充，正文限制 16 KiB 并安全截断 UTF-8；个性化内容留在运行目录，仓库仅提供通用插槽。
-- **主控本地免鉴权代码 MCP 代理**：`control`（`127.0.0.1:7701`）新增 `ALL /local/mcp/code/{project_id}` 透明反代，消除各本地客户端 Token 与 IP 漂移问题；主控锚点统一指向本机回环代理并生成 Antigravity 插件目录（`.agents/plugins/dist-agent-remote/`）、Codex 配置（`.codex/config.toml`）与通用 `.mcp.json`。
-- **跨机工作区接入与只读映射**：DSH 接管 `directoryFlow` 槽位实现左栏「本地目录 ｜ 跨机工作区」双 Tab 选择器；`control` 新增 `fs.browse`、`project.meta_pull`、`/local/browse`、`/local/workspace/attach|refresh|clean-tmp`，Host 联动 `ctx.workspaceRegistry` 与 `ctx.mcpManager` 动态注册并按会话 `cwd` 限制可见项目 MCP。
-- **集中只读锚点与可写 `tmp/`**：引入 `~/.dist-agent/anchor-shared/` 集中只读底座与软链接挂载，保留本机项目独有 Skill 扩展位与 `AGENTS.local.md` 远端能力索引；映射目录仅 `tmp/`（`0700`）可写，并按 3 条确定性规则（无并发任务全清、并行按 `tmp/<workflow_id>/` 精准清、孤儿超 24h 自动清）自动清理。
-- **受控规划 CLI 白名单（`dist_openspec`）**：当工作机项目目录包含 `openspec/` 时，`/mcp/code/{project_id}` 注入固定参数数组 `dist_openspec` 工具（绝不经过 shell），区分只读查询与受只读门控拦截的写命令 `new change`，支持主控直接担任 OpenSpec 方案设计者。
-- **`worker` 零污染运行时加载与 Cron 差异定时同步**：同步包仅解包到 `~/.dist-agent/synced/<bundle>/`，后台拉起 Agent 时按次组装隔离环境（`dsh --patch` / 隔离 `CODEX_HOME` / `agy --settings`）并对支持的入口在 `new_clean` 与 `walkthrough` 任务中屏蔽外部全局 Hook；`control` 支持纯标准库 5 段 Cron（默认 `"0 9,21 * * *"`），仅存在哈希差异时触发同步。
-- **轻量流程分级与主机二进制指纹**：新增 `~/.dist-agent/workflows/` 轻量 `L1/L2/L3` 流程台账与 `dist_workflow` 工具（支持多轮动态调级）；`host.hello` 补充可选 `binary_hash` 与 `build_time`，`/local/state` 暴露 `release` 各平台就绪状态。
-- **DSH 侧边栏三 Tab 界面**：基于 `--dsw-alias-*` 主题 Token 重绘为 `当前`（聚焦当前会话，新会话自动回退所属工作区）/ `总览`（`工作区 → 会话 → 任务` 树、主机与升级、资产）/ `设置`；渲染拆分为纯展示层 `views.js` 与接线层 `client.js`，范围切换收口为主 Tab。任务卡显示派单标题、会话复用标签（新建 / 续接 #短哈希 / 独立 #短哈希）与关联流程，「总览」角标只反映告警（失联 > 可升级 > 运行中），资产弹窗支持按 Tab 直达，「添加主机」向导提供各平台安装包下载入口与安装命令只读预览。
-- **非跨机工作区严格隔离**：跨机协作提示词与 `orchestrator.local.md` 补充只在已挂载跨机项目（`primary_host` 非空且非 `control-local`）的会话作用域注入；其他会话屏蔽并拦截 `dist_*`、`cua_ignite` 与 `mcp__remote-*`。控制面对 `dist_workflow(init)`、`/local/freeze|verify|commit|diff`、`/local/git-status` 校验已登记的跨机项目，纯本地工作区不再建出游离流程。
-- **任务完成自动回调**：`control` 新增 `GET /local/events` 长轮询事件流（最近 200 条的有界队列；仅实时变更产生事件，`hello` 历史回填不产生，失联重连后仅对已跟踪且回填后状态变化的任务补发；按 `(dispatch_id, state)` 去重；启动同步水位不重放历史）。插件后台监听并经 `agent.followup` 自动唤醒派单会话再 `flush`，统筹提示词与内置技能区分 2 分钟内的短任务（`dist_wait`）与长任务（派单后收尾、等待回调），不再用相同参数循环 `dist_wait`。
-- **`dist_git_status` 只读工具**：Worker 新增 `git.status` 命令，`control` 新增 `POST /local/git-status`，返回远端项目 `HEAD`、分支、脏文件、未跟踪文件与最近提交（不刷新索引），替代为查询 Git 状态而派发的一次性代理。
-- 派单支持可选 `title`；流程台账新增 `session_ids` 记录跨会话接力（`reclassify` 可更新流程标题），`advance` 到进行中/待确认阶段时直接设为 `current_stage`。
+### 轻量三 Tab 侧边栏与大减法收口
+- **极薄三 Tab（`当前` / `总览` / `设置`）**：顶部常驻默认模型预设下拉（独占一行、弹性全宽、单行省略）；删除前端约 270 行重复解析逻辑与主观猜测的 `modelTier`（`顶配档` / `快速档`）标签及说明；统一 `formatModelLabel` 去除 URL 转义、`/` 前缀与 `: ` 套餐前缀（如 `GLM-5.4`）并按规范大小写去重。
+- **`当前` Tab**：移除混淆视听的 `L1/L2/L3` 模板切换 Tab；有活跃流程时直显 `WorkflowCard` + `WorkflowDecision`（内嵌按「主机 · 工具」分组的联动模型/思考档位下拉、两步确认关闭流程、24 小时时序窗口），无活跃流程时显示紧凑状态条（「当前会话未启用工作流」+「查看默认阵容」跳转 `设置`）；历史工作流严格按当前 scope 隔离（`session` 范围仅展示本会话流程），不再使用「归档」术语。
+- **`总览` Tab**：合并工作流与任务树为单一 4 层树——`工作区`（仅存在活跃工作流或非终态任务时默认展开，闲置默认折叠并支持「展开全部 / 折叠全部」）→ `主会话`（接入 DSH `sessionTitle` 与 `sessionProjectionCache` 读取真实标题）→ `工作流`（含无任务工作流）/ `直接派单` → `子代理与任务`；主机卡以紧凑折叠行展示探测模型池（优先路由匹配家族型号），合并剩余未就绪项；修复半屏（~514px）下标题折成 3 行的问题。
+- **`设置` Tab**：窄栏友好的双行岗位卡片（`<optgroup>` 分组选具体模型 + 联动思考档位，`覆盖工具` 默认收起；缓存模式切换草稿，在 `按 5 类岗位混编` 与 `全局主力` 间来回切换不丢配置），预设卡底部防抖调用 `POST /local/workflow/preview` 实时预览；三列家族级 `model_routing` 表；默认折叠的角色装备卡片（只读开关 / 隔离单选卡片 / 下拉多选）；基础运行与维护项；侧边栏底部统一预留 `96px` 避开宿主悬浮条。
 
-### 修复
-- Worker 上报进程生命周期 instance_id，使同版本快速重启仍能触发项目 MCP 重连；派单 accepted 立即进入 running，旧回执不覆盖更新的执行事实。
-- 新增单共享广播通道驱动的 /local/wait 与 dist_wait（默认 120 秒、最多 150 秒），超时尽力附加 4 KiB 日志；模型查询支持精确 dispatch_id 并移除原始长提示词，终态视图按 30 条/7 天裁剪。
-- CUA 回收工具支持确认最终回复后的 completed，桌面 Hook 摘要统一受 16 KiB 限制；缺失可选日志与走查同步包提供明确提示，代理对象/数组 summary 可兼容解析。
-- MCP 空闲回收保留 HTTP 会话，原会话在上游退出后按需重建，初始化预算延长至 90 秒；失败进程及时清理，SSE 随会话删除、淘汰或网关关闭结束。
-- DSH Host 根据主机重连和构建指纹变化刷新已注册代码 MCP；Control CUA 客户端仅对既有会话的明确 HTTP 404 自动重新初始化并重试一次。
-- 完善 11 个 dist_* 工具的字段说明、枚举及必填约束；dist_status 仅返回运行摘要，dist_logs 默认读取尾部 32 KiB，Control 日志默认取最新尾部 1 MiB，并返回截断与总字节信息。
-- 扩展 OpenSpec 只读参数白名单及 new change 的 --schema/--json，保持路径校验和审查只读门控；后台任务摘要限制为 UTF-8 安全的 16 KiB，完整输出保留在日志中。
-- 统筹提示与 Skill 明确简单只读查询优先使用代码 MCP，按状态和尾部日志判断后台进展，避免用 wait_agent 充当 sleep 循环或过早取消任务。
-- 修复 DSH resume 选项拆开 `--session-id` 与参数值的问题；同步规则改为原文提示词前缀，避免 persona 严格模板插值。
-- 远端挂载项目标识限制为 25 字符及 MCP 安全字符；Host 隔离单项目 MCP 注册失败，并对未映射本地会话屏蔽远端代码工具。
-- 发布包指纹按大小/修改时间缓存并流式计算；全量升级跳过 `control-local`，显式选择返回可读提示。
-- 锚点采用实际 `local_api` 并规范化共享底座软链接路径；刷新局部失败增加聚合错误；Worker 上线或重连补齐仅在主控登记的项目。
-- 补齐可执行文件修改时间对应的 `build_time`，修正主控配置示例注释归属。
-- DSH 插件补齐 `dist_verify`、`dist_logs`、`dist_diff`、`dist_workflow` 工具并过滤 `dist_status` 空参数。
-- 修复 `allowed_write_paths` 为空时误报全量越界、域名/mDNS 连接时同步与升级下载被拦截、`Dispatch` 失败残留幽灵 `unknown` 任务、Windows 升级 `.old` 残留卡死、后台 CLI 模板参数顺序与非交互审批策略缺陷，以及日志增量解析。
-- 越界判定按单次派单增量计算：Worker 在派单启动时记录工作树快照 `pre_tree_hash`，结束时上报 `task_changed_files` / `task_changed_files_known`，`control` 优先据此判定 `out_of_scope_files`（旧版 Worker 回退全量 `changed_files`），消除开工前未跟踪文件与前序轮次合法改动被误报为越界。
-- 修复流程 `current_stage` 被遗留的 `waiting_user` 阶段掩盖的问题：进行中阶段优先于待确认阶段。
-- 修复跨会话接力推进流程时「当前」视图匹配不到流程的问题（`wf.session_id` 停留在首建会话）。
-- Worker 项目目录不存在时返回「主机 X 不存在项目目录 ~/projects/...」的可读错误，不再暴露底层 `lstat` 报错；任务末尾 JSON 约定改为至少包含 `event` 与 `summary`，允许携带 `verdict` 等任务自定义字段。
-- 修复侧边栏 `client.js` 残留已删除的 Scope 切换状态导致的运行时 `ReferenceError`，并补齐 `current_session` 新增字段的插件测试断言。
-- 修复移除项目下拉后「当前会话」范围下工作区上下文条（审查只读开关、待验定格条、清空 `tmp/`、资产入口）随会话产生派单而消失的问题；总览会话短标识不再因固定的 `session-` 前缀而全部相同。
+### 拆除过度防御、可靠性与跨端修复
+- **简化跨项目与未登记目录访问**：移除侧边栏「关联项目」菜单与 `index.js` 中基于中文正则猜写授权的 `writeTargets` / `authorizeTarget`；后端 `dispatchLocked` 支持未登记运维目录（传入 `project_id` + 合法 `project_rel_path`）直接派单与只读查阅，保留路径安全与 `projects.yaml` 显式长期只读策略。
+- **简化升级与修复 macOS 图标**：Worker 升级将 `draining` 替换为纯并发防重入 `upgrading`，移除阻塞的 `waitBackground` 等待与「等待任务结束后升级」徽标；新增纯 Go 图标嵌入与 `EnsureDarwinAppIcon` 修复 macOS `.app` 缺失图标，明确发布 `darwin-*` 前先在 app 包副本内预签名以对齐 `binary_hash`；完善 `control` 托管自恢复（`--managed-by` / `POST /local/shutdown`）与 DSH `0.3.0-rc.3` 兼容。
+- **双层 CUA 5 步选模点火**：更新 `presets/dist-cua-igniter.patch.yml`（`order: 99`）与 `src/cua.js`，确保外层小模型严格按目标模型与思考档位切换后退出，找不到如实报错。
+- **四端部署与实机验证**：`control-local`（`bb661986`）、`worker`（`a86c33fa`）、`macos`（预签名 `86124758`）与 `win-pc`（`windows-amd64` 托盘版 `b313123f`，未触发 CUA）四机均在线、零可升级、`/local/catalog` 零错误；`control-local` / `macos` / `win-pc` 均已消除未安装内置 CLI 噪声。CodeBuddy 只读 ACP 权限治理实机跑通（`completed` + `verdict=pass`）；内置浏览器完成 436px / 514px / 971px 三尺寸验收。
 
-- **自动回调消除已消费任务的冗余唤醒与连环唤醒**：`dist_wait` 返回、`dist_status` 读到终态、`dist_cancel` 取消成功均登记消费确认，对应事件不再唤醒；事件按会话缓冲、300 毫秒去抖，并在该会话有在途 `dist_wait` 或 agent 仍在运行时等待本轮结束后再判定；同一会话多条未消费事件合并为一条批量通知，只唤醒一次。
-- `dist_wait` 在任务仍运行时于返回中附带停手 `hint`，并把 `timeout_sec` 说明改为引导长耗时任务直接结束本轮、等待自动回调，避免相同参数循环调用触发宿主防死循环提醒。
-- 统筹提示词与内置技能补充三条纪律：检索样本须先 `list_dir(".")` 且 `find_file` 显式传 `skip_ignored_files: false`（含 Git 忽略目录），不得臆断文件不在工作机或向用户索要；沙箱禁端口时派单运行只读离线脚本获取结构化输出，不要求用户抄录界面信息；严禁经 `dist_dispatch` + `dist_logs` 以 `git archive | base64` 向主控搬运业务源码或在主控搭建运行副本。
-- 修复 `429 Too Many Requests` 被归为 `business_or_test_failed`：补充 `too many requests` 与 `使用上限`，`429` 在与限流或 HTTP 语义词共现时归为 `quota_exceeded`（避免行号、提交哈希或断言数值中的 `429` 误判）。
-- 修复 `dsh` 家族派单全部失败（`unknown option '--patch'`）：运行期 `--patch` 是 `dsh` 外层启动器的选项，必须插在第一个应用参数之前；此前被插到 `--json` 之后，启动器已开始透传、内层应用拒绝。新增 `dshLauncherOptions` 按启动器规则插入（位于模板级 `--patch` 之后、`--json` / `--permission-mode` / `--session-id` / `-` 之前），`codex` / `agy` 等入口保持原插入位置；同时更正了一条把错误位置写成期望值的旧断言。
 ### 已知限制
-- 当前 Antigravity CLI 的 `--settings` 拒绝 `hooks`、MCP 和自定义配置根；`agy` 使用 JSONL stdin 与 `conversation_id`，普通任务可加载规则前缀与有效权限设置，无法保证隔离或注入同步 MCP/Skills 的请求明确报错。此项需要支持相应能力的 CLI 后才能完成全量运行时验收。
-- DSH headless 需在目标机具备可用的模型路由与凭据；参数、stdin 和 JSONL 结构可独立验证，缺少凭据不会被视为任务成功。
-- 集成测试在固定端口被已有服务占用时自动使用独立 Linux 网络命名空间，不停止宿主服务。
-- 任务完成自动回调依赖 DSH Web profile 提供的 `sessionController`；其他运行环境只记录一次告警、不唤醒会话。事件仅在 control 内存中保留最近 200 条，control 重启后序号从头开始（插件启动与重启后均先同步水位，不重放历史）。
-- 同一工作树上并行派单时，增量越界判定按时间窗口归属，无法区分并发任务各自的改动；插件侧 HTTP 超时须大于 `/local/events` 的 25 秒长轮询。
+- 当前 Antigravity CLI 的 `--settings` 拒绝 `hooks`、MCP 和自定义配置根；无法保证隔离或注入同步 MCP/Skills 的请求会明确报错。
+- 任务完成自动回调依赖 DSH Web profile 提供的 `sessionController`；事件仅在 control 内存中保留最近 200 条。
+- 同一工作树并行派单时，增量越界判定按时间窗口归属，无法区分并发任务各自改动；`darwin-arm64` 发布包为未签名构建且无对应主机实机验证；CodeBuddy 在 `end_turn` 后不随 stdin EOF 退出，驱动按 3 秒清理宽限后终止进程树并记录 `cleanup_warning` 兜底。
 
 ---
 

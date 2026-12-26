@@ -26,20 +26,36 @@ type Project struct {
 	PrimaryHost string               `yaml:"primary_host" json:"primary_host"`
 	MCPBackend  string               `yaml:"mcp_backend" json:"mcp_backend"`
 }
+// CUAOperatorConfig 定义外层 CUA 点火助手使用的固定视觉模型与最大步数。
+type CUAOperatorConfig struct {
+	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	MaxSteps int    `yaml:"max_steps,omitempty" json:"max_steps,omitempty"`
+}
+
+// DesktopAppSpec 描述受控桌面应用（surface=desktop）的展示名与可选静态模型清单。
+type DesktopAppSpec struct {
+	DisplayName string                     `yaml:"display_name,omitempty" json:"display_name,omitempty"`
+	Models      []protocol.ModelCapability `yaml:"models,omitempty" json:"models,omitempty"`
+}
+
 type ControlConfig struct {
+	NoProgressMin int `yaml:"no_progress_min,omitempty" json:"no_progress_min,omitempty"`
 	// 空串表示关闭，序列化时不得省略为默认值。
-	SyncCron           string          `yaml:"sync_cron"`
-	ProjectsRoot       string          `yaml:"projects_root"`
-	ControlListen      string          `yaml:"control_listen"`
-	LocalAPI           string          `yaml:"local_api"`
-	AuthToken          string          `yaml:"auth_token"`
-	DefaultPrimaryHost string          `yaml:"default_primary_host"`
-	DefaultMCPBackend  string          `yaml:"default_mcp_backend"`
-	Hosts              map[string]Host `yaml:"hosts"`
+	SyncCron           string             `yaml:"sync_cron"`
+	ProjectsRoot       string             `yaml:"projects_root"`
+	ControlListen      string             `yaml:"control_listen"`
+	LocalAPI           string             `yaml:"local_api"`
+	AuthToken          string             `yaml:"auth_token"`
+	DefaultPrimaryHost string             `yaml:"default_primary_host"`
+	DefaultMCPBackend  string             `yaml:"default_mcp_backend"`
+	CUAOperator        *CUAOperatorConfig `yaml:"cua_operator,omitempty" json:"cua_operator,omitempty"`
+	Hosts              map[string]Host    `yaml:"hosts"`
 }
 type Overrides struct {
-	AgentTemplates map[string]AgentTemplate `yaml:"agent_templates"`
-	MCPUpstreams   map[string]MCPUpstream   `yaml:"mcp_upstreams"`
+	AgentTemplates map[string]AgentTemplate  `yaml:"agent_templates"`
+	MCPUpstreams   map[string]MCPUpstream    `yaml:"mcp_upstreams"`
+	DesktopApps    map[string]DesktopAppSpec `yaml:"desktop_apps,omitempty"`
 }
 type WorkerConfig struct {
 	MaxCodeProcesses int       `yaml:"max_code_processes"`
@@ -49,8 +65,9 @@ type WorkerConfig struct {
 	HTTPListen       string    `yaml:"http_listen"`
 	MCPBaseURL       string    `yaml:"mcp_base_url"`
 	ProjectsRoot     string    `yaml:"projects_root"`
-	CUAEnabled       *bool     `yaml:"cua_enabled"`
-	Overrides        Overrides `yaml:"overrides"`
+	CUAEnabled        *bool     `yaml:"cua_enabled"`
+	DisabledHarnesses []string  `yaml:"disabled_harnesses,omitempty" json:"disabled_harnesses,omitempty"`
+	Overrides         Overrides `yaml:"overrides"`
 }
 
 var identifier = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
@@ -70,9 +87,15 @@ func Expand(s string) string {
 	return filepath.Clean(s)
 }
 func LoadControl(path string) (ControlConfig, error) {
-	c := ControlConfig{SyncCron: "0 9,21 * * *", ProjectsRoot: Expand("~/projects"), ControlListen: "0.0.0.0:7700", LocalAPI: "127.0.0.1:7701", DefaultMCPBackend: "serena", Hosts: map[string]Host{}}
+	c := ControlConfig{NoProgressMin: 10, SyncCron: "0 9,21 * * *", ProjectsRoot: Expand("~/projects"), ControlListen: "0.0.0.0:7700", LocalAPI: "127.0.0.1:7701", DefaultMCPBackend: "serena", Hosts: map[string]Host{}}
 	if err := readYAML(path, &c); err != nil {
 		return c, err
+	}
+	if c.NoProgressMin < 0 {
+		return c, errors.New("no_progress_min 不可为负")
+	}
+	if c.CUAOperator != nil && c.CUAOperator.MaxSteps < 0 {
+		return c, errors.New("cua_operator.max_steps 不可为负")
 	}
 	c.ProjectsRoot = Expand(c.ProjectsRoot)
 	if c.AuthToken == "" {

@@ -8,9 +8,9 @@ import (
 	"dist-agent/internal/protocol"
 )
 
-// DSH 通过补丁选择 provider，固定的 custom 入口由模板自行选择模型。
+// DSH 和 ACP 入口通过补丁或会话选项绑定模型，固定的 custom 入口由模板自行选择模型。
 func withModel(t defaults.AgentTemplate, p *protocol.Execution) defaults.AgentTemplate {
-	if p.ModelID == "" {
+	if p.ModelID == "" || isACPTransport("", t) {
 		return t
 	}
 	bind := func(args []string) []string {

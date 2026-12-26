@@ -8,6 +8,28 @@ export function shortHash(hash, len = 8) {
   return clean.slice(0, len);
 }
 
+// 提示文案规范化：压缩空白，用于判断两条提示是否重复。
+export function normalizeMessage(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+// 两条文案相同或互相包含时视为重复；过短的片段不做包含判断，避免误吞有效提示。
+export function sameMessage(a, b) {
+  const x = normalizeMessage(a);
+  const y = normalizeMessage(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const [short, long] = x.length <= y.length ? [x, y] : [y, x];
+  return short.length >= 6 && long.includes(short);
+}
+
+// 阶段对齐提示仅在有内容、且未在流程级或阶段级告警里出现过时展示，避免同一报错重复渲染。
+export function stageHint(stage, shown = []) {
+  const hint = normalizeMessage(stage?.reasoning_note) || normalizeMessage(stage?.alignment_note);
+  if (!hint) return '';
+  return shown.some(msg => sameMessage(hint, msg)) ? '' : hint;
+}
+
 export function formatDuration(startISO, endISO) {
   if (!startISO) return '';
   const start = Date.parse(startISO);
@@ -227,6 +249,9 @@ export function classifyHostVersion(host, controlVersion, controlHash, release) 
   const currentHash = shortHash(host?.binary_hash);
   const targetVer = release?.version || controlVersion || 'dev';
   const targetHash = shortHash(pkg?.binary_hash || (pKey ? '' : controlHash));
+  if (host?.host_id === 'control-local') {
+    return { kind: 'latest', currentVer, currentHash, targetVer: controlVersion || targetVer, targetHash: controlHash || targetHash, pKey, upgradable: false };
+  }
   if (host?.state === 'offline' || host?.state === 'unreachable') {
     return { kind: host.state, currentVer, currentHash, targetVer, targetHash, pKey, upgradable: false };
   }
@@ -331,4 +356,460 @@ export function platformCommandKey(platform) {
 // 经 DSH 宿主鉴权路由直接下载对应平台安装包（由 Host 侧 bindReleaseDownloads 转发）
 export function releaseDownloadUrl(platform) {
   return `/api/dist-agent/releases/${platformRoute(platform)}`;
+}
+
+// 统一预设结构：兼容数组 [{ id, label }] 与对象 { [id]: { label } }。
+export function normalizePresets(raw) {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .filter(item => item && (item.id || item.name))
+      .map(item => ({ id: String(item.id || item.name), label: String(item.label || item.name || item.id) }));
+  }
+  if (typeof raw === 'object') {
+    return Object.entries(raw).map(([id, cfg]) => ({
+      id,
+      label: String(cfg?.label || cfg?.name || id),
+    }));
+  }
+  return [];
+}
+
+// 提取指定主机已上报的 Harness 能力列表（兼容 host.harnesses 与 state.harnesses）。
+export function collectHostHarnesses(state, hostId) {
+  const result = [];
+  const seen = new Set();
+  const push = (item, fallbackHost = '') => {
+    if (!item || typeof item !== 'object') return;
+    const hId = item.host_id || fallbackHost || '';
+    if (hostId && hId && hId !== hostId) return;
+    const name = item.name || item.harness || '';
+    if (!name) return;
+    const key = `${hId}::${name}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push({ ...item, name, host_id: hId });
+  };
+  const host = hostId ? state?.hosts?.[hostId] : null;
+  if (Array.isArray(host?.harnesses)) {
+    for (const item of host.harnesses) push(item, hostId);
+  }
+  const top = state?.harnesses;
+  if (Array.isArray(top)) {
+    for (const item of top) push(item, item?.host_id || '');
+  } else if (top && typeof top === 'object') {
+    for (const [k, v] of Object.entries(top)) {
+      if (Array.isArray(v)) {
+        for (const item of v) push(item, k);
+      } else if (v && typeof v === 'object') {
+        push({ name: v.name || k, ...v }, v.host_id || '');
+      }
+    }
+  }
+  return result;
+}
+
+export function decodeModelId(modelId) {
+  const raw = String(modelId ?? '');
+  if (!raw) return '';
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
+// 展示名优选：同一模型在不同工具下有大小写或冗余差异时，优先保留含大写字母且更短清晰的展示名。
+function pickBetterLabel(current, candidate) {
+  const next = String(candidate ?? '').trim();
+  if (!next) return current;
+  if (!current) return next;
+  const curUpper = /[A-Z]/.test(current);
+  const nextUpper = /[A-Z]/.test(next);
+  if (nextUpper !== curUpper) return nextUpper ? next : current;
+  if (next.length !== current.length) return next.length < current.length ? next : current;
+  return next.localeCompare(current) < 0 ? next : current;
+}
+
+export function formatModelLabel(modelId, label = '') {
+  const decodedId = decodeModelId(modelId).trim();
+  const cleanLabel = decodeModelId(label).trim();
+  const source = cleanLabel && cleanLabel !== decodedId ? cleanLabel : decodedId;
+  if (!source) return '';
+  let name = source;
+  let planTag = '';
+  const slashIdx = source.lastIndexOf('/');
+  if (slashIdx > 0 && slashIdx < source.length - 1) {
+    const prefix = source.slice(0, slashIdx);
+    name = source.slice(slashIdx + 1).trim();
+    planTag = prefix.includes('coding-plan') ? 'coding' : prefix.includes('start-plan') ? 'start' : '';
+  }
+  const colonIdx = name.lastIndexOf(': ');
+  if (colonIdx >= 0 && colonIdx + 2 < name.length) {
+    name = name.slice(colonIdx + 2).trim();
+  }
+  return planTag ? `${name} · ${planTag}` : name;
+}
+
+export function dedupeModels(models = []) {
+  const out = [];
+  const byKey = new Map();
+  const byLabel = new Map();
+  for (const m of models) {
+    if (!m) continue;
+    const mid = typeof m === 'string' ? m : (m.id || m.model || '');
+    if (!mid) continue;
+    const rawLabel = (typeof m === 'object' && (m.label || m.name)) || mid;
+    const cleaned = formatModelLabel(mid, rawLabel) || mid;
+    const key = canonicalModelKey(mid);
+    const labelKey = cleaned.toLowerCase();
+    const hitIdx = byKey.has(key) ? byKey.get(key) : (labelKey && byLabel.has(labelKey) ? byLabel.get(labelKey) : undefined);
+    if (hitIdx !== undefined) {
+      const prev = out[hitIdx];
+      const prevMid = typeof prev === 'string' ? prev : (prev.id || prev.model || '');
+      const prevRaw = (typeof prev === 'object' && (prev.label || prev.name)) || prevMid;
+      const prevCleaned = formatModelLabel(prevMid, prevRaw) || prevMid;
+      const better = pickBetterLabel(prevCleaned, cleaned);
+      if (typeof prev === 'object') {
+        const nextObj = { ...prev };
+        if (better !== prevCleaned) nextObj.label = better;
+        if (typeof m === 'object') {
+          if (!nextObj.reasoning_levels?.length && m.reasoning_levels?.length) nextObj.reasoning_levels = m.reasoning_levels;
+          if (!nextObj.default_reasoning && m.default_reasoning) nextObj.default_reasoning = m.default_reasoning;
+          if (!nextObj.is_default && m.is_default) nextObj.is_default = m.is_default;
+        }
+        out[hitIdx] = nextObj;
+      } else if (better !== prevCleaned) {
+        out[hitIdx] = better;
+      }
+      continue;
+    }
+    const idx = out.length;
+    out.push(m);
+    if (key) byKey.set(key, idx);
+    if (labelKey) byLabel.set(labelKey, idx);
+  }
+  return out;
+}
+
+// 汇总全部在线/可用主机上的模型能力池（按主机+工具+模型与重复展示名去重）。
+export function collectModelPool(state) {
+  const entries = [];
+  const seen = new Set();
+  const addHarness = (harness, fallbackHost = '') => {
+    if (!harness || harness.available === false) return;
+    const hostId = harness.host_id || fallbackHost || '';
+    const harnessName = harness.name || harness.harness || '';
+    if (!harnessName) return;
+    const models = dedupeModels(Array.isArray(harness.models) ? harness.models : []);
+    for (const m of models) {
+      if (!m) continue;
+      const modelId = typeof m === 'string' ? m : (m.id || m.model || '');
+      if (!modelId) continue;
+      const key = `${hostId}::${harnessName}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const levels = Array.isArray(m.reasoning_levels)
+        ? m.reasoning_levels
+        : (Array.isArray(m.reasoning) ? m.reasoning : []);
+      const rawLabel = (typeof m === 'object' && (m.label || m.name)) || modelId;
+      entries.push({
+        key,
+        host_id: hostId,
+        harness: harnessName,
+        driver: harness.driver || '',
+        surface: harness.surface || 'cli',
+        model: modelId,
+        label: formatModelLabel(modelId, rawLabel),
+        raw_label: rawLabel,
+        provider: (typeof m === 'object' && m.provider) || '',
+        reasoning_levels: levels,
+        default_reasoning: (typeof m === 'object' && m.default_reasoning) || levels[0] || '',
+      });
+    }
+  };
+  for (const [hostId, host] of Object.entries(state?.hosts ?? {})) {
+    if (Array.isArray(host?.harnesses)) {
+      for (const hItem of host.harnesses) addHarness(hItem, hostId);
+    }
+  }
+  const top = state?.harnesses;
+  if (Array.isArray(top)) {
+    for (const hItem of top) addHarness(hItem, hItem?.host_id || '');
+  } else if (top && typeof top === 'object') {
+    for (const [k, v] of Object.entries(top)) {
+      if (Array.isArray(v)) {
+        for (const hItem of v) addHarness(hItem, k);
+      } else if (v && typeof v === 'object') {
+        addHarness({ name: v.name || k, ...v }, v.host_id || '');
+      }
+    }
+  }
+  return entries;
+}
+
+// 为流程单步生成可选模型列表，优先按 surface 与所在主机排序。
+export function modelOptionsForStage(state, stage, wf) {
+  const pool = collectModelPool(state);
+  const surface = stage?.surface || stage?.execution?.surface || '';
+  const preferredHost = stage?.host_id || stage?.execution?.host_id || wf?.host_id || '';
+  let list = surface ? pool.filter(item => item.surface === surface) : pool;
+  if (!list.length) list = pool;
+  return [...list].sort((a, b) => {
+    const aHost = a.host_id === preferredHost ? 0 : 1;
+    const bHost = b.host_id === preferredHost ? 0 : 1;
+    return aHost - bHost
+      || String(a.label).localeCompare(String(b.label))
+      || String(a.harness).localeCompare(String(b.harness));
+  });
+}
+
+// 计划单步模型下拉按「主机 · 工具」分组，首选主机所在组排在最前，避免上百项平铺。
+export function groupModelOptions(options, preferredHost = '') {
+  const groups = new Map();
+  for (const opt of options) {
+    const key = `${opt.host_id}::${opt.harness}`;
+    if (!groups.has(key)) {
+      groups.set(key, { key, host_id: opt.host_id, harness: opt.harness, preferred: Boolean(preferredHost) && opt.host_id === preferredHost, options: [] });
+    }
+    groups.get(key).options.push(opt);
+  }
+  return [...groups.values()].sort((a, b) => Number(b.preferred) - Number(a.preferred));
+}
+
+// 与 Go 端 CanonicalHarnessName 一致的工具名归一。
+export function canonicalHarness(name) {
+  const trimmed = String(name ?? '').trim();
+  switch (trimmed.toLowerCase()) {
+    case 'antigravity-cli':
+    case 'agy': return 'agy-cli';
+    case 'z-cli': return 'zcode-cli';
+    case 'codex': return 'codex-cli';
+    default: return trimmed;
+  }
+}
+
+const low = value => String(value ?? '').toLowerCase();
+
+// 与 Go 端 CanonicalModelKey 一致：URL 解码、去掉「账号/套餐/」前缀并转小写，
+// 同一模型在不同工具下的 ID 可能不同（zcode-cli 的 account%3A…/GLM-5.4 与 dsh 的 glm-5.4）。
+export function canonicalModelKey(modelId) {
+  let raw = String(modelId ?? '').trim();
+  if (!raw) return '';
+  try { raw = decodeURIComponent(raw); } catch { /* 非法转义保留原值 */ }
+  const slashIdx = raw.lastIndexOf('/');
+  if (slashIdx >= 0 && slashIdx < raw.length - 1) raw = raw.slice(slashIdx + 1);
+  return raw.toLowerCase();
+}
+
+// 家族内去重后的具体模型清单（跨主机 / 工具按归一化 ID 合并），附可运行的工具，供岗位「具体模型」下拉使用。
+export function distinctFamilyModels(family) {
+  const out = [];
+  const byKey = new Map();
+  for (const entry of family?.models ?? []) {
+    const key = canonicalModelKey(entry.model);
+    if (!key) continue;
+    let item = byKey.get(key);
+    if (!item) {
+      item = { key, label: '', harnesses: [], cliHarnesses: [], desktopHarnesses: [], hosts: [], levels: [], defaults: [] };
+      byKey.set(key, item);
+      out.push(item);
+    }
+    const label = formatModelLabel(entry.model, entry.label || entry.raw_label || key) || key;
+    item.label = pickBetterLabel(item.label, label);
+    const harness = canonicalHarness(entry.harness);
+    const desktop = (entry.surface || 'cli') === 'desktop';
+    for (const [list, value] of [
+      [item.harnesses, harness], [item.cliHarnesses, desktop ? '' : harness], [item.desktopHarnesses, desktop ? harness : ''],
+      [item.hosts, entry.host_id], ...entry.reasoning_levels.map(lvl => [item.levels, lvl]), [item.defaults, entry.default_reasoning],
+    ]) {
+      if (value && !list.includes(value)) list.push(value);
+    }
+  }
+  return out.sort((a, b) => a.label.localeCompare(b.label) || a.key.localeCompare(b.key));
+}
+
+// 推断探测池条目所属的模型家族：provider 或模型 ID 含家族名才算。
+// 同一工具常同时提供多个厂商的模型（codebuddy 上有 DeepSeek 也有 MiniMax），不能按「工具是哪个家族的默认载体」归类。
+export function inferModelFamily(routing = {}, harness = '', modelId = '', provider = '') {
+  const families = Object.keys(routing ?? {});
+  const byProvider = provider && families.find(family => low(family) === low(provider));
+  if (byProvider) return byProvider;
+  const id = low(modelId);
+  return families.find(family => id.includes(low(family))) || '';
+}
+
+// 模型家族清单：载体路由里的全部家族 + 探测池中推断出的家族，并汇总各家族在探测池里的模型、工具与思考档位。
+export function collectModelFamilies(state, routing = {}) {
+  const order = Object.keys(routing ?? {});
+  const info = new Map();
+  const ensure = family => {
+    if (!info.has(family)) info.set(family, { family, models: [], harnesses: [], levels: [], defaults: [] });
+    return info.get(family);
+  };
+  for (const family of order) ensure(family);
+  const add = (entry, family) => {
+    const item = ensure(family);
+    // 工具名归一（z-cli → zcode-cli），与载体路由里的写法保持一致，方便下拉直接比对。
+    const harness = canonicalHarness(entry.harness);
+    item.models.push({ ...entry, harness });
+    for (const [list, value] of [[item.harnesses, harness], [item.defaults, entry.default_reasoning], ...entry.reasoning_levels.map(lvl => [item.levels, lvl])]) {
+      if (value && !list.includes(value)) list.push(value);
+    }
+    return harness;
+  };
+  for (const entry of collectModelPool(state)) {
+    const family = inferModelFamily(routing, entry.harness, entry.model, entry.provider);
+    if (family) add(entry, family);
+  }
+  const rank = family => {
+    const index = order.indexOf(family);
+    return index < 0 ? order.length : index;
+  };
+  // 探测池里有模型的家族排前面，其后按路由声明顺序。
+  return [...info.values()].sort((a, b) =>
+    Number(!a.models.length) - Number(!b.models.length) || rank(a.family) - rank(b.family) || a.family.localeCompare(b.family));
+}
+
+// 槽位对应的家族与具体模型：未选具体模型时 model 为 null（沿用家族默认，族内型号由探测顺序决定）。
+export function familyModelByKey(families, target = {}) {
+  const byFamily = families.find(item => item.family === target.model_family);
+  const family = byFamily ?? families.find(item => item.models.some(entry => entry.model === target.model)) ?? null;
+  if (!target.model) return { family, model: null };
+  const key = canonicalModelKey(target.model);
+  const model = distinctFamilyModels(family).find(item => item.key === key)
+    // 配置里写了但探测池里没有的型号：保留为可选项，避免下拉丢值。
+    ?? { key, label: target.model, harnesses: [], cliHarnesses: [], desktopHarnesses: [], hosts: [], levels: [], defaults: [], unprobed: true };
+  return { family, model };
+}
+
+const FALLBACK_REASONING = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+// 槽位可选思考档位：所选具体模型（指定工具时再收窄到该工具）在探测池里出现过的档位；
+// 未选具体模型时取所选家族；探测池为空时回退通用档位表。
+export function reasoningOptionsForTarget(families, target = {}) {
+  const { family, model } = familyModelByKey(families, target);
+  const harness = low(canonicalHarness(target.harness));
+  const inScope = entry => (!harness || low(canonicalHarness(entry.harness)) === harness)
+    && (!model || canonicalModelKey(entry.model) === model.key);
+  const scoped = (family?.models ?? []).filter(inScope);
+  const levels = [];
+  for (const entry of scoped.length ? scoped : (family?.models ?? [])) {
+    for (const lvl of entry.reasoning_levels ?? []) if (lvl && !levels.includes(lvl)) levels.push(lvl);
+  }
+  if (!levels.length) levels.push(...FALLBACK_REASONING);
+  // 当前值不在候选里时仍保留为可选项（排在已知档位之后），避免受控下拉丢值。
+  if (target.reasoning && !levels.includes(target.reasoning)) levels.push(target.reasoning);
+  return [...levels].sort((a, b) => (REASONING_RANK[a] ?? 99) - (REASONING_RANK[b] ?? 99));
+}
+
+// 槽位可选工具：选了具体模型时只列探测到该模型的工具，否则列该家族的全部工具；当前值始终保留。
+export function harnessOptionsForTarget(families, target = {}) {
+  const { family, model } = familyModelByKey(families, target);
+  const pool = model ? [...model.cliHarnesses, ...model.desktopHarnesses] : (family?.harnesses ?? []);
+  return [...new Set([...pool, ...(target.harness ? [target.harness] : [])])];
+}
+
+// 岗位可注入的全局 Skill：来自主控 global-sync 同步包（同步到工作机 synced/dev/skills），没有 dev 同步包时为空。
+export function injectableSkills(state) {
+  const files = state?.sync?.bundles?.dev?.files;
+  if (!Array.isArray(files)) return [];
+  const names = [];
+  for (const file of files) {
+    const matched = /^skills\/([^/]+)\/SKILL\.md$/.exec(String(file));
+    if (matched && !names.includes(matched[1])) names.push(matched[1]);
+  }
+  return names.sort();
+}
+
+// 角色可屏蔽的工具原生能力（与 Worker runtime_env 识别的 block_native 键一致）。
+export const BLOCK_NATIVE_OPTIONS = ['repo-context', 'memory', 'hooks', 'skills', 'mcp', 'default-roots'];
+
+export const STANDARD_CLI_HARNESSES = ['codex-cli', 'agy-cli', 'zcode-cli', 'codebuddy', 'dsh'];
+export const STANDARD_DESKTOP_HARNESSES = ['chatgpt-desktop', 'antigravity-app', 'zcode-desktop'];
+export const ARCHETYPES = ['plan', 'interactive', 'execute', 'review', 'walkthrough'];
+export const ISOLATIONS = ['standard', 'independent_ro', 'zero_spoiler'];
+
+// 载体路由可选工具：内置标准清单在前，各主机探测到的工具名按 CLI / 桌面分列补充。
+export function collectHarnessChoices(state) {
+  const cli = [...STANDARD_CLI_HARNESSES];
+  const desktop = [...STANDARD_DESKTOP_HARNESSES];
+  for (const item of collectHostHarnesses(state)) {
+    const name = canonicalHarness(item.name);
+    const list = item.surface === 'desktop' ? desktop : cli;
+    if (name && !list.includes(name)) list.push(name);
+  }
+  return { cli, desktop };
+}
+
+// 保存前的本地预检，与 Go 端 ValidateAgentsV2 的硬性约束对齐，返回中文提示；空串表示可保存。
+export function validateAgentsDraft(data, t = key => key) {
+  for (const [id, preset] of Object.entries(data?.presets ?? {})) {
+    const targets = [['default', preset.default], ...Object.entries(preset.slots ?? {})];
+    if (!preset.default && targets.length === 1) return t('settings.presetEmpty', { id });
+    for (const [slot, target] of targets) {
+      if (target && !(target.model_family || target.model || target.harness)) return t('settings.presetTargetRequired', { id, slot });
+    }
+  }
+  // 载体只按模型族配置：每个家族至少保留 cli 或 desktop 之一（与 Go 端 validateCarrier 一致）。
+  for (const [family, carrier] of Object.entries(data?.model_routing ?? {})) {
+    if (!carrier?.cli && !carrier?.desktop) return t('settings.routingEmpty', { family });
+  }
+  return '';
+}
+
+// 基础设置表单初值：取自主控 /local/state 的 settings（control.yaml 当前生效值）。
+export function basicFromSettings(settings = {}) {
+  return {
+    sync_cron: settings.sync_cron ?? '',
+    default_primary_host: settings.default_primary_host ?? '',
+    default_mcp_backend: settings.default_mcp_backend ?? 'serena',
+    no_progress_min: String(settings.no_progress_min ?? 0),
+  };
+}
+
+const REASONING_RANK = { minimal: 0, low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+
+// 切换模型时按档位高低就近对齐目标模型支持的思考档位。
+export function alignReasoningLevel(currentReasoning, supportedLevels = [], defaultReasoning = '') {
+  const levels = Array.isArray(supportedLevels) ? supportedLevels.filter(Boolean) : [];
+  if (!levels.length) return currentReasoning || defaultReasoning || '';
+  if (currentReasoning && levels.includes(currentReasoning)) return currentReasoning;
+  if (currentReasoning && Object.hasOwn(REASONING_RANK, currentReasoning)) {
+    const targetRank = REASONING_RANK[currentReasoning];
+    let best = '';
+    let bestDist = Infinity;
+    for (const lvl of levels) {
+      if (!Object.hasOwn(REASONING_RANK, lvl)) continue;
+      const dist = Math.abs(REASONING_RANK[lvl] - targetRank);
+      if (dist < bestDist || (dist === bestDist && REASONING_RANK[lvl] < (REASONING_RANK[best] ?? Infinity))) {
+        best = lvl;
+        bestDist = dist;
+      }
+    }
+    if (best) return best;
+  }
+  if (defaultReasoning && levels.includes(defaultReasoning)) return defaultReasoning;
+  return levels[0];
+}
+
+const ARCHETYPE_ALIAS = { design: 'plan', ui_interactive: 'interactive', implement: 'execute' };
+
+// 与 Go 端 NormalizeArchetype 一致：历史别名归一为标准 5 类岗位类型。
+export function normalizeArchetype(value) {
+  const norm = low(value).trim();
+  return ARCHETYPE_ALIAS[norm] ?? norm;
+}
+
+export const WORKFLOW_TEMPLATE_ORDER = ['l1-quick', 'l2-standard', 'l3-full'];
+export const DEFAULT_PREVIEW_TEMPLATE = 'l2-standard';
+
+// 模板清单：内置 L1 / L2 / L3 在前，自定义模板按 ID 排序在后。
+export function workflowTemplateList(source) {
+  const templates = source?.workflow_previews && Object.keys(source.workflow_previews).length
+    ? source.workflow_previews
+    : (source?.workflow_templates ?? (source && typeof source === 'object' && !('hosts' in source) ? source : {}));
+  const rank = id => {
+    const index = WORKFLOW_TEMPLATE_ORDER.indexOf(id);
+    return index < 0 ? WORKFLOW_TEMPLATE_ORDER.length : index;
+  };
+  return Object.keys(templates)
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(id => ({ id, label: templates[id]?.label || id, max_fix_rounds: templates[id]?.max_fix_rounds ?? 0 }));
 }

@@ -1,6 +1,7 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"dist-agent/internal/defaults"
@@ -159,7 +161,31 @@ func monitorPongs(ctx context.Context, ping func(context.Context) error, record 
 
 func (s *Control) LocalHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /local/health", func(w http.ResponseWriter, r *http.Request) { protocol.JSON(w, 200, map[string]bool{"ok": true}) })
+	mux.HandleFunc("GET /local/health", func(w http.ResponseWriter, r *http.Request) {
+		protocol.JSON(w, 200, map[string]any{
+			"ok":         true,
+			"pid":        os.Getpid(),
+			"home":       filepath.Clean(s.Home),
+			"managed_by": s.ManagedBy,
+			"tray":       s.WithTray,
+		})
+	})
+	mux.HandleFunc("POST /local/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Reason string `json:"reason"`
+			Home   string `json:"home"`
+		}
+		if err := protocol.Decode(w, r, &q); err != nil {
+			protocol.JSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if s.ManagedBy != "plugin-fallback" || q.Reason != "takeover" || filepath.Clean(q.Home) != filepath.Clean(s.Home) {
+			protocol.JSON(w, http.StatusForbidden, map[string]string{"error": "仅允许托管服务接管插件兜底进程"})
+			return
+		}
+		protocol.JSON(w, http.StatusOK, map[string]any{"ok": true, "yielding": true})
+		go s.triggerShutdown()
+	})
 	mux.HandleFunc("GET /local/state", s.state)
 	mux.HandleFunc("POST /local/code", s.codeHandler(false))
 	mux.HandleFunc("POST /local/references", func(w http.ResponseWriter, r *http.Request) {
@@ -546,18 +572,100 @@ func (s *Control) targets(host string) []string {
 	}
 	return out
 }
+func isAddrInUse(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE) || (err != nil && strings.Contains(strings.ToLower(err.Error()), "address already in use"))
+}
+
+func probeBaseURL(localAddr string) string {
+	host, port, err := net.SplitHostPort(localAddr)
+	if err != nil || port == "" || port == "0" {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
+func (s *Control) tryTakeoverFallback(localAddr string) bool {
+	if s.ManagedBy == "plugin-fallback" {
+		return false
+	}
+	base := probeBaseURL(localAddr)
+	if base == "" {
+		return false
+	}
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get(base + "/local/health")
+	if err != nil {
+		return false
+	}
+	var health struct {
+		OK        bool   `json:"ok"`
+		Home      string `json:"home"`
+		ManagedBy string `json:"managed_by"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&health)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || !health.OK || health.ManagedBy != "plugin-fallback" {
+		return false
+	}
+	if filepath.Clean(health.Home) != filepath.Clean(s.Home) {
+		return false
+	}
+	body, _ := json.Marshal(map[string]string{"reason": "takeover", "home": filepath.Clean(s.Home)})
+	req, err := http.NewRequest(http.MethodPost, base+"/local/shutdown", bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	sresp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	sresp.Body.Close()
+	return sresp.StatusCode == http.StatusOK
+}
+
+func (s *Control) listenWithTakeover(addr, localAddr string) (net.Listener, bool, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil || !isAddrInUse(err) || s.ManagedBy == "plugin-fallback" {
+		return ln, false, err
+	}
+	if !s.tryTakeoverFallback(localAddr) {
+		return nil, false, err
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		time.Sleep(150 * time.Millisecond)
+		ln, retryErr := net.Listen("tcp", addr)
+		if retryErr == nil {
+			return ln, true, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, false, err
+		}
+	}
+}
+
 func (s *Control) Run(ctx context.Context) error {
-	lan, e := net.Listen("tcp", s.Config.ControlListen)
+	takenOver := false
+	lan, took, e := s.listenWithTakeover(s.Config.ControlListen, s.Config.LocalAPI)
 	if e != nil {
 		return e
 	}
+	takenOver = takenOver || took
 	defer lan.Close()
 	s.mu.Lock()
 	s.Config.ControlListen = lan.Addr().String()
 	s.mu.Unlock()
-	local, e := net.Listen("tcp", s.Config.LocalAPI)
+	local, took, e := s.listenWithTakeover(s.Config.LocalAPI, s.Config.LocalAPI)
 	if e != nil {
 		return e
+	}
+	takenOver = takenOver || took
+	if takenOver {
+		fmt.Fprintln(os.Stderr, "已接管插件兜底启动的 control 进程，继续由当前服务运行")
 	}
 	defer local.Close()
 	s.mu.Lock()
@@ -576,15 +684,18 @@ func (s *Control) Run(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.runCtx = ctx
+	s.runCancel = cancel
 	s.mu.Unlock()
 	s.background(s.runCron)
 	s.background(s.runFlows)
+	s.background(s.runNoProgressWatch)
 	s.background(func(ctx context.Context) { s.Refresh(ctx, "") })
 	errs := make(chan error, 3)
 	servers := []*http.Server{{Handler: s.LANHandler(), ReadHeaderTimeout: 10 * time.Second}, {Handler: s.LocalHandler(), ReadHeaderTimeout: 10 * time.Second}}
 	if s.Local != nil {
 		s.Local.SetEmitter(func(m protocol.Envelope) { s.event("control-local", nil, m) })
 		_ = s.hello(s.Local.Hello(), nil)
+		s.Local.StartCapabilityProbe(ctx)
 		go func() { errs <- s.Local.Run(ctx) }()
 	}
 	go func() { errs <- servers[0].Serve(lan) }()
@@ -611,6 +722,78 @@ func (s *Control) Run(ctx context.Context) error {
 	}
 	s.backgroundWG.Wait()
 	return e
+}
+
+// runNoProgressWatch 按配置检查在途任务无进展时长，每个停滞期最多提醒一次，有新进展自动复位。
+func (s *Control) runNoProgressWatch(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			s.checkNoProgress(now)
+		}
+	}
+}
+
+func (s *Control) checkNoProgress(now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Config.NoProgressMin <= 0 {
+		return
+	}
+	threshold := time.Duration(s.Config.NoProgressMin) * time.Minute
+	changed := false
+	for id, t := range s.tasks {
+		if t.State != protocol.StateRunning {
+			delete(s.noProgressNotified, id)
+			continue
+		}
+		last := t.LastProgressAt
+		if last.IsZero() {
+			last = t.StartedAt
+		}
+		if last.IsZero() || now.Sub(last) < threshold {
+			continue
+		}
+		if notifiedAt, ok := s.noProgressNotified[id]; ok && !last.After(notifiedAt) {
+			continue
+		}
+		if s.noProgressNotified == nil {
+			s.noProgressNotified = map[string]time.Time{}
+		}
+		s.noProgressNotified[id] = now
+		s.eventSeq++
+		ev := TaskTransitionEvent{
+			Seq:            s.eventSeq,
+			DispatchID:     id,
+			OwnerSessionID: t.Request.OwnerSessionID,
+			ProjectID:      t.Request.ProjectID,
+			WorkflowID:     t.Request.WorkflowID,
+			Title:          t.Request.Title,
+			StageID:        t.Request.StageID,
+			Phase:          t.Request.Phase,
+			Role:           t.Request.Role,
+			State:          string(t.State),
+			Event:          "no_progress",
+			Decision:       "no_progress",
+			Summary:        fmt.Sprintf("任务已超过 %d 分钟无新进展（静默推理不自动终止，可查看日志或延时）", s.Config.NoProgressMin),
+			SessionID:      t.Event.SessionID,
+			UpdatedAt:      now.UTC(),
+		}
+		if len(s.taskEvents) >= taskEventRingSize {
+			copy(s.taskEvents, s.taskEvents[1:])
+			s.taskEvents[len(s.taskEvents)-1] = ev
+		} else {
+			s.taskEvents = append(s.taskEvents, ev)
+		}
+		changed = true
+	}
+	if changed {
+		s.notifyWaitersLocked()
+	}
 }
 
 func (s *Control) serveRelease(w http.ResponseWriter, r *http.Request) {

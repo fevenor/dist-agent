@@ -69,11 +69,13 @@ func ExecuteRun(home, id string) error {
 		return e
 	}
 	finish := func(event, summary, category string, code *int) error {
-		if err := r.collectEvidence(); err != nil {
-			r.Event.EvidenceError = BoundedText(err.Error(), 1024)
-			if r.requiresGit() {
-				event, category = "failed", "tool_error"
-				summary += "; Git 结果核对失败: " + r.Event.EvidenceError
+		if !r.Event.Facts.TerminationPending {
+			if err := r.collectEvidence(); err != nil {
+				r.Event.EvidenceError = BoundedText(err.Error(), 1024)
+				if r.requiresGit() {
+					event, category = "failed", "tool_error"
+					summary += "; Git 结果核对失败: " + r.Event.EvidenceError
+				}
 			}
 		}
 		r.Stage = "finished"
@@ -82,8 +84,11 @@ func ExecuteRun(home, id string) error {
 		r.Event.ErrorCategory = category
 		r.Event.Facts.ProcessAlive = false
 		r.Event.Facts.ExitCode = code
-		r.Event.Facts.ResultReady = true
+		r.Event.Facts.ResultReady = !r.Event.Facts.TerminationPending
 		return s.Save(&r)
+	}
+	if isACPTransport(r.Request.AgentName, r.Template) {
+		return executeACPRun(home, id, s, &r, finish)
 	}
 	args, e := expandCommand(r.Template, r, home)
 	if e != nil {
@@ -122,6 +127,18 @@ func ExecuteRun(home, id string) error {
 	if e = cmd.Start(); e != nil {
 		return finish("failed", e.Error(), "tool_error", nil)
 	}
+	now := time.Now().UTC()
+	duration := time.Duration(r.Request.TimeoutSec) * time.Second
+	if duration <= 0 {
+		duration = time.Hour
+	}
+	r.StartedAt = now
+	r.DeadlineAt = now.Add(duration)
+	r.DeadlineRevision = 1
+	r.LastProgressAt = now
+	if r.TimeoutSource == "" {
+		r.TimeoutSource = first(r.Request.TimeoutSource, "default")
+	}
 	r.ProcessPID = cmd.Process.Pid
 	r.Stage = "running"
 	r.Event.Event = "started"
@@ -132,17 +149,15 @@ func ExecuteRun(home, id string) error {
 		<-done
 		return e
 	}
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	duration := time.Duration(r.Request.TimeoutSec) * time.Second
-	if duration <= 0 {
-		duration = time.Hour
-	}
-	timer := time.NewTimer(duration)
+	timer := time.NewTimer(max(time.Millisecond, time.Until(r.DeadlineAt)))
 	defer timer.Stop()
 	logState := agentLogReader{}
 	parsed := protocol.TaskEvent{}
 	cancelled, timedout := false, false
+	var lastSavedProgress time.Time
+	var lastLogSize int64
 	var waitErr error
 loop:
 	for {
@@ -155,14 +170,27 @@ loop:
 				_ = killCommand(cmd)
 			}
 		case <-ticker.C:
+			processExtendRequests(home, id, s, &r, timer, cancelled || timedout)
 			if _, e = os.Stat(filepath.Join(home, "runs", id+".cancel")); e == nil && !cancelled && !timedout {
 				cancelled = true
 				_ = killCommand(cmd)
 			}
 			before := r.Event.SessionID
-			logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, false)
+			logPath := filepath.Join(s.LogDir(id), "output.log")
+			logState.read(logPath, &parsed, false)
 			r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
-			if r.Event.SessionID != before {
+			dirty := r.Event.SessionID != before
+			if info, se := os.Stat(logPath); se == nil && info.Size() != lastLogSize {
+				lastLogSize = info.Size()
+				r.LastProgressAt = time.Now().UTC()
+				r.Event.LastProgressAt = r.LastProgressAt
+				r.Event.LastActivity = "cli_output"
+				if lastSavedProgress.IsZero() || time.Since(lastSavedProgress) >= 2*time.Second {
+					lastSavedProgress = time.Now()
+					dirty = true
+				}
+			}
+			if dirty {
 				_ = s.Save(&r)
 			}
 		}
@@ -198,10 +226,13 @@ loop:
 		category = ""
 		code = protocol.ExitCodeNeedsInput
 	}
+	explicitCategory := false
 	if r.Event.Event == "failed" {
 		event = "failed"
-		category = r.Event.ErrorCategory
-		if category == "" {
+		if validErrorCategory(r.Event.ErrorCategory) {
+			category = r.Event.ErrorCategory
+			explicitCategory = true
+		} else {
 			category = "business_or_test_failed"
 		}
 	}
@@ -215,9 +246,10 @@ loop:
 	} else if timedout {
 		event = "failed"
 		category = "runtime_crash"
+		r.Event.TerminationReason = "timeout"
 		summary = "任务超过 timeout_sec"
 	}
-	if event == "failed" && category == "business_or_test_failed" {
+	if event == "failed" && !explicitCategory && category == "business_or_test_failed" {
 		category = classifyFailure(summary)
 	}
 	r.Event.EvidencePaths = []string{"output.log"}
@@ -259,17 +291,19 @@ func containsAny(s string, subs ...string) bool {
 
 // 状态码与 HTTP/网关语义共现，行号或断言中的独立数字不算网关错误。
 var gatewayFailure = regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?|status(?: code)?|gateway|upstream|server|cloudflare|error)[ :=-]+(?:502|503|504|522)\b|\b(?:502|503|504|522)[ \t]+(?:bad gateway|service unavailable|gateway|cloudflare|upstream|server error|api_error|\{[^\n]*"api_error")`)
+var quota429Failure = regexp.MustCompile(`\b(?:http(?:/[0-9.]+)?|status(?: code)?|error|response)[ :=-]+429\b|\b429[ \t]+(?:too many requests|rate limit(?:ed)?|quota)\b`)
+var networkWordFailure = regexp.MustCompile(`\b(?:econnreset|econnrefused|etimedout|enetunreach|ehostunreach|network error|connection (?:reset|refused|closed|aborted|lost|error|failed|timed out)|timed out|timeout|context deadline exceeded|dial tcp|i/o timeout)\b`)
 
-// 429 仅在与限流语义词共现时判定配额，避免行号、提交哈希或断言数值误伤。
+// R12：仅匹配局部 HTTP 语义与独立词，避免 "generate case #429" 或 "TestTimeout failed" 误判。
 func classifyFailure(s string) string {
 	s = strings.ToLower(s)
 	switch {
 	case strings.Contains(s, "quota") || strings.Contains(s, "rate limit") || strings.Contains(s, "too many requests") || strings.Contains(s, "使用上限") ||
-		(strings.Contains(s, "429") && containsAny(s, "too many", "requests", "rate", "limit", "quota", "上限", "http")):
+		quota429Failure.MatchString(s):
 		return "quota_exceeded"
-	case containsAny(s, "connection", "network", "timeout", "timed out", "econnreset", "econnrefused", "dsh: server:") || gatewayFailure.MatchString(s):
+	case strings.Contains(s, "dsh: server:") || networkWordFailure.MatchString(s) || gatewayFailure.MatchString(s):
 		return "network_error"
-	case strings.Contains(s, "permission") || strings.Contains(s, "tool error"):
+	case strings.Contains(s, "permission denied") || strings.Contains(s, "tool error"):
 		return "tool_error"
 	default:
 		return "business_or_test_failed"
@@ -601,6 +635,74 @@ func applyAgentResult(e *protocol.TaskEvent, h protocol.Hook) {
 		e.ErrorCategory = "business_or_test_failed"
 	}
 	e.NeedsInputReason = h.NeedsInputReason
+}
+
+// processExtendRequests 由独立执行进程串行消费延时请求文件，避免与 Worker 守护进程并发写同一任务 JSON。
+func processExtendRequests(home, id string, s Store, r *Run, timer *time.Timer, stopping bool) bool {
+	pattern := filepath.Join(home, "runs", id+".ctrl.*.json")
+	files, err := filepath.Glob(pattern)
+	if err != nil || len(files) == 0 {
+		return false
+	}
+	extended := false
+	for _, f := range files {
+		if strings.HasSuffix(f, ".ack.json") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var req protocol.ExtendRequest
+		if json.Unmarshal(b, &req) != nil || req.OperationID == "" {
+			_ = os.Remove(f)
+			continue
+		}
+		ackPath := strings.TrimSuffix(f, ".json") + ".ack.json"
+		if r.AppliedOps == nil {
+			r.AppliedOps = map[string]protocol.ExtendResponse{}
+		}
+		if prev, ok := r.AppliedOps[req.OperationID]; ok {
+			_ = WriteJSON(ackPath, prev)
+			_ = os.Remove(f)
+			continue
+		}
+		var ack protocol.ExtendResponse
+		ack.DispatchID = id
+		ack.OperationID = req.OperationID
+		now := time.Now().UTC()
+		switch {
+		case stopping || protocol.IsTerminal(r.Event.Event):
+			ack.Error = "任务正在取消或已结束，无法延长"
+		case req.AddSec <= 0:
+			ack.Error = "add_sec 必须为正整数"
+		case r.DeadlineAt.IsZero() || !r.DeadlineAt.After(now):
+			ack.Error = "任务已到期，无法延长"
+		case req.ExpectedRevision > 0 && req.ExpectedRevision != r.DeadlineRevision:
+			ack.Error = fmt.Sprintf("截止修订已变化（当前 %d，请求 %d）", r.DeadlineRevision, req.ExpectedRevision)
+		default:
+			r.DeadlineAt = r.DeadlineAt.Add(time.Duration(req.AddSec) * time.Second)
+			r.DeadlineRevision++
+			ack.OK = true
+			ack.DeadlineAt = r.DeadlineAt
+			ack.DeadlineRevision = r.DeadlineRevision
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(max(time.Millisecond, time.Until(r.DeadlineAt)))
+			}
+			extended = true
+		}
+		r.AppliedOps[req.OperationID] = ack
+		_ = s.Save(r)
+		_ = WriteJSON(ackPath, ack)
+		_ = os.Remove(f)
+	}
+	return extended
 }
 func startRunner(home, id string) error {
 	exe, e := os.Executable()

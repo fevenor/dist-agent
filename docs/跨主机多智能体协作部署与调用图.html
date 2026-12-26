@@ -41,7 +41,7 @@
   h2{font-size:20px;margin:0 0 12px;line-height:1.35}
   h3{font-size:16px;margin:0 0 6px}
   p{margin:0}
-  .lede{color:var(--muted);max-width:54em;font-size:16px}
+  .lede{color:var(--muted);max-width:56em;font-size:16px}
   .lede strong{color:var(--ink)}
 
   /* ---------- 主图：内联 SVG，按宽度等比缩放 ---------- */
@@ -66,8 +66,8 @@
   .nt{font-size:15px;font-weight:700;fill:var(--ink);text-anchor:middle}
   .nt-big{font-size:17px}
   .nt-teal{fill:var(--teal)} .nt-blue{fill:var(--blue)} .nt-amber{fill:var(--amber)}
-  .ns{font-size:12px;fill:var(--muted);text-anchor:middle}
-  .ns-ink{font-size:12px;fill:var(--ink);opacity:.82;text-anchor:middle}
+  .ns{font-size:11.5px;fill:var(--muted);text-anchor:middle}
+  .ns-ink{font-size:11.5px;fill:var(--ink);opacity:.82;text-anchor:middle}
   .edge{fill:none;stroke-width:2;stroke-linecap:round}
   .edge-thin{stroke-width:1.6}
   .e-ticket{stroke:var(--teal)}
@@ -152,12 +152,12 @@
       <circle cx="49" cy="47" r="6" fill="url(#daGrad)"/>
       <path d="M32 23 C33.2 29.8 34.2 30.8 41 32 C34.2 33.2 33.2 34.2 32 41 C30.8 34.2 29.8 33.2 23 32 C29.8 30.8 30.8 29.8 32 23 Z" fill="#38BDF8"/>
     </svg>
-    <h1><code>dist-agent</code> 跨主机多智能体协作：部署与调用图（v1 定稿）</h1>
+    <h1><code>dist-agent</code> 跨主机多智能体协作：部署与调用图</h1>
   </div>
-  <p class="lede">这张图按<strong>多台电脑的协作拓扑</strong>来画：每个<strong>虚线大框</strong>代表一台独立电脑，框内是纯 Go 单二进制 <strong><code>dist-agent</code></strong>（主控为 <code>control</code> 模式、工作机为 <code>worker</code> 模式）和各类干活的智能助手；用户在框外。跨机通讯收敛为<strong>两平面</strong>：绿色实线是 <strong>WebSocket 控制面</strong>（派活、事件、同步与升级），洋红虚线是工作机托管转发的 <strong>MCP 工具面</strong>（代码 MCP 与桌面 CUA 点火）。图上<strong>编号 1–6</strong> 标出了一次完整开发流程的六个典型示例场景。</p>
+  <p class="lede">这是一套<strong>通用多智能体跨电脑协作系统</strong>——写代码、做调研、审报告、处理文档表格、点网页和桌面软件都适用（单台电脑或主控本机目录也能直接跑）。由纯 Go 单文件程序 <strong><code>dist-agent</code></strong>（<code>control</code> 主控 + <code>worker</code> 工作机）和极薄的 DSH 插件组成，用<strong>两条清楚的通信线</strong>、<strong>三种叫醒工具的方式</strong>、<strong>自动拿模型清单</strong>和<strong>两层 CUA 选模点火</strong>把多台机器连起来。每个虚线大框代表一台独立电脑，<strong>编号 1–6</strong> 标出六个常见协作场景。</p>
 
   <section class="diagram" aria-label="dist-agent 部署与调用拓扑图">
-    <svg class="topo" viewBox="0 0 1400 1180" role="img" aria-label="dist-agent 跨主机拓扑：用户在框外，主控、Windows、Linux、macOS 四个主机框，通过 WebSocket 控制面、MCP 工具面、Web 界面与远程桌面互联">
+    <svg class="topo" viewBox="0 0 1400 1180" role="img" aria-label="dist-agent 跨主机拓扑：用户在框外，主控、Windows、Linux、macOS 四个主机框，通过 WebSocket 控制线、文件/工具接口、Web 界面与远程桌面互联">
       <defs>
         <marker id="arTeal" class="m-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
         <marker id="arBlue" class="m-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z"/></marker>
@@ -173,64 +173,58 @@
       <rect class="host-box" x="968" y="596" width="400" height="530" rx="16"/>
 
       <text class="host-title blue" x="390" y="120">主控主机（control）</text>
-      <text class="host-sub" x="1010" y="120" text-anchor="end">固定供电 · 有线常开 · 锚点目录不存业务代码</text>
+      <text class="host-sub" x="1010" y="120" text-anchor="end">常开主控 · 远端建只读锚点 · 本机目录也可直接跑</text>
       <text class="host-title" x="76" y="632">Windows 工作机</text>
       <text class="host-sub" x="76" y="656">worker --tray（mygo 托盘 · 开机自启）</text>
       <text class="host-title" x="498" y="632">Linux 主工作机 · 无头</text>
       <text class="host-sub" x="498" y="656">worker --headless（user systemd）</text>
-      <text class="host-title" x="994" y="632">macOS 桌面走查机</text>
+      <text class="host-title" x="994" y="632">macOS 桌面体验机</text>
       <text class="host-sub" x="994" y="656">worker --tray（launchd + mygo 菜单栏）</text>
 
       <!-- ============ 跨主机边 ============ -->
-      <!-- 用户 -> 主控：Web 界面 -->
       <path class="edge e-web" d="M236,146 L614,158" marker-end="url(#arBlue)"/>
-      <text class="elabel blue" x="282" y="132" text-anchor="middle">Web 界面</text>
+      <text class="elabel blue" x="282" y="132" text-anchor="middle">Web 界面 / 选预设与下拉挑模型</text>
 
-      <!-- 用户 -> 本机 Antigravity App：远程桌面 -->
       <path class="edge e-remote" d="M232,196 C300,320 540,372 660,405" marker-end="url(#arAmber)"/>
       <text class="elabel amber" x="372" y="282" text-anchor="middle">远程桌面</text>
 
-      <!-- 用户 -> macOS ChatGPT Desktop：远程桌面 -->
       <path class="edge e-remote" d="M186,104 C460,26 940,22 1180,72 C1312,100 1370,270 1356,480 C1348,600 1322,695 1296,772 C1280,812 1258,822 1240,826" marker-end="url(#arAmber)"/>
       <text class="elabel amber" x="760" y="36" text-anchor="middle">远程桌面</text>
 
-      <!-- 用户 -> Windows ChatGPT Desktop：远程桌面 -->
       <path class="edge e-remote" d="M86,204 C56,380 52,560 60,700 C66,790 110,818 150,826" marker-end="url(#arAmber)"/>
       <text class="elabel amber" x="100" y="440" text-anchor="middle">远程桌面</text>
 
-      <!-- control -> 各 worker：控制面 WebSocket（双向，worker 出站）+ 桌面 /mcp/cua 点火 -->
       <path class="edge e-ticket" d="M618,290 C540,340 460,420 428,500 C408,548 372,622 338,682 C330,694 324,702 320,708" marker-end="url(#arTeal)"/>
-      <text class="elabel teal" x="386" y="470" text-anchor="middle">WS 控制面 + /mcp/cua</text>
+      <text class="elabel teal" x="386" y="470" text-anchor="middle">WS 控制线 + /mcp/cua</text>
       <path class="edge e-ticket" d="M708,308 C705,430 690,540 688,610 C687,650 640,690 600,712" marker-end="url(#arTeal)"/>
-      <text class="elabel teal" x="742" y="440" text-anchor="middle">WS 控制面</text>
+      <text class="elabel teal" x="742" y="440" text-anchor="middle">WS 控制线 + 自动报模型清单</text>
       <path class="edge e-ticket" d="M768,308 C880,350 1010,430 1090,540 C1128,592 1148,650 1152,708" marker-end="url(#arTeal)"/>
-      <text class="elabel teal" x="1010" y="428" text-anchor="middle">WS 控制面 + /mcp/cua</text>
+      <text class="elabel teal" x="1010" y="428" text-anchor="middle">WS 控制线 + /mcp/cua</text>
 
-      <!-- 场景 1、2：主控本机工具 -> Linux worker MCP 网关：远程代码 MCP -->
       <path class="edge e-mcp" d="M514,442 C530,565 552,650 568,708" marker-end="url(#arRose)"/>
-      <text class="elabel rose" x="518" y="548" text-anchor="middle">远程代码 MCP</text>
+      <text class="elabel rose" x="518" y="548" text-anchor="middle">远程查文件 MCP</text>
       <path class="edge e-mcp" d="M784,442 C780,550 670,630 626,708" marker-end="url(#arRose)"/>
-      <text class="elabel rose" x="802" y="548" text-anchor="middle">远程代码 MCP（读代码/少量写文档）</text>
+      <text class="elabel rose" x="802" y="548" text-anchor="middle">远程读文件 / 少量改文档</text>
 
       <!-- ============ 主控框内边 ============ -->
       <path class="edge edge-thin e-ink" d="M708,190 L708,234" marker-end="url(#arInk)"/>
-      <text class="elabel ink" x="718" y="216">本机免鉴权桥接</text>
+      <text class="elabel ink" x="718" y="216">本机免密桥接</text>
       <path class="edge edge-thin e-local" d="M668,308 C610,330 562,348 538,368" marker-end="url(#arTeal)"/>
       <text class="elabel teal" x="520" y="326" text-anchor="middle">内置 worker · 后台模式</text>
       <path class="edge edge-thin e-cua" d="M742,308 C758,330 772,348 780,368" marker-end="url(#arAmber)"/>
-      <text class="elabel amber" x="872" y="330" text-anchor="middle">CUA 点火 + Hook 回收</text>
+      <text class="elabel amber" x="872" y="330" text-anchor="middle">两层 CUA 选模点火 + Hook</text>
 
       <!-- ============ Windows 框内边 ============ -->
       <path class="edge edge-thin e-cua" d="M212,780 L212,826" marker-end="url(#arAmber)"/>
-      <text class="elabel amber" x="212" y="806" text-anchor="middle">CUA 点火 + Hook/文件回收</text>
+      <text class="elabel amber" x="212" y="806" text-anchor="middle">两层 CUA 选模点火 + Hook</text>
       <path class="edge edge-thin e-acp" d="M322,748 L404,748 L404,980 L366,980" marker-end="url(#arBlue)"/>
-      <text class="elabel blue" transform="rotate(90 404 846)" x="404" y="846" text-anchor="middle">后台模式（CLI/ACP）</text>
+      <text class="elabel blue" transform="rotate(90 404 846)" x="404" y="846" text-anchor="middle">命令行（z-cli acp / Codex）</text>
 
       <!-- ============ Linux 框内边 ============ -->
       <path class="edge edge-thin e-local" d="M592,780 L592,866" marker-end="url(#arTeal)"/>
-      <text class="elabel teal" x="566" y="828" text-anchor="middle">后台模式（CLI）</text>
+      <text class="elabel teal" x="566" y="828" text-anchor="middle">Codex 专用通道</text>
       <path class="edge edge-thin e-acp" d="M652,780 L652,840 L792,840 L792,866" marker-end="url(#arBlue)"/>
-      <text class="elabel blue" x="722" y="832" text-anchor="middle">后台模式（ACP）</text>
+      <text class="elabel blue" x="722" y="832" text-anchor="middle">ACP 通用通道</text>
       <path class="edge edge-thin e-ink" d="M692,748 L738,748" marker-end="url(#arInk)"/>
       <text class="elabel ink" x="715" y="738" text-anchor="middle">MCP 托管</text>
       <path class="edge edge-thin e-ink" d="M832,870 L832,784" marker-end="url(#arInk)"/>
@@ -240,150 +234,150 @@
 
       <!-- ============ macOS 框内边 ============ -->
       <path class="edge edge-thin e-cua" d="M1166,780 L1166,826" marker-end="url(#arAmber)"/>
-      <text class="elabel amber" x="1166" y="806" text-anchor="middle">CUA 点火 + Hook/复制回收</text>
+      <text class="elabel amber" x="1166" y="806" text-anchor="middle">两层 CUA 选模点火 + Hook</text>
       <path class="edge edge-thin e-acp" d="M1276,748 L1326,748 L1326,980 L1282,980" marker-end="url(#arBlue)"/>
-      <text class="elabel blue" transform="rotate(90 1326 846)" x="1326" y="846" text-anchor="middle">后台模式（CLI/ACP）</text>
+      <text class="elabel blue" transform="rotate(90 1326 846)" x="1326" y="846" text-anchor="middle">命令行（ACP / Codex）</text>
 
       <!-- ============ 节点：用户（框外） ============ -->
       <rect class="nd-user" x="36" y="104" width="200" height="100" rx="12"/>
       <text class="nt nt-big" x="136" y="127">用户</text>
-      <text class="ns" x="136" y="151">提需求 · 看进度 · 拍板验收</text>
-      <text class="ns" x="136" y="169">人工看代码走 VS Code SSH</text>
+      <text class="ns" x="136" y="151">提需求 · 确认计划 · 拍板</text>
+      <text class="ns" x="136" y="169">本地或 SSH 随时亲自查看</text>
 
       <!-- ============ 节点：主控框内 ============ -->
-      <rect class="nd" x="608" y="132" width="200" height="58" rx="10"/>
-      <text class="nt" x="708" y="159">DSH 主控（原生预设）</text>
-      <text class="ns" x="708" y="178">统筹对话 · cua_ignite 子代理</text>
+      <rect class="nd" x="596" y="132" width="224" height="58" rx="10"/>
+      <text class="nt" x="708" y="157">DSH 主控（原生预设）</text>
+      <text class="ns" x="708" y="177">定轻重 · 拼计划 · 判问题 · 点火</text>
 
-      <rect class="nd-plugin" x="588" y="238" width="240" height="70" rx="10"/>
+      <rect class="nd-plugin" x="572" y="238" width="272" height="70" rx="10"/>
       <text class="nt nt-blue" x="708" y="264">dsh-dist-agent + control</text>
-      <text class="ns-ink" x="708" y="283">极薄插件拉起纯 Go control</text>
-      <text class="ns-ink" x="708" y="298">流程调度 · 按需挂载 MCP</text>
+      <text class="ns-ink" x="708" y="283">流程和模型分开配 · 底座自动接力</text>
+      <text class="ns-ink" x="708" y="298">汇总自动探测模型 · 按需文件反代</text>
 
       <rect class="nd-local" x="424" y="372" width="180" height="70" rx="10"/>
       <text class="nt" x="514" y="401">本机 Codex CLI</text>
-      <text class="ns" x="514" y="422">示例：概要设计</text>
+      <text class="ns" x="514" y="422">专用通道 · 如出方案/做调研</text>
 
       <rect class="nd-cua" x="664" y="372" width="240" height="70" rx="10"/>
       <text class="nt nt-amber" x="784" y="401">本机 Antigravity App</text>
-      <text class="ns-ink" x="784" y="422">示例：交互打磨 · 用内置浏览器</text>
+      <text class="ns-ink" x="784" y="422">两层 CUA · 选好模型用自带浏览器</text>
 
       <!-- ============ 节点：Windows 框内 ============ -->
       <rect class="nd-daemon" x="82" y="716" width="260" height="64" rx="10"/>
       <text class="nt nt-teal" x="212" y="745">dist-agent worker</text>
-      <text class="ns-ink" x="212" y="764">接任务 · /mcp/cua 网关 · Hook 回调</text>
+      <text class="ns-ink" x="212" y="764">环境装配 · /mcp/cua · Hook 回调</text>
 
       <rect class="nd-cua" x="62" y="830" width="300" height="72" rx="10"/>
-      <text class="nt nt-amber" x="212" y="860">ChatGPT Desktop</text>
-      <text class="ns-ink" x="212" y="881">示例：Windows 客户端开发（自带能力优先）</text>
+      <text class="nt nt-amber" x="212" y="860">ChatGPT / ZCode Desktop</text>
+      <text class="ns-ink" x="212" y="881">桌面软件切好模型用自带能力干活</text>
 
       <rect class="nd-acp" x="62" y="950" width="300" height="60" rx="10"/>
-      <text class="nt nt-blue" x="212" y="977">后台智能体（CLI / ACP）</text>
-      <text class="ns-ink" x="212" y="996">不需要界面的活走这里</text>
+      <text class="nt nt-blue" x="212" y="977">命令行工具（ACP / Codex）</text>
+      <text class="ns-ink" x="212" y="996">无界面后台跑任务、写文档、编译测试</text>
 
-      <text class="ns" x="212" y="1096">Windows 客户端正式副本在本机 · 跨组件汇合只走 Git</text>
+      <text class="ns" x="212" y="1096">本地桌面端与项目目录 · 验收通过走 Git 汇合</text>
 
       <!-- ============ 节点：Linux 框内 ============ -->
       <rect class="nd-daemon" x="502" y="716" width="190" height="64" rx="10"/>
       <text class="nt nt-teal" x="597" y="745">dist-agent worker</text>
-      <text class="ns-ink" x="597" y="764">接任务 · Serena/FS MCP 网关</text>
+      <text class="ns-ink" x="597" y="764">环境装配 · 代码/文件 MCP 网关</text>
 
       <rect class="nd-file" x="742" y="716" width="160" height="64" rx="10"/>
-      <text class="nt" x="822" y="745">项目文件</text>
-      <text class="ns" x="822" y="764">正式副本 · 树哈希定格</text>
+      <text class="nt" x="822" y="745">项目 / 资料目录</text>
+      <text class="ns" x="822" y="764">正式副本 · 内容编号定格</text>
 
       <rect class="nd-local" x="512" y="870" width="170" height="72" rx="10"/>
       <text class="nt" x="597" y="900">Codex CLI</text>
-      <text class="ns" x="597" y="921">示例：后端服务开发</text>
+      <text class="ns" x="597" y="921">专用通道 · 如编码/数据脚本</text>
 
-      <rect class="nd-acp" x="712" y="870" width="190" height="72" rx="10"/>
-      <text class="nt nt-blue" x="807" y="900">Antigravity CLI</text>
-      <text class="ns-ink" x="807" y="921">示例：Web 界面开发</text>
+      <rect class="nd-acp" x="702" y="870" width="212" height="72" rx="10"/>
+      <text class="nt nt-blue" x="808" y="898">ACP 命令行工具</text>
+      <text class="ns-ink" x="808" y="919">z-cli acp / agy / codebuddy</text>
+      <text class="ns-ink" x="808" y="934">自动探测模型与思考档位</text>
 
-      <text class="ns" x="702" y="1096">文件就在本机 · 编译、测试、分离式长任务都在本机跑</text>
+      <text class="ns" x="702" y="1096">文件就在这台机 · 后台独立跑长任务，断网不掉线</text>
 
       <!-- ============ 节点：macOS 框内 ============ -->
       <rect class="nd-daemon" x="1036" y="716" width="260" height="64" rx="10"/>
       <text class="nt nt-teal" x="1166" y="745">dist-agent worker</text>
-      <text class="ns-ink" x="1166" y="764">接任务 · /mcp/cua 网关 · 零剧透隔离</text>
+      <text class="ns-ink" x="1166" y="764">防剧透屏蔽 · /mcp/cua · Hook</text>
 
       <rect class="nd-cua" x="978" y="830" width="300" height="72" rx="10"/>
       <text class="nt nt-amber" x="1128" y="860">ChatGPT Desktop</text>
-      <text class="ns-ink" x="1128" y="881">示例：Web 界面测试（用自带能力、不改文件）</text>
+      <text class="ns-ink" x="1128" y="881">无痕新对话 + 自带浏览器独立盲测</text>
 
       <rect class="nd-acp" x="978" y="950" width="300" height="60" rx="10"/>
-      <text class="nt nt-blue" x="1128" y="977">后台智能体（CLI / ACP）</text>
-      <text class="ns-ink" x="1128" y="996">非界面类独立走查可走这里</text>
+      <text class="nt nt-blue" x="1128" y="977">命令行工具（ACP / Codex）</text>
+      <text class="ns-ink" x="1128" y="996">文档/非界面类的零剧透盲测走这里</text>
 
-      <text class="ns" x="1168" y="1096">独立用户走查（界面类示例）在这台机器上做</text>
+      <text class="ns" x="1168" y="1096">外行视角独立试用 / 读者盲测（界面类示例）在这台机跑</text>
 
       <!-- ============ 场景编号徽章 1–6 ============ -->
       <g><circle class="badge-c" cx="428" cy="376" r="13"/><text class="badge-t" x="428" y="381">1</text></g>
       <g><circle class="badge-c" cx="668" cy="376" r="13"/><text class="badge-t" x="668" y="381">2</text></g>
       <g><circle class="badge-c" cx="516" cy="874" r="13"/><text class="badge-t" x="516" y="879">3</text></g>
-      <g><circle class="badge-c" cx="716" cy="874" r="13"/><text class="badge-t" x="716" y="879">4</text></g>
+      <g><circle class="badge-c" cx="706" cy="874" r="13"/><text class="badge-t" x="706" y="879">4</text></g>
       <g><circle class="badge-c" cx="66" cy="834" r="13"/><text class="badge-t" x="66" y="839">5</text></g>
       <g><circle class="badge-c" cx="982" cy="834" r="13"/><text class="badge-t" x="982" y="839">6</text></g>
     </svg>
   </section>
 
-  <!-- 被调用方说明带 -->
   <div class="roles">
-    <h3>图中工具都是示例，具体用哪款智能助手按偏好自由选</h3>
-    <p>图里的 Codex CLI、Antigravity App/CLI、ChatGPT Desktop 都是<strong>典型示例</strong>，系统不绑定某一款工具（<code>headless DSH</code> 也是平等可选项之一）；需要长会话上下文的任务优先选长上下文能力强的助手。95% 的系统逻辑集中在一个纯 Go 双模式单二进制 <code>dist-agent</code> 里，<code>dsh-dist-agent</code> 只是一层极薄的胶水插件。</p>
+    <h3>流程和模型分开配，选模型自动带出顺手工具</h3>
+    <p>常用模型和它的主力载体有一份简洁配对：闭源模型跟自家客户端（GPT 配 <code>codex-cli</code> / <code>chatgpt-desktop</code>，Gemini 配 <code>agy-cli</code> / <code>antigravity-app</code>）；开源模型自由跟更好用的工具走（例如在配置里写 <code>glm → zcode-cli / zcode-desktop</code>、<code>deepseek → codebuddy</code>，且命令行严格走 <code>z-cli acp</code>，不误调桌面程序 <code>ZCode Desktop</code>）。流程里只写“这一步是什么岗位”，开干前再把流程、默认模型预设和你嘴上提的要求拼成计划表，想换阵容点一下下拉框就切。</p>
   </div>
 
   <div class="below">
     <section class="card">
-      <h2>v1 架构最核心的四件事</h2>
+      <h2>这套图讲清的四件核心事</h2>
       <ul>
-        <li><strong>两平面极简通讯。</strong>1 条工作机出站 WebSocket 跑完所有控制信令（派单、事件、对账、升级、全局同步）；工作机开 1 个 HTTP 端口统一提供 MCP 网关与本机免鉴权 Hook 回调。</li>
-        <li><strong>跨项目访问。</strong>开发会话通过原生接口按项目 ID 或相对目录查阅，遵守长期只读策略。用户在对话中授权写入后，主控向目标目录单独派发后台任务，工作机回传 Git 变更或核验缺口。符号分析和编辑仅按需挂载当前项目代码 MCP。主控只保留轻量锚点。</li>
-        <li><strong>桌面端自带能力优先，外部 CUA 只做“点火”。</strong>由主控 DSH 的 <code>cua_ignite</code> 子代理经 <code>/mcp/cua</code> 粘贴发任务后立刻释放；桌面端用自带浏览器/操作能力干活，干完触发本机 Hook 通知 <code>worker</code> 回报，零空等轮询。</li>
-        <li><strong>约定优于配置 + 纯内存台账。</strong>零 SQLite，<code>worker.yaml</code> 仅 3 行必填，<code>projects.yaml</code> 可选覆盖；<code>control</code> 纯内存重建全局状态，<code>worker</code> 归档自动裁剪（30 条 / 7 天）。</li>
+        <li><strong>两条线连起全部电脑。</strong>工作机连主控的 1 条 WebSocket 控制线负责报到、自动报模型清单、派单、进度与升级；1 个 HTTP 端口负责读文件、按需代码/文件 MCP、<code>/mcp/cua</code> 和本机免密 Hook 回调（主控本机目录 <code>control-local</code> 也可不改权限直接开跑）。</li>
+        <li><strong>自动拿模型清单，零手抄 ID。</strong>工作机通过 ACP 协议和 <code>codex app-server</code> 自动向工具问出支持的模型与思考档位，上报给主控直接填进侧边栏下拉框。</li>
+        <li><strong>两层 CUA 选模点火。</strong>外层 <code>cua_ignite</code> 用便宜够用的视觉小模型点开桌面软件、切换这次指定的主力模型和思考档位、贴进任务发走后立刻退出；里层桌面软件用自带浏览器和界面干活，做完触发本机 Hook 或 <code>.done</code> 文件通知。</li>
+        <li><strong>普通毛病内部修，大事才找你。</strong>底座程序自动接力、多路检查全部收齐再一起看；没破方案边界的小毛病主控内部安排集中返工（连修 2 轮不过强制叫停），只留确认计划、亲眼看样稿、卡死取舍和最终验收 4 种事找你拍板。</li>
       </ul>
     </section>
     <section class="card">
-      <h2>工作机 <code>worker</code> 的两种执行模式</h2>
+      <h2>三种叫醒工具的方式与配置分工</h2>
       <ul>
-        <li><strong>后台模式（<code>background</code>）—— 叫 CLI / ACP 干活。</strong>不需要图形界面的编码、构建、测试全走这里；按内置默认模板脱离进程树托管运行，重启 <code>worker</code> 不打断在途任务。</li>
-        <li><strong>桌面模式（<code>desktop</code>）—— 驱动带界面的桌面软件。</strong>针对必须用内置浏览器或界面交互的任务；<code>worker</code> 负责锁桌面、托盘人工避让（<code>mygo</code>）和接收本机免鉴权 Hook 回调。</li>
+        <li><strong>ACP 通用通道（CLI 主力）：</strong>统一驱动 <code>z-cli acp</code>（<code>zcode-cli</code>）、<code>agy-cli</code>、<code>codebuddy</code>、<code>dsh</code> 以及未来的 ACP 工具，独立跑在后台，重启 <code>worker</code> 也不中断。</li>
+        <li><strong>Codex 专用通道（CLI 特例）：</strong>单独封装 <code>codex exec --json</code> / <code>resume</code> 和 <code>codex app-server</code> 模型探测，对上呈现统一操作体验。</li>
+        <li><strong>两层 CUA 桌面通道（GUI / 浏览器）：</strong>打通 Antigravity App、ChatGPT Desktop、ZCode Desktop（与 <code>z-cli acp</code> 严格分开），配 <code>mygo</code> 托盘开关，人一接管鼠标软件立刻停手让位。</li>
       </ul>
       <div class="plat-grid">
-        <div class="plat"><h4>纯 Go + mygo 托盘</h4><p>零 CGO 交叉编译；Windows、macOS 与 Linux 桌面配托盘指示与一键暂停，Linux 无头机纯后台。</p></div>
-        <div class="plat"><h4>验收前零提交</h4><p>用临时 Git 索引算代码树哈希（内容编号）定格待验状态，复验核对防漂移，验收后直接生成正式提交。</p></div>
-        <div class="plat"><h4>外部工具零耦合</h4><p>版本不一致仅软告警不断连；与外部记忆系统（如 Hindsight）完全解耦，按需独立搭配。</p></div>
+        <div class="plat"><h4>配置和界面分开</h4><p>主机地址、密钥、预设和流程放 YAML；顶部切换预设和每步下拉改模型放侧边栏。</p></div>
+        <div class="plat"><h4>内容编号双兼容</h4><p>Git 仓库用临时索引算树哈希（验收前不 commit）；普通文件夹算 SHA-256 清单指纹。</p></div>
+        <div class="plat"><h4>环境装配三原则</h4><p>工具自带默认能用；防剧透按需屏蔽；个人全局 Skill 集中分发、重型 MCP 用完就撤。</p></div>
       </div>
     </section>
   </div>
 
-  <!-- 图例统一放在页面底部 -->
   <footer class="legend">
     <h2>图例</h2>
     <div class="legend-grid">
-      <div class="legend-item"><span class="swatch box2"></span><p><strong>虚线大框 — 一台独立电脑。</strong>框顶写着机器角色与 <code>dist-agent</code> 常驻方式；跨框的线代表跨主机通讯。</p></div>
-      <div class="legend-item"><span class="swatch"></span><p><strong>绿色实线 — WS 控制面（+ 桌面 <code>/mcp/cua</code>）。</strong>工作机主动出站连主控的 WebSocket 通道，承载派单、事件、对账、配置同步与升级；桌面机同时经 <code>/mcp/cua</code> 接收主控点火。</p></div>
-      <div class="legend-item"><span class="swatch rose-dash"></span><p><strong>洋红虚线 — 远程代码 MCP。</strong>主控工具经本机反代连接 Linux <code>worker</code> 转发的 Serena / DesktopCommanderMCP，高效读代码并允许写入少量设计文档。</p></div>
-      <div class="legend-item"><span class="swatch blue"></span><p><strong>蓝色实线 — Web 界面 / 后台模式。</strong>用户经 Web 与主控对话；框内蓝线表示 <code>worker</code> 以后台模式（ACP/CLI）拉起本地智能体。</p></div>
-      <div class="legend-item"><span class="swatch dash"></span><p><strong>黄色虚线 — 远程桌面。</strong>用户亲自接管某台电脑的桌面应用时走的路，点托盘暂停即可让智能体避让。</p></div>
-      <div class="legend-item"><span class="swatch amber-solid"></span><p><strong>黄色块 / 黄色实线 — 桌面模式（CUA 点火 + Hook 回收）。</strong>主控子智能体点火发起，桌面端用自带能力干活，完成后通过本机 Hook 通知 <code>worker</code>。</p></div>
-      <div class="legend-item"><span class="swatch box-blue"></span><p><strong>蓝色框 — <code>dsh-dist-agent + control</code>。</strong>主控侧由极薄 DSH 插件拉起的纯 Go <code>control</code> 模式总控台。</p></div>
-      <div class="legend-item"><span class="swatch box"></span><p><strong>绿色框 — <code>dist-agent worker</code>。</strong>每台工作机上的纯 Go 常驻程序（兼任任务执行与 MCP 网关）。</p></div>
-      <div class="legend-item"><span class="swatch box3"></span><p><strong>小虚线框 — 项目文件。</strong>项目正式代码副本所在位置（Linux 主工作机已画出；Windows 客户端正式副本同样在 Windows 本机）。</p></div>
-      <div class="legend-item"><span class="swatch thin"></span><p><strong>黑色 / 绿色细实线 — 本机内部调用。</strong>主控本机免鉴权桥接、本地后台调用、MCP 托管与本地文件读写。</p></div>
-      <div class="legend-item"><span class="swatch" style="border-color:var(--ink);border-top-width:0;font-weight:700;color:var(--ink);width:auto;margin-top:2px">1–6</span><p><strong>带圈数字 1–6 — 典型开发场景示例。</strong>按开发先后顺序标在实际被调用的工具上，详见下方说明。</p></div>
+      <div class="legend-item"><span class="swatch box2"></span><p><strong>虚线大框 — 一台独立电脑。</strong>框顶标出机器角色与 <code>dist-agent</code> 常驻方式；跨框连线代表跨电脑通讯。</p></div>
+      <div class="legend-item"><span class="swatch"></span><p><strong>绿色实线 — WS 控制线（+ 模型清单 / <code>/mcp/cua</code>）。</strong>负责派单、自动报模型清单、事件、断线核对、同步与升级。</p></div>
+      <div class="legend-item"><span class="swatch rose-dash"></span><p><strong>洋红虚线 — 远程查文件 / 代码 MCP。</strong>主控经本机免密反代连向 Linux <code>worker</code> 托管的只读/按需文件工具。</p></div>
+      <div class="legend-item"><span class="swatch blue"></span><p><strong>蓝色实线 — Web 界面 / 命令行工具。</strong>你在网页选预设和下拉调模型；框内蓝线表示 <code>worker</code> 经 ACP / Codex 调起命令行助手。</p></div>
+      <div class="legend-item"><span class="swatch dash"></span><p><strong>黄色虚线 — 远程桌面。</strong>你亲自打开桌面软件修改或排查时走的路，托盘点一下暂停智能体立刻让位。</p></div>
+      <div class="legend-item"><span class="swatch amber-solid"></span><p><strong>黄色块 / 黄色实线 — 两层 CUA 桌面模式。</strong>便宜小模型点火并在界面选好目标模型与思考档位，做完通过本机 Hook 或 <code>.done</code> 回调。</p></div>
+      <div class="legend-item"><span class="swatch box-blue"></span><p><strong>蓝色框 — <code>dsh-dist-agent + control</code>。</strong>主控侧极薄 DSH 插件与纯 Go <code>control</code> 总控程序。</p></div>
+      <div class="legend-item"><span class="swatch box"></span><p><strong>绿色框 — <code>dist-agent worker</code>。</strong>每台工作机上的常驻执行器、环境装配器与 MCP 网关。</p></div>
+      <div class="legend-item"><span class="swatch box3"></span><p><strong>小虚线框 — 项目 / 资料目录。</strong>正式文件所在地（Git 仓库算树哈希、普通文件夹算 SHA-256 清单指纹）。</p></div>
+      <div class="legend-item"><span class="swatch thin"></span><p><strong>黑色 / 绿色细实线 — 本机内部调用。</strong>本机免密桥接、本地执行工具、MCP 托管与本地读写。</p></div>
+      <div class="legend-item"><span class="swatch" style="border-color:var(--ink);border-top-width:0;font-weight:700;color:var(--ink);width:auto;margin-top:2px">1–6</span><p><strong>带圈数字 1–6 — 典型协作场景示例。</strong>按流程顺序标在实际干活的工具节点上。</p></div>
     </div>
 
-    <h2 style="margin-top:24px">六个典型开发场景示例（对应图上编号 1–6）</h2>
+    <h2 style="margin-top:24px">六个典型协作场景示例（对应图上编号 1–6）</h2>
     <div class="scenario-list">
-      <div class="scenario-item"><span class="badge">1</span><p><strong>概要设计（主控本机 · 后台模式）。</strong>主控通过内置 <code>worker</code> 调用本机 Codex CLI 做方案设计；经 Linux <code>worker</code> 转发的远程代码 MCP 查代码并写入少量设计文档。</p></div>
-      <div class="scenario-item"><span class="badge">2</span><p><strong>用户交互打磨（主控本机 · 桌面模式）。</strong>主控 <code>cua_ignite</code> 子代理触发本机 Antigravity App，由其用自带内置浏览器打磨交互原型，完成后经本机 Hook 回报；读代码同样走远程代码 MCP。</p></div>
-      <div class="scenario-item"><span class="badge">3</span><p><strong>后端服务开发（Linux 主工作机 · 后台模式）。</strong>主控经 WebSocket 派单给 Linux <code>worker</code>，在代码所在地本地调用 Codex CLI 完成编码、编译和测试。</p></div>
-      <div class="scenario-item"><span class="badge">4</span><p><strong>Web 界面开发（Linux 主工作机 · 后台模式）。</strong>主控经 Linux <code>worker</code> 以 ACP/CLI 方式调用 Antigravity CLI，与场景 3 共用 Linux 本机的同一份正式代码副本。</p></div>
-      <div class="scenario-item"><span class="badge">5</span><p><strong>Windows 客户端开发（Windows 工作机 · 桌面模式）。</strong>主控经 Windows <code>worker</code> 登记任务并由 CUA 点火触发 ChatGPT Desktop，由其用自带能力开发客户端；正式副本就在 Windows 本机，跨组件汇合只在验收通过后走 Git。</p></div>
-      <div class="scenario-item"><span class="badge">6</span><p><strong>独立用户走查示例：Web 界面测试（macOS 桌面机 · 桌面模式）。</strong>主控经 macOS <code>worker</code> 锁桌面并由 CUA 点火触发无记忆的 ChatGPT Desktop，由其用自带能力从真实用户视角体验界面（只用界面、不改代码）。注：独立用户走查本身不限于图形界面，非界面产品可走后台模式。</p></div>
+      <div class="scenario-item"><span class="badge">1</span><p><strong>出方案 / 深度调研（主控本机 · 后台模式）。</strong>通过内置 <code>worker</code> 调用本机 Codex 专用通道做分析或定方案，经远程 MCP 只读查阅远端资料或修改少量文档。</p></div>
+      <div class="scenario-item"><span class="badge">2</span><p><strong>网页或交互样稿（主控本机 · 两层 CUA）。</strong><code>cua_ignite</code> 用固定小视觉模型打开 Antigravity App 并切好指定模型与思考档位后退出，由软件自带浏览器打磨样稿并 Hook 回调。</p></div>
+      <div class="scenario-item"><span class="badge">3</span><p><strong>工程实现 / 数据处理（Linux 主工作机 · Codex 专用通道）。</strong>经 WS 控制线派单到文件所在机器，本地跑 Codex CLI 完成编码、脚本计算或测试。</p></div>
+      <div class="scenario-item"><span class="badge">4</span><p><strong>文档写作与独立检查（Linux 主工作机 · ACP 通用通道）。</strong>同一套 ACP 驱动调用 <code>z-cli acp</code>（<code>zcode-cli</code>）、<code>agy-cli</code> 或 <code>codebuddy</code>，模型和思考档位自动探测；与场景 3 共用正式目录。</p></div>
+      <div class="scenario-item"><span class="badge">5</span><p><strong>Windows 客户端或桌面操作（Windows 工作机 · 两层 CUA）。</strong>外层选模点火后让 ChatGPT / ZCode Desktop（与命令行 <code>z-cli acp</code> 分开）用自带能力干活；正式目录在 Windows 本机，验收后走 Git 汇合。</p></div>
+      <div class="scenario-item"><span class="badge">6</span><p><strong>外行视角独立试用 / 读者盲测（macOS 体验机 · 两层 CUA + 防剧透）。</strong>锁住桌面开无痕新对话，屏蔽内部草稿、源码和外部记忆，按指定模型用自带浏览器真实试用并经 Hook 传回反馈。</p></div>
     </div>
-    <p class="foot-note">读图顺序：先看四个虚线大框（四台电脑），再看跨框连线（用户经 Web 找主控派活、看代码走 VS Code SSH；主控与各机走绿色 WebSocket 控制面与洋红远程代码 MCP），最后看框内连线（各机 <code>worker</code> 按后台或桌面模式执行并经事件/Hook 回报）。注：流程里的「独立技术审查」通过新开只读会话复用现有智能助手并在 MCP 网关层开启只读门控完成，不单独占用一个独立工具框。</p>
+    <p class="foot-note">说明：中途如果遇到模型额度用完或表现变笨，不用搬运旧聊天记录，主控直接换一个新模型开干净新对话，拿着目标、锁定方案和磁盘现有改动摘要接着干。</p>
   </footer>
 
 </div>

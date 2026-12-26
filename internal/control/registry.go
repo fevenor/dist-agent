@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +14,7 @@ import (
 	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 	"dist-agent/internal/worker"
+	"fmt"
 	"github.com/bmatcuk/doublestar/v4"
 	"github.com/coder/websocket"
 )
@@ -36,6 +37,10 @@ type TaskView struct {
 	State             protocol.TaskState    `json:"state"`
 	StartedAt         time.Time             `json:"started_at,omitempty"`
 	UpdatedAt         time.Time             `json:"updated_at,omitempty"`
+	DeadlineAt        time.Time             `json:"deadline_at,omitzero"`
+	DeadlineRevision  int                   `json:"deadline_revision,omitempty"`
+	LastProgressAt    time.Time             `json:"last_progress_at,omitzero"`
+	TimeoutSource     string                `json:"timeout_source,omitempty"`
 	OutOfScopeWarning bool                  `json:"out_of_scope_warning"`
 	OutOfScopeFiles   []string              `json:"out_of_scope_files,omitempty"`
 }
@@ -84,11 +89,20 @@ type peer struct {
 }
 type Control struct {
 	diskProjects       map[string]bool
+	discoveredProjects map[string]bool
+	sessionProjects    map[string]bool
+	corruptedWorkflows map[string]string
+	entryProbes        map[string]protocol.EntryProbeResult
+	noProgressNotified map[string]time.Time
 	writes             map[grantKey]writeGrant
 	flowMu             sync.Mutex
 	flowWake           chan struct{}
 	grants             map[grantKey]time.Time
 	runCtx             context.Context
+	runCancel          context.CancelFunc
+	shutdownFn         func()
+	ManagedBy          string
+	WithTray           bool
 	backgroundWG       sync.WaitGroup
 	stopping           bool
 	Home, Version      string
@@ -103,6 +117,7 @@ type Control struct {
 	nextSync, lastSync time.Time
 	workflows          map[string]Workflow
 	projectViews       map[string]ProjectView
+	activePreset       string
 	Config             defaults.ControlConfig
 	Local              *worker.Worker
 	mu                 sync.Mutex
@@ -126,6 +141,11 @@ func New(home string, c defaults.ControlConfig, version string) (*Control, error
 	}
 	s := &Control{flowWake: make(chan struct{}, 1), configured: make(map[string]map[string]string), waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
 	s.diskProjects = map[string]bool{}
+	s.discoveredProjects = map[string]bool{}
+	s.sessionProjects = map[string]bool{}
+	s.corruptedWorkflows = map[string]string{}
+	s.entryProbes = map[string]protocol.EntryProbeResult{}
+	s.noProgressNotified = map[string]time.Time{}
 	for _, p := range projects {
 		s.diskProjects[p.ID] = true
 		s.projects[p.ID] = p
@@ -144,11 +164,33 @@ func New(home string, c defaults.ControlConfig, version string) (*Control, error
 		}
 	}
 	s.ConfigPath = home + "/control.yaml"
+	if e = s.loadPersistedState(); e != nil {
+		return nil, e
+	}
 	if e = s.loadWorkflows(); e != nil {
 		return nil, e
 	}
 	return s, nil
 }
+func (s *Control) SetShutdown(fn func()) {
+	s.mu.Lock()
+	s.shutdownFn = fn
+	s.mu.Unlock()
+}
+
+func (s *Control) triggerShutdown() {
+	s.mu.Lock()
+	fn := s.shutdownFn
+	runCancel := s.runCancel
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	if runCancel != nil {
+		runCancel()
+	}
+}
+
 func (s *Control) Project(id string) defaults.Project {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -323,6 +365,24 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 			ev.Facts = run.Facts
 		}
 		tasksChanged = s.recordAtLocked(h.HostID, q, ev, run.StartedAt, run.UpdatedAt, false) || tasksChanged
+		if tv, exists := s.tasks[run.DispatchID]; exists {
+			if !run.DeadlineAt.IsZero() {
+				tv.DeadlineAt = run.DeadlineAt
+			}
+			if run.DeadlineRevision > tv.DeadlineRevision {
+				tv.DeadlineRevision = run.DeadlineRevision
+			}
+			if !run.LastProgressAt.IsZero() && run.LastProgressAt.After(tv.LastProgressAt) {
+				tv.LastProgressAt = run.LastProgressAt
+			}
+			if run.TimeoutSource != "" {
+				tv.TimeoutSource = run.TimeoutSource
+			}
+			s.tasks[run.DispatchID] = tv
+		}
+		if run.Request != nil && run.Request.WorkflowID != "" && protocol.IsTerminal(ev.Event) {
+			s.confirmStageTerminalLocked(run.Request.WorkflowID, run.Request.StageID, run.DispatchID, ev.Event)
+		}
 	}
 	for _, run := range h.ActiveRuns {
 		recordRun(run)
@@ -364,6 +424,14 @@ func (s *Control) hello(h protocol.HostHello, p *peer) error {
 			project.RelPath = info.RelPath
 		}
 		projects[info.ID] = project
+		// R16：显式区分 Worker 自动发现来源。
+		if s.discoveredProjects == nil {
+			s.discoveredProjects = map[string]bool{}
+		}
+		s.discoveredProjects[info.ID] = true
+		if _, exists := s.projects[info.ID]; !exists {
+			s.projects[info.ID] = project
+		}
 	}
 	for id := range s.projects {
 		project := s.projectLocked(id)
@@ -439,7 +507,21 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 	if started.IsZero() {
 		started = old.StartedAt
 	}
-	t := TaskView{StartedAt: started, UpdatedAt: updated, Request: q, Event: e, State: protocol.DeriveTaskState(s.hosts[host].State, e.Facts, e.Event)}
+	t := TaskView{
+		StartedAt:        started,
+		UpdatedAt:        updated,
+		DeadlineAt:       old.DeadlineAt,
+		DeadlineRevision: old.DeadlineRevision,
+		LastProgressAt:   old.LastProgressAt,
+		TimeoutSource:    firstString(q.TimeoutSource, old.TimeoutSource),
+		Request:          q,
+		Event:            e,
+		State:            protocol.DeriveTaskState(s.hosts[host].State, e.Facts, e.Event),
+	}
+	if !e.LastProgressAt.IsZero() && e.LastProgressAt.After(t.LastProgressAt) {
+		t.LastProgressAt = e.LastProgressAt
+		delete(s.noProgressNotified, e.DispatchID)
+	}
 	if t.StartedAt.IsZero() {
 		t.StartedAt = t.UpdatedAt
 	}
@@ -472,8 +554,11 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 		return false
 	}
 	s.tasks[e.DispatchID] = t
-	// 实时运行变更总是参与事件判定；hello 回填仅在 control 已跟踪的任务因此发生状态变化时参与，
-	// 未跟踪任务的历史回填（重启后首次登记、RecentRuns 归档回填）不产生事件。
+	// R04：任务终态先写回对应 blocked 阶段台账，再允许后续裁剪。
+	if q.WorkflowID != "" && protocol.IsTerminal(e.Event) {
+		s.confirmStageTerminalLocked(q.WorkflowID, q.StageID, e.DispatchID, e.Event)
+	}
+	// 实时运行变更总是参与判定；终态释放槽位也唤醒等待队列。
 	if f, exists := s.workflows[q.WorkflowID]; exists && f.Mode == "automatic" {
 		select {
 		case s.flowWake <- struct{}{}:
@@ -481,6 +566,12 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 		}
 	} else if notify || (ok && old.State != t.State) {
 		s.recordTransitionLocked(e.DispatchID, old, ok, t, "")
+	}
+	if protocol.IsTerminal(e.Event) {
+		select {
+		case s.flowWake <- struct{}{}:
+		default:
+		}
 	}
 	if notify {
 		s.trimTerminalTasksLocked(time.Now())
@@ -494,20 +585,23 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 // （如断线期间任务完成，重连后仍须唤醒派单会话），重启后的首次登记与归档回填不会重放旧任务。
 // 无角色确认阶段沿用上一派单，决策事件须额外按阶段和决定去重。
 func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known bool, t TaskView, decision string) {
-	switch t.State {
-	case protocol.StateCompleted, protocol.StateFailed, protocol.StateCancelled, protocol.StateWaitingInput, protocol.StatePaused:
-	case protocol.StateUnknown:
-		if decision != "unknown" {
+	isWorkflowEvent := decision == "needs_ignition" || decision == "waiting_triage" || decision == "waiting_user" || decision == "finished"
+	if !isWorkflowEvent {
+		switch t.State {
+		case protocol.StateCompleted, protocol.StateFailed, protocol.StateCancelled, protocol.StateWaitingInput, protocol.StatePaused:
+		case protocol.StateUnknown:
+			if decision != "unknown" {
+				return
+			}
+		default:
 			return
 		}
-	default:
-		return
 	}
 	if known && old.State == t.State {
 		return
 	}
 	for _, event := range s.taskEvents {
-		if event.DispatchID == dispatchID && event.State == string(t.State) && event.Decision == decision && (decision == "" || event.StageID == t.Request.StageID) {
+		if event.WorkflowID == t.Request.WorkflowID && event.DispatchID == dispatchID && event.State == string(t.State) && event.Decision == decision && (decision == "" || event.StageID == t.Request.StageID) {
 			return
 		}
 	}
@@ -568,11 +662,62 @@ func (s *Control) waitChannelLocked() <-chan struct{} {
 	}
 	return s.waitCh
 }
+func (s *Control) confirmStageTerminalLocked(workflowID, stageID, dispatchID, event string) {
+	f, ok := s.workflows[workflowID]
+	if !ok || f.Mode != "automatic" || !protocol.IsTerminal(event) {
+		return
+	}
+	changed := false
+	f.Stages = slices.Clone(f.Stages)
+	for i := range f.Stages {
+		st := &f.Stages[i]
+		if (stageID == "" || st.ID == stageID) && st.DispatchID == dispatchID && (st.AwaitingTerminal || st.Status == "blocked" || st.Status == "running" || st.Status == "dispatching" || st.Status == "needs_ignition" || st.Status == "waiting_triage") {
+			if st.TerminalEvent == "" {
+				st.TerminalEvent = event
+				st.TerminalAt = time.Now().UTC()
+				st.AwaitingTerminal = false
+				changed = true
+			}
+		}
+	}
+	if changed {
+		if err := s.saveFlowLocked(&f); err != nil {
+			// 存盘失败保留原 awaiting 标记供下次对账重试。
+			return
+		}
+	}
+}
+
+func (s *Control) isAwaitingStageTerminalLocked(dispatchID string) bool {
+	for _, f := range s.workflows {
+		if f.Mode != "automatic" {
+			continue
+		}
+		for _, st := range f.Stages {
+			if st.DispatchID == dispatchID && st.AwaitingTerminal && st.TerminalEvent == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstString(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
 func (s *Control) trimTerminalTasksLocked(now time.Time) bool {
 	changed := false
 	ids := []string{}
 	for id, t := range s.tasks {
 		if !protocol.IsTerminal(t.Event.Event) {
+			continue
+		}
+		// R04：尚待流程确认终态写回台账的任务禁止提前裁剪。
+		if s.isAwaitingStageTerminalLocked(id) {
 			continue
 		}
 		if now.Sub(t.UpdatedAt) > defaults.ArchiveMaxAge {
@@ -737,9 +882,12 @@ func (s *Control) disconnected(host string, p *peer) {
 			t.UpdatedAt = time.Now().UTC()
 			s.tasks[id] = t
 			if f := s.workflows[t.Request.WorkflowID]; f.Mode == "automatic" {
-				if st := f.current(); st != nil && st.DispatchID == id && (st.Status == "running" || st.Status == "dispatching") {
-					t.Event.Summary = "工作机失联，等待核对原派单，禁止重派。"
-					s.decisionEventLocked(t, "unknown")
+				for _, st := range f.Stages {
+					if st.DispatchID == id && (st.Status == "running" || st.Status == "dispatching" || st.Status == "needs_ignition") {
+						t.Event.Summary = "工作机失联，等待核对原派单，禁止重派。"
+						s.decisionEventLocked(t, "unknown")
+						break
+					}
 				}
 			}
 		}
@@ -768,12 +916,63 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 	if !defaults.ValidID(q.ProjectID) {
 		return nil, errors.New("需要合法 project_id")
 	}
+	// R05：先核对已有 dispatch_id 的请求意图（包含归档回填缺少 prompt 的场景），再生成新编号。
+	s.mu.Lock()
+	_, registered := s.projects[q.ProjectID]
+	s.mu.Unlock()
+	p := s.Project(q.ProjectID)
+	if !registered && q.ProjectRelPath != "" {
+		if defaults.ValidRelative(q.ProjectRelPath) != nil {
+			return nil, errors.New("派单目录必须是合法相对路径")
+		}
+		p = defaults.Project{
+			ID:          q.ProjectID,
+			PrimaryHost: firstString(q.TargetHost, s.Config.DefaultPrimaryHost),
+			RelPath:     q.ProjectRelPath,
+			MCPBackend:  "none",
+		}
+	}
+	if q.DispatchID != "" {
+		s.mu.Lock()
+		existing, found := s.tasks[q.DispatchID]
+		s.mu.Unlock()
+		if found {
+			orig := existing.Request
+			if orig.Payload.Prompt == "" && q.Payload.Prompt != "" {
+				// 归档握手可能省略了 prompt，向原工作机取回原始请求核验。
+				data, err := s.Call(ctx, orig.TargetHost, "task.request", map[string]string{"dispatch_id": q.DispatchID})
+				if err != nil {
+					return nil, errors.New("无法核验已有 dispatch_id 的原始请求，拒绝盲目重派")
+				}
+				var fetched protocol.TaskDispatch
+				if json.Unmarshal(data, &fetched) != nil || fetched.DispatchID != q.DispatchID {
+					return nil, errors.New("原工作机未返回可核验的任务原文")
+				}
+				orig = fetched
+			}
+			if !sameDispatchIntent(orig, q, p) {
+				return nil, errors.New("dispatch_id 已用于不同任务")
+			}
+			// 幂等重放复用原生成值，返回当前状态而非二次启动。
+			resp := map[string]any{
+				"dispatch_id":    q.DispatchID,
+				"task_id":        orig.TaskID,
+				"already_exists": true,
+				"event":          existing.Event.Event,
+				"facts":          existing.Event.Facts,
+			}
+			return json.Marshal(resp)
+		}
+	}
+	// R09：普通派单先解析项目主工作机，再选型；显式指定冲突主机时报错。
 	if !managed {
+		if q.TargetHost == "" {
+			q.TargetHost = p.PrimaryHost
+		}
 		if err := s.resolveExecution(&q); err != nil {
 			return nil, err
 		}
 	}
-	p := s.Project(q.ProjectID)
 	if q.TargetHost == "" {
 		q.TargetHost = p.PrimaryHost
 	}
@@ -790,7 +989,7 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 		if f.Mode == "automatic" && !managed {
 			return nil, errors.New("此流程由调度器派发，请通过流程决策推进")
 		}
-		if !ok || f.ProjectID != q.ProjectID || f.Status != "active" {
+		if !ok || f.ProjectID != q.ProjectID || (f.Status != "active" && f.Status != "running") {
 			return nil, errors.New("workflow_id 未关联当前项目的活跃流程")
 		}
 		if q.StageID != "" {
@@ -823,6 +1022,11 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 	}
 	if q.TimeoutSec <= 0 {
 		q.TimeoutSec = 3600
+		if q.TimeoutSource == "" {
+			q.TimeoutSource = "default"
+		}
+	} else if q.TimeoutSource == "" {
+		q.TimeoutSource = "request"
 	}
 	if q.Payload.CompletionMode == "" {
 		if q.Mode == "desktop" {
@@ -842,11 +1046,6 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 		s.mu.Unlock()
 		s.activityMu.Unlock()
 		return nil, err
-	}
-	if s.hosts[q.TargetHost].Draining {
-		s.mu.Unlock()
-		s.activityMu.Unlock()
-		return nil, errors.New("主机正在升级排水中，暂不接收新任务")
 	}
 	existing, found := s.tasks[q.DispatchID]
 	if found {
@@ -932,6 +1131,56 @@ func (s *Control) background(fn func(context.Context)) {
 	s.backgroundWG.Add(1)
 	s.mu.Unlock()
 	go func() { defer s.backgroundWG.Done(); fn(ctx) }()
+}
+
+// sameDispatchIntent 在填充默认 task_id/timeout 之前比较核心派单意图（R05）。
+func sameDispatchIntent(orig, next protocol.TaskDispatch, p defaults.Project) bool {
+	if orig.ProjectID != next.ProjectID {
+		return false
+	}
+	if next.TaskID != "" && orig.TaskID != next.TaskID {
+		return false
+	}
+	if next.TargetHost != "" && orig.TargetHost != "" && orig.TargetHost != next.TargetHost {
+		return false
+	}
+	if next.Mode != "" && orig.Mode != next.Mode {
+		return false
+	}
+	if next.SessionMode != "" && orig.SessionMode != next.SessionMode {
+		return false
+	}
+	if next.SessionID != "" && orig.SessionID != next.SessionID {
+		return false
+	}
+	if next.Role != "" && orig.Role != next.Role {
+		return false
+	}
+	if next.AgentName != "" && orig.AgentName != next.AgentName {
+		return false
+	}
+	if next.Payload.Prompt != "" && orig.Payload.Prompt != next.Payload.Prompt {
+		return false
+	}
+	if next.TimeoutSec > 0 && orig.TimeoutSec != next.TimeoutSec {
+		return false
+	}
+	if next.ProjectRelPath != "" && orig.ProjectRelPath != next.ProjectRelPath && next.ProjectRelPath != p.RelPath {
+		return false
+	}
+	if orig.VCSAndScope.ReadOnly != next.VCSAndScope.ReadOnly {
+		return false
+	}
+	if !slices.Equal(normalizeSet(orig.VCSAndScope.AllowedWritePaths), normalizeSet(next.VCSAndScope.AllowedWritePaths)) {
+		return false
+	}
+	if !slices.Equal(normalizeSet(orig.References), normalizeSet(next.References)) {
+		return false
+	}
+	if orig.VCSAndScope.BaselineCommit != "" && next.VCSAndScope.BaselineCommit != "" && orig.VCSAndScope.BaselineCommit != next.VCSAndScope.BaselineCommit {
+		return false
+	}
+	return true
 }
 
 func (s *Control) downloadURLFor(host, path string) string {

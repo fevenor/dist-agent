@@ -17,6 +17,7 @@ import (
 )
 
 type ProjectView struct {
+	Source          string               `json:"source,omitempty"` // disk | discovered | session
 	RemoteSkillMeta []protocol.SkillMeta `json:"-"`
 	HasAgentsMD     bool                 `json:"has_agents_md"`
 	RemotePath      string               `json:"remote_path,omitempty"`
@@ -179,8 +180,17 @@ func (s *Control) reloadProjects() error {
 	defer s.mu.Unlock()
 	for id, managed := range s.diskProjects {
 		if managed && !ids[id] {
-			delete(s.projects, id)
 			delete(s.projectViews, id)
+			// R16：移除磁盘覆盖后，若该项仍处于发现态或会话态，则回退保留其来源而不误删。
+			if s.discoveredProjects[id] || s.sessionProjects[id] {
+				if p, ok := s.projects[id]; ok {
+					p.References = nil
+					p.Workflow = ""
+					s.projects[id] = p
+				}
+			} else {
+				delete(s.projects, id)
+			}
 		}
 	}
 	for _, p := range list {

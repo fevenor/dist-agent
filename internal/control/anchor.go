@@ -401,6 +401,11 @@ func (s *Control) cleanOrphanTmp(now time.Time) error {
 	s.activityMu.Lock()
 	defer s.activityMu.Unlock()
 	s.mu.Lock()
+	if len(s.corruptedWorkflows) > 0 {
+		// R08：存在无法识别归属的损坏台账时暂停孤儿临时目录破坏性清理。
+		s.mu.Unlock()
+		return nil
+	}
 	projects := make([]defaults.Project, 0, len(s.projects))
 	for _, p := range s.projects {
 		projects = append(projects, p)

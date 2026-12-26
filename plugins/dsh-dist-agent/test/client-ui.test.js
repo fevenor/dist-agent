@@ -256,10 +256,14 @@ test('shortSessionId strips the fixed session- prefix before taking the short ha
 test('client.js renders through views.js and leaves no scope switcher or superseded inline components behind', async () => {
   const source = await readFile(new URL('../src/client.js', import.meta.url), 'utf8');
   assert.match(source, /from '\.\/views\.js'/);
-  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'Formation', 'WorkflowDecision', 'References', 'Catalog', 'LogDrawer',
+  for (const component of ['PanelHeader', 'MainTabBar', 'WorkspaceContextBar', 'WorkflowCard', 'Formation', 'WorkflowDecision', 'LogDrawer',
     'OverviewTaskTreeSection', 'OverviewHostsSection', 'OverviewAssetsSection', 'SettingsView']) {
     assert.match(source, new RegExp(`\\bh\\(${component},`), component);
   }
+  assert.doesNotMatch(source, /\bReferences\b/);
+  assert.doesNotMatch(source, /\bOverviewWorkflowsSection\b/);
+  // 设置 Tab 只保留轻量热配置 SettingsView；旧版重型四层 YAML 编辑台不得回潮
+  assert.doesNotMatch(source, /\b(SettingsEditor|settings-editor)\b/);
   // Scope Switcher 及其残留状态已删除
   assert.doesNotMatch(source, /\b(selectedProject|setSelectedProject|setManualScope|manualScope|projectIds|projectMenuOpen|projectMenuRef)\b/);
   assert.doesNotMatch(source, /scope\.(session|workspace|global)['"`]/);

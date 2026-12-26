@@ -1,17 +1,31 @@
-# 必填仅以下 3 行，其余全部采用程序内置默认规则（升级二进制即更新默认规则）
+# 工作机配置文件 ~/.dist-agent/worker.yaml
+# 必填仅以下 3 行，其余全部用程序内置默认规则（升级二进制即自动更新默认模板）
 host_id: "linux-main"
 control_ws_url: "ws://192.168.1.10:7700/v1/ws"
 auth_token: "replace-with-strong-lan-token"
 
-# 以下全部为可选覆盖项（按需取消注释）
+# 以下全部可选（按需取消注释）
 # http_listen: "0.0.0.0:7710"
 # projects_root: "~/projects"
-# cua_enabled: false
-# max_code_processes: 2  # 本机代码 MCP 上游数，不含后台任务或上游自己的子进程
+# max_code_processes: 2           # 本机代码 MCP 上游最大并发数，不含后台子进程
+# cua_enabled: false                # 只有带屏幕、需要自动操作桌面软件的工作机才开 true
+# disabled_harnesses: ["dsh"]     # 屏蔽本机不用的工具（按规范化名匹配，z-cli 与 zcode-cli 视为同一入口）：不探测、不上报、不派单
 # overrides:
+#   # 自定义或覆盖命令行工具启动命令（内置已包含 codex-cli / agy-cli / zcode-cli / codebuddy / dsh）
 #   agent_templates:
-#     custom-cli:
-#       cmd: ["my-cli", "--cwd", "{{project_dir}}", "--prompt-file", "{{prompt_file}}"]
+#     my-acp-cli:
+#       driver: acp
+#       cmd: ["my-cli", "acp"]
+#   # 为受控桌面软件补充展示名和备用模型清单（无法自动探测时用于侧边栏选模）
+#   desktop_apps:
+#     zcode-desktop:
+#       display_name: "ZCode Desktop"
+#       models:
+#         - id: "glm-5"
+#           label: "GLM-5"
+#           reasoning_levels: ["low", "medium", "high"]
+#           default_reasoning: "high"
+#   # 自定义代码 MCP 上游参数
 #   mcp_upstreams:
 #     serena:
 #       idle_timeout_min: 3

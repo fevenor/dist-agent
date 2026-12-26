@@ -2,11 +2,14 @@ package control
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"dist-agent/internal/protocol"
+	"dist-agent/internal/worker"
 )
 
 func TestFlowRejectsMalformedTestCounts(t *testing.T) {
@@ -63,6 +66,59 @@ func TestFlowSharedDispatchDecisions(t *testing.T) {
 		if ev.Decision != want || ev.StageID != []string{"review", "accept", "deliver", "deliver"}[i] || (i > 0 && ev.OwnerSessionID != "other") || ev.Verdict != "pass" {
 			t.Fatal(ev)
 		}
+	}
+}
+
+func TestFinalAutoStageCompletesWorkflowWithoutManualAdvance(t *testing.T) {
+	s := routeControl(t)
+	stage := WorkflowStage{ID: "review", Role: "reviewer", Status: "running", Decision: "auto", DispatchID: "dsp-final"}
+	f := Workflow{
+		WorkflowID: "wf-final-auto", ProjectID: "demo", Mode: "automatic", Status: "active",
+		CurrentStage: stage.ID, DecisionOwner: "main", Input: &WorkflowInput{Prompt: "finish"},
+		Stages: []WorkflowStage{stage},
+	}
+	task := TaskView{
+		Request: f.buildTask(stage), State: protocol.StateCompleted, UpdatedAt: time.Now(),
+		Event: protocol.TaskEvent{Event: "completed", DispatchID: stage.DispatchID, Summary: "review passed", StructuredResult: map[string]any{"verdict": "pass"}},
+	}
+	if err := s.consumeLocked(&f, task); err != nil {
+		t.Fatal(err)
+	}
+	if f.Status != "completed" || f.CurrentStage != "" || f.Stages[0].Status != "done" {
+		t.Fatalf("final automatic stage did not complete the workflow: %+v", f)
+	}
+	if len(s.taskEvents) != 1 || s.taskEvents[0].Decision != "finished" {
+		t.Fatalf("finished workflow did not emit one terminal decision callback: %+v", s.taskEvents)
+	}
+}
+
+func TestLoadWorkflowsFinalizesLegacyEmptyCurrentStage(t *testing.T) {
+	s := testControl(t)
+	f := Workflow{
+		WorkflowID: "wf-final-recovery", ProjectID: "demo", Mode: "automatic", Status: "active",
+		CurrentStage: "", Input: &WorkflowInput{Prompt: "finish"},
+		Stages: []WorkflowStage{{ID: "implement", Role: "implementer-acp", Status: "done", Verdict: "pass"}},
+	}
+	path := filepath.Join(s.Home, "workflows", f.WorkflowID+".json")
+	if err := worker.WriteJSON(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.loadWorkflows(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Workflow
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Status != "completed" || saved.CurrentStage != "" {
+		t.Fatalf("legacy completed flow was not finalized: %+v", saved)
+	}
+	if _, ok := s.workflows[f.WorkflowID]; ok {
+		t.Fatal("completed workflow should not be reloaded as active")
 	}
 }
 

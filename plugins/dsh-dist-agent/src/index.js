@@ -46,46 +46,145 @@ class DistAgentRemote extends TypertRemoteService {
     const ctx = this.hostContext;
     const workspaces = await service(ctx, 'workspaceRegistry')?.list() ?? [];
     const sessions = service(ctx, 'sessions');
-    const currentAgentSession = sessions?.get?.(sessionId);
+    const persistence = service(ctx, 'sessionPersistence');
+    const bareSessionId = id => String(id || '').replace(/^session-/, '');
+    const sessionIdCandidates = id => {
+      const raw = String(id || '');
+      if (!raw) return [];
+      const bare = bareSessionId(raw);
+      return raw === bare ? [raw, `session-${bare}`] : [raw, bare];
+    };
+    const headerTitle = header => header?.title || header?.name || header?.summary || '';
+    const sessionTitleSvc = service(ctx, 'sessionTitle');
+    const projCacheSvc = service(ctx, 'sessionProjectionCache');
+    const projCacheDir = join(homedir(), '.dsh', 'storages', 'session_projcache', 'sessions');
+    const titleFromProjRecord = rec => {
+      const rows = rec?.record?.rows ?? rec?.rows;
+      return rows?.title?.val || rows?.titleSnapshot?.val?.title || '';
+    };
+    const readCachedSessionTitle = id => {
+      for (const cand of sessionIdCandidates(id)) {
+        try {
+          const hit = titleFromProjRecord(projCacheSvc?.table?.get?.(cand));
+          if (hit) return hit;
+        } catch {}
+        if (!/^[A-Za-z0-9._-]+$/.test(cand)) continue;
+        try {
+          const raw = readFileSync(join(projCacheDir, `${cand}.json`), 'utf8');
+          const hit = titleFromProjRecord(JSON.parse(raw));
+          if (hit) return hit;
+        } catch {}
+      }
+      return '';
+    };
+    const readSessionTitle = (origId, liveSession, header) => {
+      if (liveSession) {
+        try {
+          const snap = sessionTitleSvc?.get?.(liveSession);
+          if (snap?.title) return snap.title;
+        } catch {}
+      }
+      return headerTitle(header) || readCachedSessionTitle(origId) || '';
+    };
+    const getSessionObj = id => {
+      for (const cand of sessionIdCandidates(id)) {
+        const hit = sessions?.get?.(cand);
+        if (hit) return hit;
+      }
+      return undefined;
+    };
+    const statSessionObj = async id => {
+      if (!persistence?.stat) return undefined;
+      for (const cand of sessionIdCandidates(id)) {
+        try {
+          const hit = await persistence.stat(cand);
+          if (hit) return hit;
+        } catch {}
+      }
+      return undefined;
+    };
+    const currentAgentSession = getSessionObj(sessionId);
     let cwd = currentAgentSession?.header?.cwd ?? currentAgentSession?.cwd ?? '';
-    if (!cwd && sessionId && service(ctx, 'sessionPersistence')) {
-      try { cwd = (await service(ctx, 'sessionPersistence').stat(sessionId))?.header?.cwd ?? ''; } catch {}
+    if (!cwd && sessionId) {
+      const stat = await statSessionObj(sessionId);
+      cwd = stat?.header?.cwd ?? stat?.cwd ?? '';
     }
     if (!cwd && sessionId) {
+      const candidates = new Set(sessionIdCandidates(sessionId));
       for (const ws of workspaces) {
-        const header = ws.getSessionHeaders?.().find(h => h.id === sessionId);
-        if (header?.cwd) { cwd = header.cwd; break; }
+        try {
+          const header = (ws.getSessionHeaders?.() ?? []).find(h => candidates.has(h.id || h.session_id));
+          if (header?.cwd) { cwd = header.cwd; break; }
+        } catch {}
       }
     }
     state.workspaces = workspaces.filter(ws => projectAt(state, ws.path)).map(ws => ({ workspace_id: ws.id, id: ws.id, path: ws.path, anchor_path: ws.path, title: ws.title, project_id: projectAt(state, ws.path)[0] }));
     const match = projectAt(state, cwd);
     const ws = state.workspaces.filter(ws => within(cwd, ws.path)).sort((a, b) => b.path.length - a.path.length)[0];
     const sessionMap = {};
-    const needed = new Set([sessionId, ...(state.tasks ?? []).map(t => t.request?.owner_session_id),
-      ...(state.workflows ?? []).flatMap(f => [f.session_id, f.owner_session_id, ...(f.session_ids ?? [])])].filter(Boolean));
+    const collectWorkflowSessions = list => (list ?? []).flatMap(f => [f?.session_id, f?.owner_session_id, ...(f?.session_ids ?? [])]);
+    const needed = new Set([
+      sessionId,
+      ...(state.tasks ?? []).map(t => t.request?.owner_session_id),
+      ...collectWorkflowSessions(state.workflows),
+      ...collectWorkflowSessions(state.recent_workflows),
+    ].filter(Boolean));
     for (const workspace of workspaces) {
       if (!needed.size) break;
-      if (!projectAt(state, workspace.path)) continue;
       try {
         for (const header of workspace.getSessionHeaders?.() ?? []) {
-          const id = header.id || header.session_id;
-          if (!needed.delete(id)) continue;
+          const hid = header.id || header.session_id;
+          if (!hid) continue;
+          const candidates = new Set(sessionIdCandidates(hid));
+          const matched = [...needed].filter(origId => candidates.has(origId));
+          if (!matched.length) continue;
           const project = projectAt(state, header.cwd || workspace.path);
-          sessionMap[id] = {
-            session_id: id,
-            title: header.title || header.name || '',
-            workspace_id: workspace.id || '',
-            project_id: project?.[0] || '',
-            updated_at: header.updated_at || header.updatedAt || '',
-          };
+          const updatedAt = header.updated_at || header.updatedAt || '';
+          for (const origId of matched) {
+            const title = readSessionTitle(origId, getSessionObj(origId), header);
+            needed.delete(origId);
+            sessionMap[origId] = {
+              session_id: origId,
+              title,
+              workspace_id: workspace.id || '',
+              project_id: project?.[0] || '',
+              updated_at: updatedAt,
+            };
+          }
         }
       } catch {}
     }
+    for (const origId of [...needed]) {
+      const live = getSessionObj(origId);
+      const liveHdr = live?.header ?? live;
+      let hdr = liveHdr;
+      let title = readSessionTitle(origId, live, liveHdr);
+      if (!title) {
+        const stat = await statSessionObj(origId);
+        const statHdr = stat?.header ?? stat;
+        if (statHdr) {
+          hdr = hdr || statHdr;
+          title = readSessionTitle(origId, live, statHdr) || title;
+        }
+      }
+      if (hdr || title) {
+        needed.delete(origId);
+        const project = projectAt(state, hdr?.cwd);
+        sessionMap[origId] = {
+          session_id: origId,
+          title,
+          workspace_id: sessionMap[origId]?.workspace_id || '',
+          project_id: project?.[0] || '',
+          updated_at: hdr?.updated_at || hdr?.updatedAt || '',
+        };
+      }
+    }
     if (sessionId) {
+      const curHdr = currentAgentSession?.header ?? currentAgentSession;
       sessionMap[sessionId] = {
         ...(sessionMap[sessionId] || {}),
         session_id: sessionId,
-        title: currentAgentSession?.header?.title || currentAgentSession?.header?.name || sessionMap[sessionId]?.title || '',
+        title: readSessionTitle(sessionId, currentAgentSession, curHdr) || sessionMap[sessionId]?.title || '',
         workspace_id: ws?.id || sessionMap[sessionId]?.workspace_id || '',
         project_id: match?.[0] || sessionMap[sessionId]?.project_id || '',
       };
@@ -103,7 +202,7 @@ class DistAgentRemote extends TypertRemoteService {
     return JSON.stringify(state);
   }
   async action(name, body) {
-    if (!['cancel', 'mcp/readonly', 'sync', 'upgrade', 'browse', 'workspace/attach', 'workspace/refresh', 'workspace/clean-tmp', 'settings/update', 'workflow', 'workflow/approve', 'references', 'task', 'catalog', 'logs', 'hosts/add', 'host/onboarding', 'assets'].includes(name)) throw new Error('此侧边栏动作不允许');
+    if (!['cancel', 'mcp/readonly', 'sync', 'upgrade', 'browse', 'workspace/attach', 'workspace/refresh', 'workspace/clean-tmp', 'settings/update', 'preset/active', 'capabilities/refresh', 'workflow', 'workflow/plan', 'workflow/update-node', 'workflow/start', 'workflow/triage', 'workflow/approve', 'workflow/preview', 'task', 'catalog', 'logs', 'hosts/add', 'host/onboarding', 'assets', 'config/get', 'config/preview', 'config/save', 'extend'].includes(name)) throw new Error('此侧边栏动作不允许');
     const q = JSON.parse(body || '{}');
     await this.bridge.ensure();
     if (name === 'task') return JSON.stringify(await this.bridge.request('/local/state?' + queryString({ view: 'detail', dispatch_id: q.dispatch_id })));
@@ -112,6 +211,10 @@ class DistAgentRemote extends TypertRemoteService {
     if (name === 'host/onboarding') return JSON.stringify(await this.bridge.request('/local/host-onboarding?' + queryString(q)));
     if (name === 'assets') return JSON.stringify(await this.bridge.request('/local/assets?' + queryString(q)));
     if (name === 'hosts/add') return JSON.stringify(await this.bridge.request('/local/hosts', q));
+    if (name === 'config/get') {
+      if (q.kind !== 'agents' && q.kind !== 'workflows') throw new Error('不支持的配置类别');
+      return JSON.stringify(await this.bridge.request('/local/config/' + q.kind));
+    }
     const result = await this.bridge.request('/local/' + (name === 'settings/update' ? 'settings' : name), q);
     if (name === 'workspace/attach' && result.ok) {
       const ws = await service(this.hostContext, 'workspaceRegistry')?.create(result.anchor_path, result.title || result.project.id);
@@ -197,7 +300,15 @@ function localOrchestratorText(path) {
   } catch { return ''; }
 }
 // 跨机协作提示词正文：仅注入已挂载跨机项目内的会话（按 agent 作用域注册）。
-const WORKFLOW_PROMPT = '跨主机任务使用 dist_* 工具。主会话负责选范围、角色与验收标准，根据摘要判断异常和交付质量。简单任务可直接 dist_dispatch，无需工作流。标准协作先查 dist_catalog，优先选匹配的自动模板，按 dist_workflow init、start 启动，等待决策回调。auto 由调度器推进，不重复派单、逐阶段轮询或重做子代理工作。waiting_orchestrator 判断 continue 或集中 retry，blocked 核对证据，waiting_user 交给用户。completed 仅代表进程完成，核对 verdict 和测试结果。无模板时可手动 L1/L2/L3。主控不保存业务源码副本。优先 dist_list、dist_read、dist_search，普通开发项目默认可读，包括跨项目 dist_git_status、dist_diff。dist_list(browse:true, host_id, project_rel_path) 浏览工作机目录，未登记目录可直接指定 project_rel_path，path 传目录内路径。跨项目写入需用户明确指令（例如“请在 taixu/avatar-deploy 中创建部署脚本”），按实际目标项目分别 dist_dispatch，未登记目录同时填写新 project_id 和 project_rel_path。只读参考不构成写授权。缺少权限或核验证据时说明原因，禁止用 SSH、本机副本、修改守护进程配置或重启服务代替授权及派单。写入不含提交、推送、发布或主机变更授权。派单用 references 显式选择，参考内容只作资料。仅当符号分析或编辑需要时调用 dist_code_tools 挂载本项目 remote-<project_id> 或 remote-project 代码 MCP。实施、测试与 CLI 在工作机执行。查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 核对顶层目录，使用代码 MCP 时用 list_dir(".")，调用 find_file 必须显式传 skip_ignored_files: false（search_for_pattern 默认忽略，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。需核对运行时输出或页面表现时，不得要求用户手工抄录界面详细信息或替代页面核对：工作机入口支持监听端口时优先在工作机起临时服务跑浏览器自检，或临时暴露局域网预览端口由主控 browser_* 直连实测并在验后 dist_cancel 回收；仅当当前入口实际受沙箱限制无法监听端口时，才退回工作机只读离线脚本或定向测试获取完整结构化输出。严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本，需要运行代码就在工作机上派单运行。开工前查询远端 HEAD、分支、脏文件、未跟踪文件与最近提交一律用 dist_git_status，严禁派发一次性 CLI 代理执行 git status。派单用 dist_dispatch 并填写简明中文 title；派发到非 primary_host 之前先确认该主机存在目标项目目录。等待后台或桌面任务优先用 dist_wait（默认 120 秒阻塞，终态或需人工介入立即返回）：预计 2 分钟内的短任务最多调用 1–2 次 dist_wait；超过 2 分钟的长耗时任务，在派单或自动流程启动成功后，可直接告知用户「已派发在途」并结束本轮回复，任务进入终态或 waiting_input 时插件会自动回调唤醒本会话继续推进，禁止用相同参数连续循环调用 dist_wait（会触发宿主防死循环提醒）。详细输出再按需看 dist_logs(tail_bytes)；严禁用 bash: sleep 或 wait_agent 当 sleep 循环，未确认卡死前不提前 dist_cancel。先确定范围与执行工具；断联先对账。桌面点火使用 cua_ignite 并显式提供 dispatch_id、ignition_prompt、目标应用和 new_clean 要求；确认开始后结束点火子代理。审查前冻结内容编号并停止写入，独立走查不得提供内部答案。用户验收并授权前不得 dist_commit。';
+const WORKFLOW_PROMPT = [
+  '跨主机任务使用 dist_* 工具。主会话负责听懂用户需求、自主定级、选范围和验收，覆盖写代码、深度调研、写报告、文档审校、数据处理、跨机运维、网页/桌面操作等各类任务（含普通非 Git 文件夹）。',
+  '简单小事可直接 dist_dispatch 派单，不必硬套流程；复杂协作先查 dist_catalog，开干前调 dist_plan(action: "create") 合成计划表给用户看，用户可在侧边栏点选模型和思考档位，确认后调 dist_plan(action: "start") 开跑；L1 做到一半发现比预想复杂时，用 dist_plan(action: "escalate", escalate_from: 原编号) 升级为 L2/L3 并带入已有基准与事实。',
+  '标准流程启动后由底座自动交接推进，绝不重复派单、逐阶段轮询或替子代理重做。遇到普通实现小毛病（未破读写边界且未满熔断轮次），调 dist_workflow(action: "triage", triage_action: "auto_fix") 在内部修好复查，别拿小问题烦人；有争议用 triage_action: "dispute" 请中立复核；若识别出连续理解偏差、架构漂移、画蛇添足或违背分层红线等能力错配问题（不必死等满 2 轮熔断），立即用 triage_action: "ask_user" 把证据与建议交给用户拍板是否中途通过 triage_action: "takeover" 换更强或不同模型直接看现有成果接着干，绝不搬运旧聊天记录；独立审查除功能与测试外须同时核查最小必要与分层边界，涉及界面时以实机核验为准；确认可交差时用 triage_action: "ready_to_deliver"。',
+  '遇到 needs_ignition 或需桌面应用（含自带浏览器）干活时，把 dispatch_id、ignition_prompt、目标应用、指定模型/思考档位和 new_clean 要求交给 cua_ignite；外层小模型切好界面模型与思考档位、贴入发送并确认开始后立刻退出，绝不傻等。',
+  '主控不保存业务源码或大文件副本。看远端项目先用 dist_list、dist_read、dist_search（普通开发项目默认可读；dist_list(browse:true, host_id, project_rel_path) 可浏览工作机目录，未登记目录传 project_rel_path）。查找项目内样本、数据或产物（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 看顶层目录，用代码 MCP（仅符号分析或编辑需要时调用 dist_code_tools 挂载本项目 remote-<project_id> 或 remote-project）时用 list_dir(".")，调 find_file 必须显式传 skip_ignored_files: false；未在项目根含忽略目录检索前不得臆断文件不在或向用户索要。开工前查远端 Git 状态一律用 dist_git_status，严禁派发一次性 CLI 代理执行 git status。核对运行时输出或页面表现时，不得让用户手工抄录界面：支持监听端口时起临时服务自检或暴露预览端口由主控 browser_* 实测并在验后 dist_cancel 回收；端口受限时改派工作机只读离线脚本或定向测试拿结构化输出。严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运源码归档或在主控搭运行副本。',
+  '开发目录默认可读；涉及跨项目或未登记运维目录的写入须遵循用户在对话中的自然语言明确授权，再传入 project_id 与 project_rel_path 派单（写入不含提交、推送、发布或主机变更授权）。派单填写简明中文 title，派到非 primary_host 前先确认目标主机存在目标项目目录。',
+  '等待后台或桌面任务优先用 dist_wait（默认 120 秒阻塞，终态或需人工介入立即返回）：预计 2 分钟内的短任务最多调用 1–2 次 dist_wait；超过 2 分钟的长耗时任务在派单或流程启动后直接告知用户「已派发在途」并结束本轮回复，任务进入终态或 waiting_input 时插件会自动回调唤醒本会话，禁止用相同参数连续循环调用 dist_wait。详细输出按需看 dist_logs(tail_bytes)；严禁用 bash: sleep 或 wait_agent 当 sleep 循环，未确认卡死前不提前 dist_cancel。断联先对账；审查前定格内容编号（Git 树哈希或非 Git 目录指纹）并停写，独立盲测不得提供内部答案；用户明确验收并授权前不得 dist_commit。',
+].join(' ');
 
 // 仅改变远端锚点内的读取；本地目录、附件及锚点 tmp 始终交回原生服务。
 function bindWorkspaceFiles(ctx, bridge, getProjects) {
@@ -371,7 +482,7 @@ function callbackText(event) {
     field('needs_input_reason', event.needs_input_reason),
     field('error_category', event.error_category),
     summary ? `summary（最多保留前 ${EVENT_SUMMARY_MAX} 字，完整输出用 dist_logs 查看）：${clip(summary, EVENT_SUMMARY_MAX)}` : '',
-    event.decision ? 'unknown 等待对账，不得重派。waiting_orchestrator 时根据摘要判断 continue 或 retry。waiting_user 仅提示用户在面板查看并决定。blocked 请排查并集中处理。finished 汇报，禁止代验收。' : '后续：先调用 dist_status(dispatch_id) 核对真实状态，并以 dist_status 返回为准；按需用 dist_logs 查看输出；再决定 resume（session_mode=resume，session_id 填 agent_session_id）、dist_freeze 或继续推进 dist_workflow。',
+    event.decision ? 'unknown 等待对账，不得重派。needs_ignition 请调用 cua_ignite 选模点火（切好模型与思考档位后立即退出）。waiting_triage 请调用 dist_workflow(action:"triage", triage_action:...) 处理（auto_fix / dispute / ask_user / takeover / ready_to_deliver）。waiting_orchestrator 时根据摘要判断 continue 或 retry。waiting_user 仅提示用户在面板查看并决定。blocked 请排查并集中处理。finished 汇报，禁止代验收。' : '后续：先调用 dist_status(dispatch_id) 核对真实状态，并以 dist_status 返回为准；按需用 dist_logs 查看输出；再决定 resume（session_mode=resume，session_id 填 agent_session_id）、dist_freeze 或继续推进 dist_workflow。',
   ].filter(Boolean).join('\n');
 }
 // 批量回调正文：同一会话合并投递多条未消费终态事件，避免多轮连环唤醒。
@@ -418,7 +529,8 @@ function createCallbackTracker() {
   };
   const isAcked = (sessionId, event) => {
     const dispatchId = event?.dispatch_id;
-    return Boolean(!event?.decision && sessionId && dispatchId && (acknowledged.has(`${sessionId}:${dispatchId}:${event.state}`) || acknowledged.has(`${sessionId}:${dispatchId}:*`)));
+    // R10：禁止通配消费，仅已实际读取的具体终态可抑制重复通知。
+    return Boolean(!event?.decision && sessionId && dispatchId && acknowledged.has(`${sessionId}:${dispatchId}:${event.state}`));
   };
   const hasActiveWait = sessionId => {
     if (!sessionId) return false;
@@ -615,18 +727,6 @@ function bindTaskCallbacks(ctx, bridge, tracker) {
   });
 }
 
-// 写入必须来自本轮用户的明确指令，避免把引用、示例或只读资料当作授权。
-export function writeTargets(request) {
-  const targets = new Set();
-  for (const part of request.replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)/g, '').split(/[\r\n。；;，,]/)) {
-    if (/^\s*>|[?？]|不|勿|禁止|无需|仅限|只读|示例|例如|假如|是否|能否|撤销|取消|\b(?:no|not|never|don't|without|example)\b/i.test(part)) continue;
-    const line = part.replace(/[\x60“”「」"]/g, '').trim();
-    const m = /^(?:请|允许|授权|可以|需要|同时|并|直接|帮我|执行|对|给|\s)*(?:(?:修改|写入|更新|编辑|初始化|创建|维护|modify|edit|update|initialize)\s*(?:项目|仓库)?\s*[:：]?\s*((?:~\/projects\/)?[a-zA-Z0-9][\w./-]*)(?![\w./-])|(?:在|于)\s*((?:~\/projects\/)?[a-zA-Z0-9][\w./-]*)\s*(?:中|内|里|下)?\s*(?:修改|写入|更新|编辑|初始化|创建|新增|维护|生成))/i.exec(line);
-    if (m) targets.add((m[1] || m[2]).replace(/^~\/projects\//, '').replace(/[/.]$/, ''));
-  }
-  return targets;
-}
-
 export async function apply(ctx, config) {
   const bridge = createBridge(config);
   const distHome = config.home || process.env.DIST_AGENT_HOME || join(homedir(), '.dist-agent');
@@ -734,46 +834,6 @@ export async function apply(ctx, config) {
   });
   ctx.on('tools/change', () => { for (const [agent, record] of agents) refreshAgent(agent, record); });
   ctx.effect(() => () => { stopped = true; for (const dispose of registrations.values()) dispose(); registrations.clear(); });
-  const mentions = new WeakMap();
-  const endAccess = session => {
-    const current = mentions.get(session);
-    mentions.delete(session);
-    if (!current) return;
-    for (const { request, grant } of current.grants.values()) {
-      void request.then(() => bridge.request('/local/references', { ...grant, action: 'revoke' }))
-        .catch(error => ctx.logger?.warn('关闭本轮写授权失败 ' + reason(error)));
-    }
-  };
-  ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/end') { endAccess(session); return; }
-    if (event.type !== 'user/message' || event.data?.source?.kind !== 'user') return;
-    endAccess(session);
-    const request = (event.data.content ?? []).filter(p => p.type === 'text').map(p => p.text).join('\n');
-    mentions.set(session, { targets: writeTargets(request), grants: new Map(), start: Date.now(), turn: randomUUID() });
-  });
-  const authorizeTarget = async (args, exec, source) => {
-    const session = exec.agent.session;
-    const info = mentions.get(session);
-    const id = args.project_id, project = projects[id];
-    const root = project?.rel_path || args.project_rel_path;
-    const host = project?.primary_host || projects[source].primary_host;
-    if (!info || Date.now() - info.start >= 3600000 || args.host_id && args.host_id !== host ||
-        (args.project_rel_path && root !== args.project_rel_path) ||
-        !(project && info.targets.has(id) || root && info.targets.has(root))) {
-      throw new Error('跨项目默认只读。请用户在本轮明确指定写入目标，例如“允许修改 demo-b”或“请在 apps/demo-b 中创建脚本”。');
-    }
-    const key = JSON.stringify([host, id, root]);
-    if (!info.grants.has(key)) {
-      const grant = {
-        source, owner_session_id: session.header.id, project_id: id, host_id: host,
-        project_rel_path: root, action: 'write', scope: 'turn', turn_id: info.turn,
-      };
-      info.grants.set(key, { grant, request: bridge.request('/local/references', grant, exec.signal) });
-    }
-    await info.grants.get(key).request;
-    if (info !== mentions.get(session)) throw new Error('本轮授权已结束');
-    return { ...args, host_id: host, project_rel_path: root, source_project: source };
-  };
   const tracker = createCallbackTracker();
   const register = (name, description, parameters, execute) => ctx.tools.register(defineTool({
     name, description, parameters: parameters.properties, output: { schema: { type: "json" }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] },
@@ -781,13 +841,11 @@ export async function apply(ctx, config) {
       const match = isCrossHostProject(projects, exec.agent?.session?.header?.cwd);
       const foreign = match && args.project_id && args.project_id !== match[0];
       if (['dist_git_status', 'dist_diff'].includes(name) && !args.project_id && !args.project_rel_path) throw new Error('需要 project_id 或 project_rel_path');
-      if (foreign && name === 'dist_dispatch') {
-        args = await authorizeTarget(args, exec, match[0]);
-      } else if (match && (foreign || args.project_rel_path) && ['dist_git_status', 'dist_diff'].includes(name)) {
+      if (match && (foreign || args.project_rel_path) && ['dist_git_status', 'dist_diff'].includes(name)) {
         return bridge.request('/local/code', { ...args, source: match[0], owner_session_id: exec.agent.session.header.id,
           action: name === 'dist_diff' ? 'diff' : 'git_status' }, exec.signal);
-      } else if (foreign && !['dist_list', 'dist_read', 'dist_search', 'dist_status'].includes(name)) {
-        throw new Error('其他项目只允许查询或按对话授权单独派单。');
+      } else if (foreign && !['dist_list', 'dist_read', 'dist_search', 'dist_status', 'dist_dispatch'].includes(name)) {
+        throw new Error('其他项目只允许查询或单独派单。');
       }
       return execute(args, exec);
     },
@@ -827,7 +885,17 @@ export async function apply(ctx, config) {
     return bridge.request('/local/code', { source, owner_session_id: header.id, project_id: project_id || (project_rel_path || browse ? undefined : source), project_rel_path, host_id, action: browse ? 'browse' : action, path, query, offset, limit }, exec.signal);
   });
   register('dist_hosts', '查看主机在线状态、可用 agents、桌面能力和版本告警；派单前先据此选主机与入口。', object({}), async (_args, exec) => (await bridge.request('/local/state?view=hosts', undefined, exec.signal)).hosts);
-  register('dist_git_status', '只读查询远端项目 Git 状态（HEAD、分支、脏文件、未跟踪文件、最近提交）；开工前查远端 git 状态一律用它，不要派发代理执行 git status。', object({ project_rel_path: projectRoot, project_id: text('项目 ID，指定目录时可省略。'), host_id: hostID }), async (args, exec) => bridge.request('/local/git-status', { project_id: args.project_id, host_id: args.host_id }, exec.signal));
+  register('dist_git_status', '只读查询远端项目 Git 状态（HEAD、分支、脏文件、未跟踪文件、最近提交）；开工前查远端 git 状态一律用它，不要派发代理执行 git status。', object({ project_rel_path: projectRoot, project_id: text('项目 ID，指定目录时可省略。'), host_id: hostID }), async (args, exec) => {
+    const match = isCrossHostProject(projects, exec.agent?.session?.header?.cwd);
+    const ownerSessionId = exec.agent?.session?.header?.id ?? '';
+    return bridge.request('/local/git-status', {
+      project_id: args.project_id,
+      ...(args.project_rel_path ? { project_rel_path: args.project_rel_path } : {}),
+      ...(args.host_id ? { host_id: args.host_id } : {}),
+      ...(match ? { source: match[0] } : {}),
+      ...(ownerSessionId ? { owner_session_id: ownerSessionId } : {}),
+    }, exec.signal);
+  });
   register('dist_status', '查询任务、流程、待验内容编号和主机运行摘要；断线后先查原任务再决定续接。', object({
     dispatch_id: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '可选：按 dispatch_id 精确查询单笔派单，显著减小返回体积。' },
     project_id: { oneOf: [{ type: 'string' }, { type: 'null' }], description: '可选：按项目过滤任务，null 或空串表示不按项目过滤。' },
@@ -864,11 +932,21 @@ export async function apply(ctx, config) {
       tracker.endWait(sid, dispatchId);
     }
   });
-  register('dist_dispatch', '派发后台或桌面任务。background 可指定 role、preset、model 或传统 agent_name；desktop 接受后用 ignition_prompt 和 dispatch_id 委派 cua_ignite，确认启动即结束点火子代理。', object(fields), async (args, exec) => bridge.request('/local/dispatch', { ...args, owner_session_id: exec.agent?.session?.header?.id ?? '' }, exec.signal));
-  register('dist_cancel', '取消指定派单；先确认任务确实需要终止，桌面应用是否停止须另行核对。', object({ dispatch_id: dispatchID }), async (args, exec) => {
+  register('dist_dispatch', '派发后台或桌面任务。background 可指定 role、preset、model 或传统 agent_name；desktop 接受后用 ignition_prompt 和 dispatch_id 委派 cua_ignite，确认启动即结束点火子代理。', object(fields), async (args, exec) => {
+    const match = isCrossHostProject(projects, exec.agent?.session?.header?.cwd);
+    return bridge.request('/local/dispatch', {
+      ...args,
+      ...(match ? { source: match[0] } : {}),
+      owner_session_id: exec.agent?.session?.header?.id ?? '',
+    }, exec.signal);
+  });
+  register('dist_cancel', '取消指定派单；先确认任务确实需要终止，仅返回已记录意图与当前状态，桌面应用是否停止须另行核对。', object({ dispatch_id: dispatchID }), async (args, exec) => {
     const res = await bridge.request('/local/cancel', args, exec.signal);
     const sid = exec.agent?.session?.header?.id ?? '';
-    if (sid && args.dispatch_id) tracker.ack(sid, args.dispatch_id, '*');
+    // R10：禁止通配 ack('*')，只有实际返回的具体终态才确认消费。
+    if (sid && args.dispatch_id && !res?.termination_pending && CALLBACK_STATES.has(res?.state)) {
+      tracker.ack(sid, args.dispatch_id, res.state);
+    }
     return res;
   });
   for (const [name, route, description, properties] of [
@@ -883,11 +961,47 @@ export async function apply(ctx, config) {
     file: { type: 'string', enum: ['output.log', 'runner.log', 'result.json'], description: '默认 output.log；runner.log 仅在脱离回退启动器报错时生成，result.json 仅由显式写结果文件的任务生成。普通任务先看 output.log 或 event.summary。' },
     tail_bytes: { type: 'integer', description: '可选尾部字节数，默认 32768；正数最多 1048576，超出截为上限，非正数使用默认值。' },
   }), async (args, exec) => bridge.request('/local/logs?' + queryString({ ...args, tail_bytes: args.tail_bytes > 0 ? Math.min(args.tail_bytes, 1048576) : 32768 }), undefined, exec.signal));
-  register('dist_workflow', '可选流程。查 dist_catalog。init 建账，自动模板再 start。waiting_orchestrator 可 continue，blocked 可 retry，waiting_user 仅用户操作。手动流程 advance/reclassify，close 不代表验收。', object({
-    action: { type: 'string', required: true, enum: ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry'], description: '操作类型；按对应场景填写字段，session_id 自动使用当前统筹会话。' },
+  register('dist_plan', '合成、调整、升级或启动工作流执行计划。开干前用 create 合成计划表给用户看；L1 需升级时用 escalate（带 escalate_from）；调整单步模型/思考档位/工具/主机用 update_node；确认无误后用 start 开跑。', object({
+    action: { type: 'string', required: true, enum: ['create', 'escalate', 'update_node', 'start'], description: '操作类型：create 合成计划草案；escalate 从原 L1/任务升级至 L2/L3；update_node 单步修改模型/思考档位/工具/主机；start 确认计划开跑。' },
+    project_id: text('所属项目 ID；省略时自动取当前已挂载跨机工作区。'),
+    template: text('流程模板名称，如 l1-quick、l2-standard、l3-full 或自定义模板名。'),
+    title: text('简明中文任务标题。'),
+    prompt: text('完整任务目标、约束与验收标准；create/escalate 时填写。'),
+    verbal_overrides: { ...object({}), description: '可选：口头模型或思考档位覆盖（如全用某模型家族或某步指定模型）。' },
+    escalate_from: text('action=escalate 时必填：原 L1 流程 ID 或派单 ID，用于继承基准与已查清事实。'),
+    reason: text('定级或升级理由说明。'),
+    workflow_id: text('action=update_node 或 start 时必填：目标计划对应的 workflow_id。'),
+    stage_id: text('action=update_node 时必填：目标阶段 ID。'),
+    model: text('action=update_node 时可选：目标模型 ID 或别名。'),
+    reasoning_level: text('action=update_node 时可选：目标思考档位（不支持时自动就近对齐）。'),
+    harness: text('action=update_node 时可选：目标执行工具（CLI 或桌面应用）。'),
+    host_id: text('action=update_node 时可选：目标执行主机。'),
+    timeout_sec: fields.timeout_sec,
+    references,
+    vcs_and_scope: fields.vcs_and_scope,
+  }), async (args, exec) => {
+    const projectId = args.project_id || isCrossHostProject(projects, exec.agent?.session?.header?.cwd)?.[0];
+    const sessionId = exec.agent?.session?.header?.id ?? '';
+    const body = { ...args, ...(projectId ? { project_id: projectId } : {}), ...(sessionId ? { session_id: sessionId } : {}) };
+    if (args.action === 'update_node') {
+      const reasoning = args.reasoning || args.reasoning_level;
+      return bridge.request('/local/workflow/update-node', { ...body, ...(reasoning ? { reasoning } : {}) }, exec.signal);
+    }
+    if (args.action === 'start') return bridge.request('/local/workflow/start', body, exec.signal);
+    return bridge.request('/local/workflow/plan', body, exec.signal);
+  });
+  register('dist_workflow', '工作流推进与异常处置。查 dist_catalog；开跑优先用 dist_plan。遇 waiting_triage 调 action=triage（auto_fix/dispute/ask_user/ready_to_deliver/takeover）；保留 init/start/continue/retry/advance/reclassify/close，close 不代表验收。', object({
+    action: { type: 'string', required: true, enum: ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry', 'triage'], description: '操作类型；按对应场景填写字段，session_id 自动使用当前统筹会话。' },
     workflow_id: text('除 init 外必填，取流程编号。'),
+    triage_action: { type: 'string', enum: ['auto_fix', 'dispute', 'ask_user', 'ready_to_deliver', 'takeover'], description: 'action=triage 时必填：处置动作（auto_fix 内部自修 / dispute 争议复核 / ask_user 请人拍板 / ready_to_deliver 推至验收 / takeover 换模型接着干）。' },
+    reset_mode: { type: 'string', enum: ['continue_from_diff', 'reset_to_stage_base'], description: 'triage_action=takeover 时可选：continue_from_diff 看现有改动接着干，reset_to_stage_base 回退本步起点重做。' },
+    model: text('triage_action=takeover 时可选：接手使用的新模型。'),
+    reasoning: text('triage_action=takeover 时可选：接手使用的思考档位。'),
+    reasoning_level: text('triage_action=takeover 时可选（reasoning 的兼容别名）：接手使用的思考档位。'),
+    harness: text('triage_action=takeover 时可选：接手使用的执行工具。'),
+    host_id: text('triage_action=takeover 时可选：接手所在的主机。'),
     template: text('可选，自定义模板名称，替代 level。'),
-    dispatch_id: text('continue/retry 时填写阶段的派单编号。'),
+    dispatch_id: text('continue/retry/triage 时填写阶段的派单编号。'),
     retry_from: text('返工起始阶段。'),
     input: { ...object({
       prompt: text('自动流程 init 必填。完整目标、范围和验收标准。'),
@@ -898,10 +1012,28 @@ export async function apply(ctx, config) {
     title: text('init 必填：简明任务目标。'),
     level: { type: 'string', enum: ['L1', 'L2', 'L3'], description: '手工固定流程 init/reclassify 必填：L1 小改动、L2 标准开发、L3 复杂协作。' },
     reason: text('init/reclassify 必填：分级或调级理由，不能用 note 代替。'),
-    stage_id: text('start、continue、retry、advance 必填：目标阶段 ID，应取当前流程的 stages[].id。'),
+    stage_id: text('start、continue、retry、advance、triage 必填：目标阶段 ID，应取当前流程的 stages[].id。'),
     stage_status: { type: 'string', enum: ['pending', 'in_progress', 'waiting_user', 'done', 'skipped'], description: 'advance 必填：阶段状态；skipped 还必须填写 note 说明跳过原因。' },
-    note: text('continue/retry 必须说明决定理由，advance 且 stage_status=skipped 时必填。'),
-  }), async (args, exec) => bridge.request('/local/workflow', { ...args, project_id: args.project_id || isCrossHostProject(projects, exec.agent?.session?.header?.cwd)?.[0], session_id: exec.agent?.session?.header?.id ?? '' }, exec.signal));
+    note: text('continue/retry/triage 必须说明决定理由，advance 且 stage_status=skipped 时必填。'),
+  }), async (args, exec) => {
+    const projectId = args.project_id || isCrossHostProject(projects, exec.agent?.session?.header?.cwd)?.[0];
+    const sessionId = exec.agent?.session?.header?.id ?? '';
+    const body = { ...args, project_id: projectId, session_id: sessionId };
+    if (args.action === 'triage') {
+      if (!args.triage_action) throw new Error('action=triage 时必须指定 triage_action');
+      const triageBody = { ...body, action: args.triage_action };
+      const reasoning = args.reasoning || args.reasoning_level;
+      if (args.triage_action === 'takeover' && (args.model || reasoning || args.harness)) {
+        triageBody.new_target = {
+          ...(args.model ? { model: args.model } : {}),
+          ...(reasoning ? { reasoning } : {}),
+          ...(args.harness ? { harness: args.harness } : {}),
+        };
+      }
+      return bridge.request('/local/workflow/triage', triageBody, exec.signal);
+    }
+    return bridge.request('/local/workflow', body, exec.signal);
+  });
   bindTaskCallbacks(ctx, bridge, tracker);
   ctx.effect(() => {
     const interval = setInterval(() => { void bridge.ensure().then(reconcileProjectMCPs).catch(error => ctx.logger?.warn(error.message)); }, 15000);

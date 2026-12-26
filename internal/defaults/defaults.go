@@ -1,6 +1,9 @@
 package defaults
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Archive retention caps for ~/.dist-agent/runs/archive/.
 const (
@@ -14,7 +17,10 @@ type AgentTemplate struct {
 	Stdin      bool     `yaml:"stdin"`
 	ResumeArgs []string `yaml:"resume_args,omitempty"`
 	ResumeCmd  []string `yaml:"resume_cmd,omitempty"`
-	Runtime    string   `yaml:"runtime,omitempty"` // codex | dsh | agy | custom；省略按入口推导。
+	Driver     string   `yaml:"driver,omitempty"`    // acp | codex | cua-desktop | custom
+	Surface    string   `yaml:"surface,omitempty"`   // cli | desktop
+	Runtime    string   `yaml:"runtime,omitempty"`   // codex | dsh | agy | acp | custom；省略按入口推导。
+	Transport  string   `yaml:"transport,omitempty"` // stdio ACP transport；与 runtime family 正交。
 }
 
 // MCPUpstream 定义工作机 MCP 网关上游配置。
@@ -26,23 +32,64 @@ type MCPUpstream struct {
 	ReadTools      []string `yaml:"read_tools,omitempty"`
 }
 
+// CanonicalHarnessName 将历史别名或简写工具标识归一化为标准工具名。
+func CanonicalHarnessName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	switch strings.ToLower(trimmed) {
+	case "antigravity-cli", "agy":
+		return "agy-cli"
+	case "z-cli":
+		return "zcode-cli"
+	case "codex":
+		return "codex-cli"
+	default:
+		return trimmed
+	}
+}
+
 // DefaultAgentTemplates 返回随程序内置的默认后台智能体启动模板。
 func DefaultAgentTemplates() map[string]AgentTemplate {
+	agyTemplate := AgentTemplate{
+		Cmd:       []string{"agy", "acp", "--sandbox"},
+		Driver:    "acp",
+		Surface:   "cli",
+		Runtime:   "agy",
+		Transport: "acp",
+	}
+	zcodeTemplate := AgentTemplate{
+		// 实测 Linux /usr/bin/zcode 为桌面 GUI，CLI ACP 必须调用 z-cli acp。
+		Cmd:       []string{"z-cli", "acp"},
+		Driver:    "acp",
+		Surface:   "cli",
+		Runtime:   "acp",
+		Transport: "acp",
+	}
 	return map[string]AgentTemplate{
 		"codex-cli": {
 			Cmd:       []string{"codex", "exec", "--json", "--cd", "{{project_dir}}", "--sandbox", "workspace-write", "-"},
 			Stdin:     true,
 			ResumeCmd: []string{"codex", "exec", "resume", "--json", "{{session_id}}", "-"},
+			Driver:    "codex",
+			Surface:   "cli",
+			Runtime:   "codex",
 		},
-		"antigravity-cli": {
-			Cmd:        []string{"agy", "--input-format", "stream-json", "--output-format", "stream-json", "--mode", "accept-edits"},
-			Stdin:      true,
-			ResumeArgs: []string{"--conversation", "{{session_id}}"},
+		"agy-cli":         agyTemplate,
+		"antigravity-cli": agyTemplate,
+		"zcode-cli":       zcodeTemplate,
+		"z-cli":           zcodeTemplate,
+		"codebuddy": {
+			Cmd:       []string{"codebuddy", "--acp"},
+			Driver:    "acp",
+			Surface:   "cli",
+			Runtime:   "acp",
+			Transport: "acp",
 		},
 		"dsh": {
-			Cmd:       []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "-"},
-			Stdin:     true,
-			ResumeCmd: []string{"dsh", "--profile", "headless", "--json", "--approval-policy", "never", "--session-id", "{{session_id}}", "-"},
+			Cmd:       []string{"dsh", "--profile", "acp"},
+			Driver:    "acp",
+			Surface:   "cli",
+			Runtime:   "dsh",
+			Transport: "acp",
 		},
 	}
 }

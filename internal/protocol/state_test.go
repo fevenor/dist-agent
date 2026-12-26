@@ -25,6 +25,9 @@ func TestStateFacts(t *testing.T) {
 		{"accepted failed facts", HostOnline, RunFacts{ExitCode: &one}, "accepted", StateFailed},
 		{"accepted completed facts", HostOnline, RunFacts{ExitCode: &zero}, "accepted", StateCompleted},
 		{"cancelled", HostUnreachable, RunFacts{}, "cancelled", StateCancelled},
+		{"termination pending blocks exit 0", HostOnline, RunFacts{TerminationPending: true, ExitCode: &zero, ProcessAlive: false}, "unknown", StateUnknown},
+		{"termination pending alive", HostOnline, RunFacts{TerminationPending: true, ExitCode: &zero, ProcessAlive: true}, "started", StateRunning},
+		{"termination pending ignored when terminal", HostOnline, RunFacts{TerminationPending: true, ExitCode: &zero}, "completed", StateCompleted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := DeriveTaskState(tc.host, tc.facts, tc.event); got != tc.want {

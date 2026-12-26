@@ -253,7 +253,7 @@ try:
   upgrade=pool.submit(api,'/local/upgrade',{'host_id':'worker-fixture'})
   until(lambda:api('/local/state')['hosts']['worker-fixture'].get('draining'))
   assert not upgrade.done() and not (case/'dist-agent-worker.prev').exists()
-  assert rejected('/local/dispatch',{**offline_q,'dispatch_id':'d-denied'},'排水')
+  assert rejected('/local/dispatch',{**offline_q,'dispatch_id':'d-denied'},'准备升级')
   assert upgrade.result(timeout=18)=={'worker-fixture':'accepted'}
  until(lambda:find_task('d-drain')['state']=='completed')
  until(lambda:(worker/'runs/archive/d-drain.json').exists())

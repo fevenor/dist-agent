@@ -169,10 +169,13 @@ func TestAgentResourceAllowlistAndModelBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"private-mcp", "disabled: true", "upstream-skills", "model: glm-a", "provider: demo", "reasoningEffort: high", "wanted.invalid", "includeDefaultRoots: false"} {
+	for _, key := range []string{"private-mcp", "disabled: true", "model: glm-a", "provider: demo", "reasoningEffort: high", "wanted.invalid", "includeDefaultRoots: true"} {
 		if !strings.Contains(string(b), key) {
 			t.Fatal(key, string(b))
 		}
+	}
+	if strings.Contains(string(b), "upstream-skills") {
+		t.Fatalf("普通模式 DSH 不应无条件禁用 upstream-skills:\n%s", string(b))
 	}
 	if strings.Contains(string(b), "hidden.invalid") || strings.Contains(string(b), project) {
 		t.Fatal(string(b))

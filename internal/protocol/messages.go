@@ -31,6 +31,8 @@ type HostHello struct {
 	Entries             map[string]Entry     `json:"entries,omitempty"`
 	ActiveCodeProcesses int                  `json:"active_code_processes,omitempty"`
 	ProtocolVersion     int                  `json:"protocol_version"`
+	Capabilities        []string             `json:"capabilities,omitempty"`
+	SyncItemDigests     map[string]string    `json:"sync_item_digests,omitempty"`
 	HostID              string               `json:"host_id"`
 	OS                  string               `json:"os"`
 	Arch                string               `json:"arch"`
@@ -51,6 +53,29 @@ type HostHello struct {
 	Projects            []ProjectInfo        `json:"projects,omitempty"`
 	RecentRuns          []ActiveRun          `json:"recent_runs,omitempty"`
 	ActiveRuns          []ActiveRun          `json:"active_runs"`
+	Harnesses           []HarnessCapability  `json:"harnesses,omitempty"`
+}
+
+// ModelCapability 描述工作机自动探测或配置上报的模型能力与思考档位。
+type ModelCapability struct {
+	ID               string   `json:"id" yaml:"id"`
+	Label            string   `json:"label" yaml:"label,omitempty"`
+	Provider         string   `json:"provider,omitempty" yaml:"provider,omitempty"`
+	ReasoningLevels  []string `json:"reasoning_levels,omitempty" yaml:"reasoning_levels,omitempty"`
+	DefaultReasoning string   `json:"default_reasoning,omitempty" yaml:"default_reasoning,omitempty"`
+	IsDefault        bool     `json:"is_default,omitempty" yaml:"is_default,omitempty"`
+}
+
+// HarnessCapability 描述工作机上某个执行工具（CLI 或桌面应用）的可用状态及模型清单。
+type HarnessCapability struct {
+	Name      string            `json:"name"`
+	Driver    string            `json:"driver"`  // acp | codex | cua-desktop | custom
+	Surface   string            `json:"surface"` // cli | desktop
+	Available bool              `json:"available"`
+	Status    string            `json:"status,omitempty"` // available | unprobed | unavailable | restricted
+	Version   string            `json:"version,omitempty"`
+	Reason    string            `json:"reason,omitempty"`
+	Models    []ModelCapability `json:"models,omitempty"`
 }
 
 type MCPEndpoints struct {
@@ -60,9 +85,13 @@ type MCPEndpoints struct {
 }
 
 type ActiveRun struct {
-	StartedAt  time.Time     `json:"started_at,omitempty"`
-	UpdatedAt  time.Time     `json:"updated_at,omitempty"`
-	Request    *TaskDispatch `json:"request,omitempty"`
+	StartedAt        time.Time     `json:"started_at,omitempty"`
+	UpdatedAt        time.Time     `json:"updated_at,omitempty"`
+	DeadlineAt       time.Time     `json:"deadline_at,omitempty"`
+	DeadlineRevision int           `json:"deadline_revision,omitempty"`
+	LastProgressAt   time.Time     `json:"last_progress_at,omitempty"`
+	TimeoutSource    string        `json:"timeout_source,omitempty"`
+	Request          *TaskDispatch `json:"request,omitempty"`
 	Result     *TaskEvent    `json:"result,omitempty"`
 	LastEvent  string        `json:"last_event,omitempty"`
 	DispatchID string        `json:"dispatch_id"`
@@ -74,13 +103,14 @@ type ActiveRun struct {
 }
 
 type RunFacts struct {
-	Mode          string `json:"mode,omitempty"`
-	ProcessAlive  bool   `json:"process_alive"`
-	OSUnit        string `json:"os_unit,omitempty"`
-	ExitCode      *int   `json:"exit_code"`
-	LastHook      string `json:"last_hook,omitempty"`
-	ResultReady   bool   `json:"result_ready"`
-	PausedByHuman bool   `json:"paused_by_human,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+	ProcessAlive       bool   `json:"process_alive"`
+	OSUnit             string `json:"os_unit,omitempty"`
+	ExitCode           *int   `json:"exit_code"`
+	LastHook           string `json:"last_hook,omitempty"`
+	ResultReady        bool   `json:"result_ready"`
+	PausedByHuman      bool   `json:"paused_by_human,omitempty"`
+	TerminationPending bool   `json:"termination_pending,omitempty"`
 }
 
 // TaskDispatch Control 下发给 Worker 的统一任务单（仅 background / desktop 两种模式）。
@@ -108,6 +138,7 @@ type TaskDispatch struct {
 	SessionID      string          `json:"session_id,omitempty"`
 	ResumeFrom     string          `json:"resume_from,omitempty"` // 已退出且等待输入的原派单，由 Control 指定。
 	TimeoutSec     int             `json:"timeout_sec"`
+	TimeoutSource  string          `json:"timeout_source,omitempty"`
 	VCSAndScope    VCSAndScope     `json:"vcs_and_scope"`
 	Payload        DispatchPayload `json:"payload"`
 	Reporting      ReportingSpec   `json:"reporting"`
@@ -143,13 +174,122 @@ type TaskEvent struct {
 	TaskChangedFiles      []string       `json:"task_changed_files,omitempty"`       // 本派单相对启动瞬间工作树快照的增量改动。
 	TaskChangedFilesKnown bool           `json:"task_changed_files_known,omitempty"` // 为真时空切片表示本轮零改动；旧版 Worker 不上报时主控回退 ChangedFiles。
 	NewTreeHash           string         `json:"new_tree_hash,omitempty"`
+	ContentFingerprint    string         `json:"content_fingerprint,omitempty"`
 	EvidencePaths         []string       `json:"evidence_paths,omitempty"`
 	EvidenceError         string         `json:"evidence_error,omitempty"` // 无法核验 Git 变更的原因，与执行失败分开记录。
 	LogURL                string         `json:"log_url,omitempty"`
 	ErrorCategory         string         `json:"error_category,omitempty"`
+	TerminationReason     string         `json:"termination_reason,omitempty"`
+	CleanupWarning        string         `json:"cleanup_warning,omitempty"`
+	TerminateRequested    bool           `json:"terminate_requested,omitempty"`
+	LastProgressAt        time.Time      `json:"last_progress_at,omitempty"`
+	LastActivity          string         `json:"last_activity,omitempty"`
+	ToolSummary           map[string]int `json:"tool_summary,omitempty"`
+	ACPMeta               *ACPRunMeta    `json:"acp_meta,omitempty"`
 	NeedsInputReason      string         `json:"needs_input_reason,omitempty"`
 	ScreenshotURL         string         `json:"screenshot_url,omitempty"`
 	Facts                 RunFacts       `json:"facts"`
+}
+
+// ACPRunMeta 记录 ACP 会话协商与选项回读快照，不含凭据、推理内容或原始权限参数。
+type ACPRunMeta struct {
+	ProtocolVersion int             `json:"protocol_version,omitempty"`
+	AgentName       string          `json:"agent_name,omitempty"`
+	AgentVersion    string          `json:"agent_version,omitempty"`
+	ModelID         string          `json:"model_id,omitempty"`
+	ReasoningID     string          `json:"reasoning_id,omitempty"`
+	Reasoning       string          `json:"reasoning,omitempty"`
+	Mode            string          `json:"mode,omitempty"`
+	StopReason      string          `json:"stop_reason,omitempty"`
+	IsolationSource string          `json:"isolation_source,omitempty"`
+	CancelRace      bool            `json:"cancel_race,omitempty"`
+	Capabilities    map[string]bool `json:"capabilities,omitempty"`
+}
+
+// ACPConfigOptionValue 描述 ACP 会话选项的可选值。
+type ACPConfigOptionValue struct {
+	Value       string `json:"value"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+	Group       string `json:"group,omitempty"`
+	GroupName   string `json:"group_name,omitempty"`
+}
+
+// ACPConfigOption 描述 ACP 会话配置选项（按 category 匹配用途，按 id 提交 value）。
+type ACPConfigOption struct {
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name,omitempty"`
+	Category     string                 `json:"category,omitempty"`
+	CurrentValue string                 `json:"current_value,omitempty"`
+	Options      []ACPConfigOptionValue `json:"options,omitempty"`
+}
+
+// ACPModelOption 描述探测到的真实模型选项及其支持档位。
+type ACPModelOption struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name,omitempty"`
+	Provider  string   `json:"provider,omitempty"`
+	IsDefault bool     `json:"is_default,omitempty"`
+	Reasoning []string `json:"reasoning,omitempty"`
+}
+
+// EntryProbeRequest 请求 Worker 探测本机执行入口能力。
+type EntryProbeRequest struct {
+	HostID    string `json:"host_id,omitempty"`
+	Agent     string `json:"agent"`
+	ProjectID string `json:"project_id,omitempty"`
+	Level     string `json:"level,omitempty"` // handshake | session
+}
+
+// EntryProbeResult 返回探测到的能力快照，不含认证信息。
+type EntryProbeResult struct {
+	HostID           string            `json:"host_id,omitempty"`
+	Agent            string            `json:"agent"`
+	Runtime          string            `json:"runtime"`
+	TemplateHash     string            `json:"template_hash,omitempty"`
+	Installed        bool              `json:"installed"`
+	Status           string            `json:"status"` // available | unprobed | restricted | unavailable
+	ProtocolVersion  int               `json:"protocol_version,omitempty"`
+	AgentName        string            `json:"agent_name,omitempty"`
+	AgentVersion     string            `json:"agent_version,omitempty"`
+	Methods          []string          `json:"methods,omitempty"`
+	Capabilities     map[string]bool   `json:"capabilities,omitempty"`
+	ConfigOptions    []ACPConfigOption `json:"config_options,omitempty"`
+	Models           []ACPModelOption  `json:"models,omitempty"`
+	RestrictedReason string            `json:"restricted_reason,omitempty"`
+	DurationMs       int64             `json:"duration_ms,omitempty"`
+	ProbedAt         time.Time         `json:"probed_at"`
+	Level            string            `json:"level,omitempty"`
+}
+
+// ExtendRequest 请求延长在途后台任务的执行截止时间。
+type ExtendRequest struct {
+	DispatchID       string `json:"dispatch_id"`
+	OperationID      string `json:"operation_id"`
+	ExpectedRevision int    `json:"expected_revision"`
+	AddSec           int    `json:"add_sec"`
+}
+
+// ExtendResponse 返回延时操作结果或待确认状态。
+type ExtendResponse struct {
+	OK               bool      `json:"ok"`
+	Pending          bool      `json:"pending,omitempty"`
+	DispatchID       string    `json:"dispatch_id"`
+	OperationID      string    `json:"operation_id"`
+	DeadlineAt       time.Time `json:"deadline_at,omitempty"`
+	DeadlineRevision int       `json:"deadline_revision,omitempty"`
+	Error            string    `json:"error,omitempty"`
+}
+
+// CancelResponse 返回取消请求已记录的意图与当前真实状态。
+type CancelResponse struct {
+	OK                 bool      `json:"ok"`
+	DispatchID         string    `json:"dispatch_id"`
+	IntentRecorded     bool      `json:"intent_recorded"`
+	Event              string    `json:"event"`
+	State              TaskState `json:"state,omitempty"`
+	TerminationPending bool      `json:"termination_pending,omitempty"`
+	Message            string    `json:"message,omitempty"`
 }
 
 type CommandResult struct {

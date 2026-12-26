@@ -1,62 +1,121 @@
-# 主控可选文件 ~/.dist-agent/agents.yaml。按实际安装替换 host、provider、
-# 模型 id 和 reasoning。这里的模型与服务名仅示意，登录信息由工作机维护。
-harnesses:
-  dsh:
-    runtime: dsh
-    project_skills: true
-    # 先同步 global-sync/skills/api-guide/SKILL.md 和
-    # global-sync/global-mcp.yaml 的 mcpServers.docs，再启用以下两项。
-    # skills: [api-guide]
-    # mcp: [docs]
-  codex:
-    runtime: codex
-  agy:
-    runtime: agy
+# 主控可选配置文件 ~/.dist-agent/agents.yaml（不建此文件时，程序内置默认配置也可开箱即用）
+# 各工具具体有哪些模型和思考档位，全部由工作机自动探测后报上来，不需要在这里按主机手抄穷举。
+# 此文件只管四件事：1) 模型家族默认配哪个工具；2) 常用模型排班预设；3) 按需启用的重型 MCP；4) 岗位角色与装备包。
 
-# 入口按主机和 harness 命名。同一模型可在多个入口登记不同的模型 ID 和档位。
-executors:
-  linux-main-dsh:
-    host: linux-main
-    harness: dsh
-    concurrency: 2
-    models:
-      shared: {provider: example-provider, id: example-shared, reasoning: [medium, high]}
-  linux-main-codex:
-    host: linux-main
-    harness: codex
-    models:
-      shared: {id: example-shared-via-codex, reasoning: [high]}
-  linux-main-agy:
-    host: linux-main
-    harness: agy
-    models:
-      exclusive: {id: example-agy-only}
+# 1. 模型家族 -> 首选工具载体配对（以后出了更好用的工具，改一行即可全局生效）
+#    只按模型族配置：同一族的具体模型都走这里的 CLI / 桌面端；个别岗位确实要换工具时，在下方预设槽位里写 harness 覆盖。
+model_routing:
+  gpt:
+    cli: codex-cli
+    desktop: chatgpt-desktop
+  gemini:
+    cli: agy-cli
+    desktop: antigravity-app
+  glm:
+    cli: zcode-cli
+    desktop: zcode-desktop
+  deepseek:
+    cli: codebuddy
 
+# 2. 默认模型排班预设（按 5 类通用岗位配置：plan / interactive / execute / review / walkthrough）
+#    每个槽位写明族内具体 model（同一族里顶配档和快速档差别很大，只写家族无法确定用哪个型号）与思考档位；
+#    思考档位该模型不支持时引擎会就近对齐并在计划卡里说明。model 取自工作机探测到的真实模型 ID（不区分大小写，可省略账号前缀）。
+#    可选 harness：只给这个岗位换工具（如让执行岗改走 dsh）；不写则按上面 model_routing 的家族路由。
+#    也支持旧写法别名：design(=plan)、ui_interactive(=interactive)、implement(=execute)
 presets:
-  routine: {model: shared, reasoning: medium}
-  thorough: {model: shared, reasoning: high}
+  balanced-mix:
+    label: "日常混编（Gemini 出方案 + GLM 动手做 + DeepSeek 审查）"
+    slots:
+      plan:        { model_family: gemini, model: gemini-helium, reasoning: high }
+      interactive: { model_family: gemini, model: gemini-helium, reasoning: high }
+      execute:     { model_family: glm, model: glm-5.4, reasoning: high }
+      review:      { model_family: deepseek, model: deepseek-v4.1-flash, reasoning: max }
+      walkthrough: { model_family: gpt, model: gpt-6.3-astra, reasoning: medium }
 
+  # 示例：全岗位用同一个具体型号；需要换工具的岗位在槽位里加 harness
+  # glm-all:
+  #   label: "全 GLM（额度充裕）"
+  #   default: { model_family: glm, model: glm-5.4, reasoning: max }
+  #   slots:
+  #     review: { model_family: glm, model: glm-5.3-flash, reasoning: max, harness: dsh }
+
+  gpt-prime:
+    label: "GPT 满血期（全岗位主力）"
+    default: { model_family: gpt, model: gpt-6.3-astra, reasoning: xhigh }
+
+  gemini-all:
+    label: "全 Gemini（额度充裕）"
+    default: { model_family: gemini, model: gemini-helium, reasoning: high }
+
+# 3. 重型 MCP 定义（平时默认休眠不占内存，只有角色显式声明 enable_heavy_mcps 时才临时挂载，用完即撤）
+heavy_mcps:
+  playwright-heavy:
+    transport: stdio
+    cmd: ["npx", "-y", "@playwright/mcp@latest"]
+  db-inspector:
+    transport: stdio
+    cmd: ["mcp-db-inspector"]
+
+# 4. 岗位角色定义（只管岗位类型、只读/隔离纪律和装备包，不写死具体模型或主机）
 roles:
   analyst:
-    label: 需求分析
-    preset: routine
+    label: "需求分析者"
+    archetype: plan
+    surface: cli
     read_only: true
-    instructions: 明确目标、边界和可核对的验收条件。遇到实质歧义时说明影响。
+    timeout_sec: 1200
+    persona: "analyst"
+    inject_skills: ["clear-expression"]
+
   designer:
-    label: 方案设计
-    preset: thorough
-    prefer: [linux-main-dsh, linux-main-codex]
+    label: "方案设计者"
+    archetype: plan
+    surface: cli
     read_only: true
-    instructions: 给出最小可行改动、涉及路径和必要测试。
+    timeout_sec: 1800
+    persona: "designer"
+    inject_skills: ["clear-expression"]
+
+  ui_designer:
+    label: "界面与交互者"
+    archetype: interactive
+    surface: desktop
+    timeout_sec: 2400
+    persona: "ui-designer"
+
   implementer:
-    label: 实施与自检
-    executor: linux-main-dsh
-    preset: thorough
-    instructions: 在允许范围内实施，运行检查并如实报告命令、结果与未测项。
+    label: "执行者"
+    archetype: execute
+    surface: cli
+    timeout_sec: 3600
+    persona: "implementer"
+
   reviewer:
-    label: 独立审查
-    executor: linux-main-dsh
-    preset: thorough
-    isolation: clean
+    label: "独立检查者"
+    archetype: review
+    surface: cli
     read_only: true
-    instructions: 对照原始目标和实际改动独立查验，列出问题及复现证据。
+    isolation: independent_ro     # 全新只读独立对话，允许核对完整方案和改动差异
+    timeout_sec: 1800
+    persona: "reviewer"
+    inject_skills: ["clear-expression"]
+
+  walkthrough_verifier:
+    label: "独立试用 / 读者盲测者"
+    archetype: walkthrough
+    surface: desktop
+    read_only: true
+    isolation: zero_spoiler       # 全新零剧透盲测对话，屏蔽内部草稿/源码/记忆
+    block_native: ["repo-context", "memory"]
+    timeout_sec: 1800
+    persona: "walkthrough"
+
+  dispute_reviewer:
+    label: "争议仲裁复核者"
+    archetype: plan
+    surface: cli
+    read_only: true
+    isolation: independent_ro
+    timeout_sec: 1800
+    persona: "dispute-reviewer"
+    inject_skills: ["clear-expression"]
