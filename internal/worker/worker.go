@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +48,11 @@ type Worker struct {
 	dispatchMu     sync.Mutex
 	gitMu          sync.Mutex
 	probeMu        sync.Mutex
+	bwrapOnce      sync.Once
+	bwrapDone      chan struct{}
+	bwrapStarted   bool
+	bwrapAvailable bool
+	bwrapPath      string
 	policy         Policy
 	upgrading      bool
 	agents         map[string]defaults.AgentTemplate
@@ -66,7 +70,7 @@ func New(home string, c defaults.WorkerConfig, version string, desktop bool) (*W
 	if e := os.MkdirAll(home, 0700); e != nil {
 		return nil, e
 	}
-	w := &Worker{instanceID: protocol.ID(), Home: home, Config: c, Version: version, Store: Store{home}, Desktop: desktop, agents: defaults.DefaultAgentTemplates(), upstreams: defaults.DefaultMCPUpstreams()}
+	w := &Worker{instanceID: protocol.ID(), Home: home, Config: c, Version: version, Store: Store{home}, Desktop: desktop, agents: defaults.DefaultAgentTemplates(), upstreams: defaults.DefaultMCPUpstreams(), bwrapDone: make(chan struct{})}
 	if c.CUAEnabled != nil {
 		w.Desktop = *c.CUAEnabled && desktop
 	}
@@ -262,7 +266,11 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			w.mu.Lock()
 			bundle := w.policy.SyncBundle
 			w.mu.Unlock()
-			res["desktop_target"] = desktopTargetInfo(q, bundle)
+			wm := "project_dir"
+			if old.ProjectDir == "" || filepath.Clean(old.ProjectDir) == filepath.Clean(w.Home) {
+				wm = "app_default"
+			}
+			res["desktop_target"] = desktopTargetInfo(q, bundle, wm, old.ProjectDir)
 		}
 		return res, nil
 	} else if !errors.Is(e, os.ErrNotExist) {
@@ -296,18 +304,43 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			}
 		}
 	}
-	dir, e := defaults.ProjectDir(w.Config.ProjectsRoot, q.ProjectRelPath)
-	if e != nil {
-		return nil, w.missingProjectDir(q.ProjectRelPath, e)
-	}
-	if q.VCSAndScope.BaselineCommit != "" {
-		if _, e = checkBaseline(dir, q.VCSAndScope.BaselineCommit); e != nil {
-			return nil, e
+	w.mu.Lock()
+	bundle := w.policy.SyncBundle
+	w.mu.Unlock()
+	zeroSpoiler := isZeroSpoilerDispatch(q, bundle)
+	workspaceMode := "project_dir"
+	var dir string
+	var e error
+	if q.Mode == "desktop" {
+		if zeroSpoiler {
+			dir = w.Home
+			workspaceMode = "app_default"
+		} else {
+			if resolvedDir, derr := defaults.ProjectDir(w.Config.ProjectsRoot, q.ProjectRelPath); derr == nil {
+				dir = resolvedDir
+			} else if errors.Is(derr, os.ErrNotExist) {
+				dir = w.Home
+				workspaceMode = "app_default"
+			} else {
+				return nil, derr
+			}
+		}
+	} else {
+		dir, e = defaults.ProjectDir(w.Config.ProjectsRoot, q.ProjectRelPath)
+		if e != nil {
+			return nil, w.missingProjectDir(q.ProjectRelPath, e)
 		}
 	}
-	if q.VCSAndScope.CandidateTreeHash != "" {
-		if e = Verify(dir, protocol.GitRequest{BaselineCommit: q.VCSAndScope.BaselineCommit, CandidateTreeHash: q.VCSAndScope.CandidateTreeHash}); e != nil {
-			return nil, e
+	if workspaceMode == "project_dir" {
+		if q.VCSAndScope.BaselineCommit != "" {
+			if _, e = checkBaseline(dir, q.VCSAndScope.BaselineCommit); e != nil {
+				return nil, e
+			}
+		}
+		if q.VCSAndScope.CandidateTreeHash != "" {
+			if e = Verify(dir, protocol.GitRequest{BaselineCommit: q.VCSAndScope.BaselineCommit, CandidateTreeHash: q.VCSAndScope.CandidateTreeHash}); e != nil {
+				return nil, e
+			}
 		}
 	}
 	if q.SessionMode == "" {
@@ -331,18 +364,15 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 	var template defaults.AgentTemplate
 	if q.Mode == "background" {
 		var ok bool
+		harness := q.ResolvedHarness()
 		w.mu.Lock()
-		template, ok = w.agents[q.AgentName]
+		template, ok = w.agents[harness]
 		w.mu.Unlock()
 		if !ok || len(template.Cmd) == 0 {
-			return nil, errors.New("未知后台 agent_name")
+			return nil, errors.New("未知后台执行工具 harness")
 		}
-		if plan := q.Execution; plan != nil && plan.TemplateHash != "" {
-			actual := entryInfo(q.AgentName, template)
-			if actual.TemplateHash != plan.TemplateHash || actual.Runtime != plan.Runtime {
-				return nil, errors.New("执行入口已变化，请重新选择")
-			}
-			if q.SessionMode == "resume" && !actual.Resume {
+		if plan := q.Execution; plan != nil {
+			if _, canResume := harnessMeta(harness, template); q.SessionMode == "resume" && !canResume {
 				return nil, errors.New("执行入口不支持续接")
 			}
 			template = withModel(template, plan)
@@ -360,40 +390,23 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			}
 		}
 		if q.VCSAndScope.ReadOnly {
-			template = readOnlyAgentTemplate(q.AgentName, template)
+			template = readOnlyAgentTemplate(harness, template)
 		}
 	}
-	w.mu.Lock()
-	bundle, syncHash := w.policy.SyncBundle, w.policy.SyncHash
-	w.mu.Unlock()
-	zeroSpoiler := isZeroSpoilerDispatch(q, bundle)
 	var agentRuntime AgentRuntime
 	if q.Mode == "background" {
-		runtimeKind := agentRuntimeKind(q.AgentName, template)
+		harness := q.ResolvedHarness()
+		runtimeKind := agentRuntimeKind(harness, template)
 		w.syncMu.Lock()
-		if plan := q.Execution; plan != nil && plan.Assets != nil && !zeroSpoiler {
-			if len(plan.Assets.ItemDigests) > 0 {
-				actual := syncItemDigests(w.Home, bundle)
-				for key, want := range plan.Assets.ItemDigests {
-					if actual[key] != want {
-						w.syncMu.Unlock()
-						return nil, fmt.Errorf("所选同步资源 %s 已变化，请核对后重新选择执行入口", key)
-					}
-				}
-			} else if plan.Assets.SyncHash != syncHash {
-				w.syncMu.Unlock()
-				return nil, errors.New("同步资源已变化，请核对后重新选择执行入口")
-			}
-		}
 		vars := map[string]string{"dispatch_id": q.DispatchID, "read_only": fmt.Sprint(q.VCSAndScope.ReadOnly), "executable": template.Cmd[0], "runtime": runtimeKind, "transport": template.Transport}
 		if len(q.References) > 0 {
-			if zeroSpoiler || (runtimeKind != "dsh" && runtimeKind != "codex" && !isACPTransport(q.AgentName, template)) {
+			if zeroSpoiler || (runtimeKind != "dsh" && runtimeKind != "codex" && !isACPTransport(harness, template)) {
 				w.syncMu.Unlock()
 				return nil, errors.New("当前入口不允许参考项目")
 			}
 			vars["reference_url"] = "http://127.0.0.1:" + listenPort(w.Config.HTTPListen) + "/local/reference/" + q.DispatchID
 		}
-		agentRuntime, e = prepareRuntime(w.Home, bundle, q.AgentName, q.SessionMode, dir, vars, q.Execution)
+		agentRuntime, e = prepareRuntime(w.Home, bundle, harness, q.SessionMode, dir, vars, q.Execution)
 		w.syncMu.Unlock()
 		if e != nil {
 			return nil, e
@@ -418,21 +431,45 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 		prompt += "\n任务附件（相对于项目目录）：\n" + strings.Join(q.Payload.Attachments, "\n")
 	}
 	prompt += "\n\n执行约束：按任务授权范围工作，未经批准不提交或推送。允许修改路径：" + strings.Join(q.VCSAndScope.AllowedWritePaths, ", ") + "。"
+	roSandbox := ""
+	bwrapBin := ""
+	if q.Mode == "background" && q.VCSAndScope.ReadOnly && isACPTransport(q.ResolvedHarness(), template) {
+		if needsExternalReadOnlySandbox(q.ResolvedHarness(), template) {
+			if ok, path := w.cachedBwrap(2 * time.Second); ok {
+				roSandbox = "bwrap"
+				bwrapBin = path
+			} else {
+				roSandbox = "whitelist-fallback"
+			}
+		} else {
+			roSandbox = "native"
+		}
+	}
 	if q.VCSAndScope.ReadOnly {
-		prompt += "本任务只读，不修改任何项目文件。"
+		if roSandbox == "bwrap" {
+			prompt += "本任务在只读沙箱中运行，禁止修改项目文件、提交或推送，可自由使用原生读工具与只读查询/检查脚本。"
+		} else {
+			prompt += "本任务只读，不修改任何项目文件，禁止写入命令、文件重定向或命令替换；可正常使用原生读取/搜索工具及只读查询命令（如 git status/diff/log、rg、find、cat/head/tail/sed/jq 及其管道组合）。"
+		}
 	}
 	if zeroSpoiler {
 		prompt += "本任务要求零剧透独立会话（zero_spoiler），禁止读取历史会话、外部记忆和未提供的内部设计。"
 	}
 	var desktopTarget map[string]any
 	if q.Mode == "desktop" {
-		desktopTarget = desktopTargetInfo(q, bundle)
+		desktopTarget = desktopTargetInfo(q, bundle, workspaceMode, dir)
 		targetHarness, _ := desktopTarget["harness"].(string)
 		targetModel, _ := desktopTarget["model"].(string)
 		targetReasoning, _ := desktopTarget["reasoning"].(string)
 		var desktopLines []string
 		if targetHarness != "" {
 			desktopLines = append(desktopLines, "目标桌面应用："+targetHarness)
+		}
+		desktopLines = append(desktopLines, "权限模式：autonomous（无交互完全访问 / 自主执行，严禁停留在「变更前确认 / Ask before edit」默认档位）")
+		if workspaceMode == "app_default" {
+			desktopLines = append(desktopLines, "工作区方式：直接使用该桌面应用自身的无项目会话或默认工作区新建干净对话（无需在桌面端新建项目或绑定目录）")
+		} else {
+			desktopLines = append(desktopLines, "工作目录："+dir)
 		}
 		if targetModel != "" {
 			desktopLines = append(desktopLines, "要求切换模型："+targetModel)
@@ -441,7 +478,7 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 			desktopLines = append(desktopLines, "要求思考档位："+targetReasoning)
 		}
 		if zeroSpoiler {
-			desktopLines = append(desktopLines, "零剧透隔离要求：必须新开无痕/临时对话，禁止粘贴源码或读取外部记忆，若无法确认干净对话或找不到目标模型，立即报错退出。")
+			desktopLines = append(desktopLines, "零剧透隔离要求：必须新开无痕/临时对话，禁止粘贴源码或读取外部记忆，若无法确认干净对话、找不到目标模型或无法切到无交互权限模式，立即报错退出。")
 		}
 		if q.Execution != nil && q.Execution.Loadout != nil {
 			if q.Execution.Loadout.Persona != "" {
@@ -469,7 +506,7 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 	if q.RequireVerdict {
 		prompt += "\n必须在最后一行 JSON 中同时给出非空 summary、verdict（pass、fail、changes_required、needs_input、blocked、inconclusive 之一）。只有本阶段验收条件全部满足才可 pass。保留证据与未验证项，进程完成不等于通过。"
 	}
-	r := Run{RuntimeEnv: agentRuntime.Env, RuntimeMCPServers: agentRuntime.MCPServers, Request: q, Prompt: prompt, Template: template, ProjectDir: dir, Stage: "accepted", Event: protocol.TaskEvent{Event: "accepted", DispatchID: q.DispatchID, SessionID: q.SessionID, Facts: protocol.RunFacts{Mode: q.Mode, OSUnit: processDescription(q.DispatchID)}}}
+	r := Run{RuntimeEnv: agentRuntime.Env, RuntimeMCPServers: agentRuntime.MCPServers, ReadOnlySandbox: roSandbox, BwrapPath: bwrapBin, Request: q, Prompt: prompt, Template: template, ProjectDir: dir, Stage: "accepted", Event: protocol.TaskEvent{Event: "accepted", DispatchID: q.DispatchID, SessionID: q.SessionID, Facts: protocol.RunFacts{Mode: q.Mode, OSUnit: processDescription(q.DispatchID)}}}
 	r.snapshotBefore()
 	if e = w.Store.Create(&r); e != nil {
 		return nil, e
@@ -499,7 +536,8 @@ func (w *Worker) Dispatch(q protocol.TaskDispatch) (map[string]any, error) {
 func resumesWaiting(q protocol.TaskDispatch, old Run) bool {
 	return q.SessionMode == "resume" && q.Mode == "background" && old.Request.Mode == q.Mode &&
 		q.ResumeFrom == old.Request.DispatchID && q.DispatchID != q.ResumeFrom &&
-		old.Request.ProjectID == q.ProjectID && old.Request.AgentName == q.AgentName &&
+		old.Request.ProjectID == q.ProjectID &&
+		defaults.CanonicalHarnessName(old.Request.ResolvedHarness()) == defaults.CanonicalHarnessName(q.ResolvedHarness()) &&
 		old.Event.SessionID == q.SessionID && q.SessionID != "" &&
 		old.Event.Event == "needs_input" && old.Stage == "finished"
 }
@@ -644,100 +682,6 @@ func (w *Worker) Extend(ctx context.Context, req protocol.ExtendRequest) (protoc
 	return out, nil
 }
 
-// ReloadEntries 仅重读 worker.yaml 中的 overrides.agent_templates 段，校验通过后原子替换并上报 hello。
-func (w *Worker) ReloadEntries() (map[string]protocol.Entry, []string, error) {
-	cfgPath := w.ConfigPath
-	if cfgPath == "" {
-		cfgPath = filepath.Join(w.Home, "worker.yaml")
-	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return nil, nil, err
-	}
-	var cfg defaults.WorkerConfig
-	if _, err := defaults.ParseYAMLDocument(raw, filepath.Base(cfgPath), &cfg); err != nil {
-		return nil, nil, err
-	}
-	next := defaults.DefaultAgentTemplates()
-	for k, v := range cfg.Overrides.AgentTemplates {
-		if !defaults.ValidID(k) {
-			return nil, nil, fmt.Errorf("非法模板名称 %q", k)
-		}
-		if len(v.Cmd) == 0 {
-			delete(next, k)
-			continue
-		}
-		next[k] = v
-	}
-	w.mu.Lock()
-	w.Config.DisabledHarnesses = cfg.DisabledHarnesses
-	w.Config.Overrides.AgentTemplates = cfg.Overrides.AgentTemplates
-	for k := range next {
-		if w.isDisabledHarnessLocked(k) {
-			delete(next, k)
-		}
-	}
-	w.agents = next
-	w.mu.Unlock()
-	initial := w.buildInitialHarnesses()
-	w.mu.Lock()
-	w.harnesses = initial
-	w.mu.Unlock()
-	h := w.hello(false)
-	w.send("host.hello", h)
-	return h.Entries, h.Agents, nil
-}
-
-// syncItemDigests 对同步包内每项资源计算独立摘要（R14）。
-func syncItemDigests(wHome, bundle string) map[string]string {
-	if bundle == "" {
-		bundle = "dev"
-	}
-	root := filepath.Join(wHome, "synced", bundle)
-	out := map[string]string{}
-	if b, err := os.ReadFile(filepath.Join(root, "AGENTS.md")); err == nil {
-		out["rules:AGENTS.md"] = digest(b)
-	}
-	if entries, err := os.ReadDir(filepath.Join(root, "skills")); err == nil {
-		for _, entry := range entries {
-			if !entry.IsDir() || !defaults.ValidID(entry.Name()) {
-				continue
-			}
-			skillDir := filepath.Join(root, "skills", entry.Name())
-			h := sha256.New()
-			_ = filepath.WalkDir(skillDir, func(p string, d os.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
-				}
-				rel, re := filepath.Rel(skillDir, p)
-				if re != nil {
-					return nil
-				}
-				if data, re := os.ReadFile(p); re == nil {
-					_, _ = h.Write([]byte(filepath.ToSlash(rel) + "\x00"))
-					_, _ = h.Write(data)
-					_, _ = h.Write([]byte{0})
-				}
-				return nil
-			})
-			out["skill:"+entry.Name()] = fmt.Sprintf("sha256:%x", h.Sum(nil))
-		}
-	}
-	if b, err := os.ReadFile(filepath.Join(root, "global-mcp.yaml")); err == nil {
-		var mcp struct {
-			Servers map[string]map[string]any `yaml:"mcpServers"`
-		}
-		if parseErr := json.Unmarshal(b, &mcp); parseErr != nil {
-			// 解析失败回退 YAML
-			_, _ = defaults.ParseYAMLDocument(b, "global-mcp.yaml", &mcp)
-		}
-		for name, srv := range mcp.Servers {
-			sb, _ := json.Marshal(srv)
-			out["mcp:"+name] = digest(sb)
-		}
-	}
-	return out
-}
 func (w *Worker) Hook(h protocol.Hook) error { return w.hook(h, false) }
 func (w *Worker) hook(h protocol.Hook, invalidSentinel bool) error {
 	w.dispatchMu.Lock()
@@ -753,6 +697,16 @@ func (w *Worker) hook(h protocol.Hook, invalidSentinel bool) error {
 		if r.Event.Event == h.Event {
 			return nil
 		}
+		if strings.TrimSpace(h.Summary) != "" {
+			if err := os.MkdirAll(w.Store.LogDir(h.DispatchID), 0700); err == nil {
+				if logFile, err := openOutputLog(w.Store.LogDir(h.DispatchID), outputLogLimit); err == nil {
+					_, _ = fmt.Fprintf(logFile, "\n--- late hook %s %s ---\n%s\n", h.Event, time.Now().UTC().Format(time.RFC3339), h.Summary)
+					_ = logFile.Sync()
+					_ = logFile.Close()
+				}
+			}
+			return errors.New("任务已结束，迟到回调正文已归档至 output.log（可用 dist_logs 查看）")
+		}
 		return errors.New("任务已结束，拒绝迟到或冲突回调")
 	}
 	switch h.Event {
@@ -763,6 +717,11 @@ func (w *Worker) hook(h protocol.Hook, invalidSentinel bool) error {
 	r.Event.Event = h.Event
 	r.Event.Facts.LastHook = h.Event
 	if h.Event == "started" {
+		now := time.Now().UTC()
+		r.StartedAt = now
+		if r.Request.TimeoutSec > 0 {
+			r.DeadlineAt = now.Add(time.Duration(r.Request.TimeoutSec) * time.Second)
+		}
 		r.Event.Facts.LastHook = ""
 		r.Stage = "running"
 	}
@@ -840,38 +799,23 @@ func (w *Worker) hook(h protocol.Hook, invalidSentinel bool) error {
 	return e
 }
 
-var builtinTemplateNames = func() map[string]bool {
-	m := map[string]bool{}
-	for name := range defaults.DefaultAgentTemplates() {
-		m[name] = true
-	}
-	return m
-}()
-
-func entryInfo(name string, t defaults.AgentTemplate) protocol.Entry {
-	b, _ := json.Marshal(t)
+// harnessMeta 推导后台 CLI 工具的运行时家族与是否支持续接（不对外暴露旧 Entry 协议对象）。
+func harnessMeta(name string, t defaults.AgentTemplate) (string, bool) {
 	kind := agentRuntimeKind(name, t)
-	entryKind := "alias"
-	if builtinTemplateNames[name] {
-		entryKind = "harness"
-	}
 	resume := len(t.ResumeArgs) > 0
 	if len(t.ResumeCmd) > 0 {
-		// R11：按实际可执行文件探测续接能力，缺续接程序仅禁续接不拖垮新单。
+		// 按实际可执行文件探测续接能力，缺续接程序仅禁续接不拖垮新单。
 		if _, err := exec.LookPath(t.ResumeCmd[0]); err == nil {
 			resume = true
 		} else {
 			resume = false
 		}
 	}
-	var caps []string
 	if isACPTransport(name, t) {
-		caps = []string{"acp"}
-		// ACP 会话能力在 initialize 阶段按服务端声明确认。
-		// 这里允许进入续接探测，运行时再要求 resume 或 loadSession。
+		// ACP 会话能力在 initialize 阶段按服务端声明确认；初始允许进入续接探测。
 		resume = true
 	}
-	return protocol.Entry{Runtime: kind, Kind: entryKind, Resume: resume, Capabilities: caps, TemplateHash: fmt.Sprintf("%x", sha256.Sum256(b))}
+	return kind, resume
 }
 
 func (w *Worker) Hello() protocol.HostHello { return w.hello(true) }
@@ -908,13 +852,19 @@ func (w *Worker) hello(includeArchive bool) protocol.HostHello {
 	if p.InstalledSignedHash != "" && p.InstalledSignedHash == binaryHash && p.InstalledReleaseHash != "" {
 		binaryHash = p.InstalledReleaseHash
 	}
+	w.mu.Lock()
+	bwrapAvail := w.bwrapAvailable
+	w.mu.Unlock()
+	caps := []string{"acp", "task_extend", "cancel_reconcile"}
+	if bwrapAvail {
+		caps = append(caps, "bwrap_ro")
+	}
 	h := protocol.HostHello{
 		InstanceID:      w.instanceID,
 		BinaryHash:      binaryHash,
 		BuildTime:       buildTime,
 		ProtocolVersion: protocol.ProtocolVersion,
-		Capabilities:    []string{"acp", "entries_reload", "task_extend", "cancel_reconcile", "asset_digest"},
-		SyncItemDigests: syncItemDigests(w.Home, p.SyncBundle),
+		Capabilities:    caps,
 		HostID:          w.Config.HostID,
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
@@ -927,29 +877,14 @@ func (w *Worker) hello(includeArchive bool) protocol.HostHello {
 		Candidates:      candidates,
 		MCPBaseURL:      w.baseURL(),
 	}
-	h.Entries = make(map[string]protocol.Entry)
 	h.ActiveCodeProcesses = w.proxy.codeCount()
 	w.mu.Lock()
-	agentCopy := make(map[string]defaults.AgentTemplate, len(w.agents))
-	for k, v := range w.agents {
-		agentCopy[k] = v
-	}
 	harnessesCopy := cloneHarnesses(w.harnesses)
 	w.mu.Unlock()
 	if len(harnessesCopy) == 0 {
 		harnessesCopy = w.buildInitialHarnesses()
 	}
 	h.Harnesses = harnessesCopy
-	for k, t := range agentCopy {
-		if w.isDisabledHarness(k) || len(t.Cmd) == 0 {
-			continue
-		}
-		if _, e := exec.LookPath(t.Cmd[0]); e == nil {
-			h.Agents = append(h.Agents, k)
-			h.Entries[k] = entryInfo(k, t)
-		}
-	}
-	sort.Strings(h.Agents)
 	for k, p := range projects {
 		h.MCPEndpoints.Code = append(h.MCPEndpoints.Code, k)
 		h.Projects = append(h.Projects, protocol.ProjectInfo{ID: k, RelPath: p.RelPath, MCPBackend: p.MCPBackend})
@@ -1053,9 +988,22 @@ func (w *Worker) Watch(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
+	seen := map[string]time.Time{}
 	for _, r := range runs {
 		if e = RecoverRunner(w.Store, r); e != nil {
 			return e
+		}
+		if r.Request.Mode == "desktop" && !protocol.IsTerminal(r.Event.Event) && r.Request.TimeoutSec > 0 && time.Since(firstTime(r.StartedAt, r.CreatedAt)) > time.Duration(r.Request.TimeoutSec)*time.Second {
+			// 启动恢复时已过期的桌面单直接安静归档为终态，避免重连后向主控补发陈旧回调。
+			r.Stage = "finished"
+			r.Event.Event = "failed"
+			r.Event.ErrorCategory = "runtime_crash"
+			r.Event.Summary = "桌面任务等待回调超时；请核对桌面应用实际状态"
+			r.Event.Facts.ResultReady = true
+			if err := w.Store.Save(&r); err == nil {
+				seen[r.Request.DispatchID] = r.UpdatedAt
+			}
+			continue
 		}
 		if r.Request.ResumeFrom != "" && r.Event.Event != "failed" {
 			w.dispatchMu.Lock()
@@ -1065,7 +1013,6 @@ func (w *Worker) Watch(ctx context.Context) error {
 	}
 	helloAt := time.Now().Add(protocol.HeartbeatInterval)
 	sentinelAt := time.Now().Add(3 * time.Second)
-	seen := map[string]time.Time{}
 	failures := map[string]int{}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -1095,7 +1042,7 @@ func (w *Worker) Watch(ctx context.Context) error {
 							continue
 						}
 					}
-					if r.Request.TimeoutSec > 0 && time.Since(r.CreatedAt) > time.Duration(r.Request.TimeoutSec)*time.Second {
+					if r.Request.TimeoutSec > 0 && time.Since(firstTime(r.StartedAt, r.CreatedAt)) > time.Duration(r.Request.TimeoutSec)*time.Second {
 						_ = w.Hook(protocol.Hook{DispatchID: id, Event: "failed", ErrorCategory: "runtime_crash", Summary: "桌面任务等待回调超时；请核对桌面应用实际状态"})
 					}
 				}
@@ -1170,30 +1117,39 @@ func isZeroSpoilerDispatch(q protocol.TaskDispatch, bundle string) bool {
 		return true
 	}
 	if q.Execution != nil && q.Execution.Loadout != nil && q.Execution.Loadout.Isolation != "" {
-		return q.Execution.Loadout.Isolation == "zero_spoiler" || q.Execution.Loadout.Isolation == "clean"
+		return q.Execution.Loadout.Isolation == "zero_spoiler"
 	}
 	if q.Execution != nil && q.Execution.Isolation != "" {
-		return q.Execution.Isolation == "zero_spoiler" || q.Execution.Isolation == "clean"
+		return q.Execution.Isolation == "zero_spoiler"
 	}
 	return q.SessionMode == "new_clean"
 }
 
-func desktopTargetInfo(q protocol.TaskDispatch, bundle string) map[string]any {
+func desktopTargetInfo(q protocol.TaskDispatch, bundle, workspaceMode, projectDir string) map[string]any {
 	var harness, model, reasoning string
 	if q.Execution != nil {
-		harness = first(q.Execution.Harness, q.Execution.Executor)
+		harness = q.Execution.Harness
 		model = first(q.Execution.ModelID, q.Execution.Model)
 		reasoning = q.Execution.Reasoning
 	}
-	harness = defaults.CanonicalHarnessName(first(harness, q.AgentName))
+	harness = defaults.CanonicalHarnessName(first(harness, q.Harness))
 	model = first(model, q.Selection.Model)
 	reasoning = first(reasoning, q.Selection.Reasoning)
-	return map[string]any{
-		"harness":      harness,
-		"model":        model,
-		"reasoning":    reasoning,
-		"zero_spoiler": isZeroSpoilerDispatch(q, bundle),
+	if workspaceMode == "" {
+		workspaceMode = "project_dir"
 	}
+	info := map[string]any{
+		"harness":         harness,
+		"model":           model,
+		"reasoning":       reasoning,
+		"zero_spoiler":    isZeroSpoilerDispatch(q, bundle),
+		"permission_mode": "autonomous",
+		"workspace_mode":  workspaceMode,
+	}
+	if workspaceMode == "project_dir" && projectDir != "" {
+		info["project_dir"] = projectDir
+	}
+	return info
 }
 
 func cloneHarnesses(in []protocol.HarnessCapability) []protocol.HarnessCapability {
@@ -1326,10 +1282,13 @@ func (w *Worker) buildInitialHarnessesWithKeys() ([]protocol.HarnessCapability, 
 			}
 			status = "unavailable"
 		}
+		runtimeKind, canResume := harnessMeta(cand.rawName, cand.tpl)
 		list = append(list, protocol.HarnessCapability{
 			Name:      canon,
 			Driver:    driver,
 			Surface:   surface,
+			Runtime:   runtimeKind,
+			Resume:    canResume,
 			Available: installed,
 			Status:    status,
 			Reason:    reason,
@@ -1373,6 +1332,10 @@ func (w *Worker) buildInitialHarnessesWithKeys() ([]protocol.HarnessCapability, 
 			Models:    models,
 		})
 	}
+	// 桌面能力启用时自动上报本机已安装的内置桌面应用（显式 overrides.desktop_apps 优先，不被重复列出）。
+	if desktopEnabled {
+		list = append(list, w.detectedDesktopApps(desktopApps, currentAppDetectionEnv())...)
+	}
 	return list, probeKeys
 }
 
@@ -1402,9 +1365,9 @@ func (w *Worker) ProbeAllHarnesses(ctx context.Context) []protocol.HarnessCapabi
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 			defer cancel()
-			res, err := w.ProbeEntry(pctx, protocol.EntryProbeRequest{Agent: key, Level: "session"})
+			res, err := w.probeCLIHarness(pctx, key)
 			if err != nil {
 				list[idx].Status = "restricted"
 				list[idx].Reason = redactSecrets(err.Error())
@@ -1414,13 +1377,13 @@ func (w *Worker) ProbeAllHarnesses(ctx context.Context) []protocol.HarnessCapabi
 			list[idx].Status = res.Status
 			list[idx].Reason = res.RestrictedReason
 			list[idx].Available = res.Installed && res.Status != "unavailable"
-
-			var defaultReasoning string
-			if opt, ok := findOptionByCategory(res.ConfigOptions, "thought_level"); ok {
-				defaultReasoning = opt.CurrentValue
-			} else if opt, ok := findOptionByCategory(res.ConfigOptions, "reasoning"); ok {
-				defaultReasoning = opt.CurrentValue
+			if res.Runtime != "" {
+				list[idx].Runtime = res.Runtime
 			}
+			if res.Capabilities != nil {
+				list[idx].Resume = res.Capabilities["resume"] || res.Capabilities["loadSession"]
+			}
+
 			if len(res.Models) > 0 {
 				models := make([]protocol.ModelCapability, 0, len(res.Models))
 				for _, m := range res.Models {
@@ -1431,8 +1394,8 @@ func (w *Worker) ProbeAllHarnesses(ctx context.Context) []protocol.HarnessCapabi
 						IsDefault:       m.IsDefault,
 						ReasoningLevels: append([]string(nil), m.Reasoning...),
 					}
-					if defaultReasoning != "" && slices.Contains(mc.ReasoningLevels, defaultReasoning) {
-						mc.DefaultReasoning = defaultReasoning
+					if m.DefaultReasoning != "" && slices.Contains(mc.ReasoningLevels, m.DefaultReasoning) {
+						mc.DefaultReasoning = m.DefaultReasoning
 					}
 					models = append(models, mc)
 				}
@@ -1441,6 +1404,8 @@ func (w *Worker) ProbeAllHarnesses(ctx context.Context) []protocol.HarnessCapabi
 		}()
 	}
 	wg.Wait()
+	// CLI 探测完成后，模型清单为空的桌面应用复用本机同家族 CLI 的探测结果；仍为空的交由主控跨机借用。
+	borrowDesktopModels(list)
 
 	w.mu.Lock()
 	w.harnesses = cloneHarnesses(list)
@@ -1449,11 +1414,59 @@ func (w *Worker) ProbeAllHarnesses(ctx context.Context) []protocol.HarnessCapabi
 	return cloneHarnesses(list)
 }
 
-// StartCapabilityProbe 在后台异步协程中启动模型与思考档位探测，绝不阻塞上线握手。
+// ProbeBwrap 每个 daemon 进程生命周期内仅异步探测一次 bwrap 只读挂载能力并永久缓存。
+func (w *Worker) ProbeBwrap(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.bwrapOnce.Do(func() {
+		w.mu.Lock()
+		w.bwrapStarted = true
+		done := w.bwrapDone
+		w.mu.Unlock()
+		ok, path := probeBwrapBinary(ctx)
+		w.mu.Lock()
+		w.bwrapAvailable = ok
+		w.bwrapPath = path
+		w.mu.Unlock()
+		if done != nil {
+			close(done)
+		}
+		if ok {
+			w.send("host.hello", w.hello(false))
+		}
+	})
+}
+
+func (w *Worker) cachedBwrap(wait time.Duration) (bool, string) {
+	w.mu.Lock()
+	started := w.bwrapStarted
+	done := w.bwrapDone
+	if !started || done == nil {
+		w.mu.Unlock()
+		return false, ""
+	}
+	w.mu.Unlock()
+	if wait > 0 {
+		select {
+		case <-done:
+		case <-time.After(wait):
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.bwrapAvailable, w.bwrapPath
+}
+
+// StartCapabilityProbe 在后台异步协程中启动模型与思考档位探测及 bwrap 只读沙箱探测，绝不阻塞上线握手。
 func (w *Worker) StartCapabilityProbe(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	w.mu.Lock()
+	w.bwrapStarted = true
+	w.mu.Unlock()
+	go w.ProbeBwrap(ctx)
 	go func() {
 		w.ProbeAllHarnesses(ctx)
 	}()

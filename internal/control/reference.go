@@ -15,128 +15,6 @@ import (
 	"dist-agent/internal/protocol"
 )
 
-// 临时授权只驻留内存，在途任务亦须逐次校验。
-type grantKey struct{ Source, Owner, Project string }
-type writeGrant struct {
-	Host, Root, Turn string
-	Until            time.Time
-}
-
-func (g writeGrant) valid(p defaults.Project) bool {
-	return g.Host == p.PrimaryHost && g.Root == p.RelPath && g.Until.After(time.Now())
-}
-
-type Grant struct {
-	Turn    string `json:"turn_id,omitempty"`
-	Host    string `json:"host_id,omitempty"`
-	Root    string `json:"project_rel_path,omitempty"`
-	Source  string `json:"source"`
-	Owner   string `json:"owner_session_id"`
-	Project string `json:"project_id"`
-	Action  string `json:"action"`
-	Scope   string `json:"scope,omitempty"`
-}
-
-// 目录关联仅验证真实目录。只读查询本身不写配置，也不创建本地锚点。
-func (s *Control) associate(ctx context.Context, q Grant) error {
-	if q.Action != "write" && q.Action != "add" {
-		return s.grant(q)
-	}
-	if !defaults.ValidID(q.Owner) || !remoteProjectID.MatchString(q.Project) || q.Project == q.Source {
-		return errors.New("需要不同的项目和会话编号")
-	}
-	s.mu.Lock()
-	p, err := s.resolveDirectoryLocked(q.Source, q.Project, q.Host, q.Root)
-	_, known := s.projects[q.Project]
-	s.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	if !known {
-		if q.Root == "" {
-			return errors.New("未登记目录请指定 project_rel_path")
-		}
-		if _, err = s.browse(ctx, protocol.BrowseRequest{HostID: p.PrimaryHost, RelPath: p.RelPath}); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		if _, exists := s.projects[p.ID]; exists {
-			old := s.projectLocked(p.ID)
-			if old.PrimaryHost != p.PrimaryHost || old.RelPath != p.RelPath {
-				s.mu.Unlock()
-				return errors.New("项目映射已变化")
-			}
-		} else {
-			if s.sessionProjects == nil {
-				s.sessionProjects = map[string]bool{}
-			}
-			s.sessionProjects[p.ID] = true
-			s.projects[p.ID] = p
-		}
-		s.mu.Unlock()
-	}
-	return s.grant(q)
-}
-func (s *Control) grant(q Grant) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !defaults.ValidID(q.Owner) || q.Project == q.Source || !s.isCrossHostProjectLocked(q.Source) || !s.isCrossHostProjectLocked(q.Project) {
-		return errors.New("需要两个不同的远端项目和会话编号")
-	}
-	k := grantKey{q.Source, q.Owner, q.Project}
-	if q.Action == "remove" {
-		delete(s.grants, k)
-		return nil
-	}
-	if q.Action == "revoke" {
-		if q.Turn == "" || s.writes[k].Turn == q.Turn {
-			delete(s.writes, k)
-		}
-		return nil
-	}
-	p, err := s.resolveDirectoryLocked(q.Source, q.Project, q.Host, q.Root)
-	if err != nil {
-		return err
-	}
-	now := time.Now()
-	for key, g := range s.writes {
-		if !g.Until.After(now) {
-			delete(s.writes, key)
-		}
-	}
-	for key, end := range s.grants {
-		if !end.After(now) {
-			delete(s.grants, key)
-		}
-	}
-	if len(s.grants)+len(s.writes) >= 1024 {
-		return errors.New("会话关联数量已达上限")
-	}
-	switch q.Action {
-	case "write":
-		if q.Scope != "turn" {
-			return errors.New("写授权仅限本次对话任务")
-		}
-		if slices.ContainsFunc(s.projects[q.Source].References, func(r protocol.Reference) bool { return r.Project == q.Project }) {
-			return errors.New("该项目已配置长期只读策略")
-		}
-		if s.writes == nil {
-			s.writes = map[grantKey]writeGrant{}
-		}
-		s.writes[k] = writeGrant{p.PrimaryHost, p.RelPath, q.Turn, now.Add(time.Hour)}
-	case "add":
-		if q.Scope != "session" && q.Scope != "turn" {
-			return errors.New("参考范围必须为 turn 或 session")
-		}
-		if s.grants == nil {
-			s.grants = map[grantKey]time.Time{}
-		}
-		s.grants[k] = now.Add(24 * time.Hour)
-	default:
-		return errors.New("未知关联操作")
-	}
-	return nil
-}
 func (s *Control) devHostLocked(host string) bool {
 	return defaults.ValidID(host) && host != "control-local" && s.Config.Hosts[host].SyncBundle != "walkthrough" && s.hosts[host].SyncBundle != "walkthrough"
 }
@@ -232,10 +110,26 @@ func (s *Control) bindReferencesLocked(q *protocol.TaskDispatch) error {
 		return nil
 	}
 	h := s.hosts[q.TargetHost]
-	if q.Mode != "background" || q.SessionMode == "new_clean" || q.Execution != nil && q.Execution.Isolation == "clean" || h.SyncBundle == "walkthrough" {
+	if q.Mode != "background" || q.SessionMode == "new_clean" || h.SyncBundle == "walkthrough" {
 		return errors.New("独立会话、桌面或走查任务不可自动加载参考项目")
 	}
-	if runtime := h.Entries[q.AgentName].Runtime; runtime != "dsh" && runtime != "codex" {
+	runtimeKind := ""
+	driver := ""
+	transport := ""
+	if q.Execution != nil {
+		runtimeKind = q.Execution.Runtime
+		driver = q.Execution.Driver
+		transport = q.Execution.Transport
+	}
+	if hc, ok := h.harness(q.ResolvedHarness()); ok {
+		if runtimeKind == "" {
+			runtimeKind = hc.Runtime
+		}
+		if driver == "" {
+			driver = hc.Driver
+		}
+	}
+	if runtimeKind != "dsh" && runtimeKind != "codex" && transport != "acp" && driver != "acp" {
 		return errors.New("执行入口不支持只读参考 MCP")
 	}
 	q.ReferencePolicies = make(map[string]string)

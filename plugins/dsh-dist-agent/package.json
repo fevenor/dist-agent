@@ -1,6 +1,6 @@
 {
   "name": "dsh-dist-agent",
-  "version": "0.1.0",
+  "version": "1.5.0",
   "private": true,
   "description": "跨主机任务协作：会话标签页、右侧栏、任务调度与桌面点火",
   "type": "module",
@@ -36,9 +36,9 @@
     "./cua/locale/*.json": "./locale/cua/*.json"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.2.3-alpha.2 || 0.2.3-alpha.4 || >=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-mcp-client": "0.2.3-alpha.2 || 0.2.3-alpha.4 || >=0.3.0-rc.1 <0.4.0-0",
-    "@deepseek-ai/dsh-typert-protocol": "0.2.3-alpha.2 || 0.2.3-alpha.4 || >=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-mcp-client": ">=0.3.0-rc.1 <0.5.0-0",
+    "@deepseek-ai/dsh-typert-protocol": ">=0.3.0-rc.1 <0.5.0-0",
     "@deepseek-ai/schemastery": "^3.20.0-alpha.1",
     "react": "^18.2.0",
     "zod": "^4.0.0",
@@ -52,7 +52,7 @@
   },
   "engines": {
     "node": ">=24.9.0",
-    "dsh": ">=0.2.3-alpha.2 <0.4.0-0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-typert-loader": "0.2.3-alpha.2",

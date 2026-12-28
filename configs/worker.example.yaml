@@ -16,7 +16,8 @@ auth_token: "replace-with-strong-lan-token"
 #     my-acp-cli:
 #       driver: acp
 #       cmd: ["my-cli", "acp"]
-#   # 为受控桌面软件补充展示名和备用模型清单（无法自动探测时用于侧边栏选模）
+#   # 桌面应用已默认自动探测安装状态并复用同家族 CLI 探测到的模型与思考档位，通常无需配置；
+#   # 仅当自动探测失败、或要给非内置的桌面应用 / 自定义展示名与模型清单时才在这里例外覆盖
 #   desktop_apps:
 #     zcode-desktop:
 #       display_name: "ZCode Desktop"

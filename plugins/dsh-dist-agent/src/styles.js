@@ -963,7 +963,7 @@ export default String.raw`
 .da-refs summary, .da-catalog summary, .da-inquiry summary { cursor: pointer; color: var(--dsw-alias-label-secondary); }
 .da-decision { border-left: 3px solid var(--dsw-alias-state-warning-primary, #c58015); margin: 8px 0; padding: 6px 10px; }
 .da-progress-step:is([data-status=running], [data-status=dispatching], [data-status=queued]) { color: var(--dsw-alias-brand-primary); }
-.da-progress-step:is([data-status=waiting_orchestrator], [data-status=blocked]) { color: var(--dsw-alias-state-warning-primary, #c58015); }
+.da-progress-step:is([data-status=waiting_triage], [data-status=blocked]) { color: var(--dsw-alias-state-warning-primary, #c58015); }
 @container (min-width: 740px) {
   .da-formation { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .da-inbox { grid-column: 1 / -1; }
@@ -1322,6 +1322,16 @@ export default String.raw`
   gap: 6px;
 }
 .da-role-card + .da-role-card { margin-top: 6px; }
+/* 阶段行里的「查看完整报告」按钮：跟在状态徽标后面，窄面板下允许换行 */
+.da-report-btn { flex: none; }
+/* 按需挂载 MCP 维护卡片：条目一行名称 + 传输方式 + 命令/URL，编辑表单用虚线框与列表区分 */
+.da-mcp-row { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--dsw-alias-border-l3); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); }
+.da-mcp-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.da-mcp-row-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.da-mcp-row-summary { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.da-mcp-empty { padding: 12px; }
+.da-mcp-form { padding: 8px 10px; border: 1px dashed var(--dsw-alias-border-l3); border-radius: 8px; }
+.da-textarea { min-height: 58px; resize: vertical; line-height: 1.4; font-size: 11.5px; }
 /* 角色卡默认折叠成一行摘要，点开才显示只读开关 / 隔离卡片 / 多选下拉 */
 .da-role-summary {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0;

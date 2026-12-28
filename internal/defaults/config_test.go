@@ -17,21 +17,61 @@ func TestAgentsExample(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "agents.yaml"), b, 0600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, exists, err := LoadAgentsV2(home)
+	cfg, exists, err := LoadAgentsConfig(home)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !exists {
 		t.Fatal("expected exists=true for agents.example.yaml")
 	}
-	if _, ok := cfg.HeavyMCPs["playwright-heavy"]; !ok {
-		t.Fatal("expected playwright-heavy in example heavy_mcps")
+	if _, ok := cfg.MCPs["playwright"]; !ok {
+		t.Fatal("expected playwright in example mcps")
 	}
 	if _, ok := cfg.Presets["balanced-mix"]; !ok {
 		t.Fatal("expected balanced-mix preset")
 	}
 	if _, ok := cfg.Roles["dispute_reviewer"]; !ok {
 		t.Fatal("expected dispute_reviewer role")
+	}
+	// 示例里的 designer 受限可写：只能改文档与提案目录，不碰业务源码。
+	designer := cfg.Roles["designer"]
+	if designer.ReadOnly || !reflect.DeepEqual(designer.AllowedWritePaths, []string{"docs/**", "openspec/**", "tmp/**"}) {
+		t.Fatalf("unexpected designer in example: %+v", designer)
+	}
+	for id, role := range cfg.Roles {
+		if len(role.InjectSkills) != 0 {
+			t.Fatalf("example role %s must not bind a ghost skill by default: %+v", id, role.InjectSkills)
+		}
+	}
+}
+
+func TestLoadControlLocalWorkerOptionalFields(t *testing.T) {
+	home := t.TempDir()
+	// 文件不存在：零配置默认值。
+	c, err := LoadControlLocalWorker(filepath.Join(home, "control-local", "worker.yaml"))
+	if err != nil || !reflect.DeepEqual(c, WorkerConfig{}) {
+		t.Fatal(c, err)
+	}
+	path := filepath.Join(home, "control-local", "worker.yaml")
+	_ = os.MkdirAll(filepath.Dir(path), 0700)
+	_ = os.WriteFile(path, []byte("host_id: rogue\nauth_token: stolen\nhttp_listen: 0.0.0.0:9999\nprojects_root: /tmp\nmax_code_processes: 3\ncua_enabled: false\ndisabled_harnesses: [zcode-desktop]\noverrides:\n  desktop_apps:\n    chatgpt-desktop: {models: [{id: gpt-local}]}\n"), 0600)
+	c, err = LoadControlLocalWorker(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HostID != "" || c.AuthToken != "" || c.HTTPListen != "" || c.ProjectsRoot != "" {
+		t.Fatalf("identity fields must never come from the optional file: %+v", c)
+	}
+	if c.MaxCodeProcesses != 3 || c.CUAEnabled == nil || *c.CUAEnabled || len(c.DisabledHarnesses) != 1 || c.Overrides.DesktopApps["chatgpt-desktop"].Models[0].ID != "gpt-local" {
+		t.Fatalf("optional fields not loaded: %+v", c)
+	}
+	_ = os.WriteFile(path, []byte("max_code_processes: -1\n"), 0600)
+	if _, err = LoadControlLocalWorker(path); err == nil {
+		t.Fatal("negative max_code_processes must be rejected")
+	}
+	_ = os.WriteFile(path, []byte("overrides: {desktop_apps: {\"Bad Name\": {}}}\n"), 0600)
+	if _, err = LoadControlLocalWorker(path); err == nil {
+		t.Fatal("invalid desktop app id must be rejected")
 	}
 }
 
@@ -83,73 +123,60 @@ func TestControlCronDefaultAndExplicitDisable(t *testing.T) {
 	}
 }
 
-func TestLoadAgentsReportIsolatesBrokenEntries(t *testing.T) {
-	home := t.TempDir()
-	raw := `
-harnesses:
-  acp: {runtime: acp}
-  dsh: {runtime: dsh}
-executors:
-  worker-acp:
-    host: worker
-    harness: acp
-    agent: z-cli
-    models:
-      glm: {id: "provider/glm-5.4", reasoning: [max]}
-      placeholder: {id: "<pick-model>", reasoning: [max]}
-  worker-dsh:
-    host: worker
-    harness: dsh
-    models:
-      ok: {id: deepseek-v4.1-flash, provider: axonhub, reasoning: [max]}
-presets:
-  good: {executor: worker-acp, model: glm, reasoning: max}
-  bad: {executor: worker-acp, model: placeholder, reasoning: max}
-roles:
-  impl: {preset: good, timeout_sec: 3600, instructions: "do work"}
-  broken: {preset: bad, timeout_sec: 1800}
-`
-	if err := os.WriteFile(filepath.Join(home, "agents.yaml"), []byte(raw), 0600); err != nil {
-		t.Fatal(err)
+// agents.yaml 只有一套配置模型：重复键、未知顶层键与语义错误都按条目给出明确诊断，不再有旧版结构回退。
+func TestParseAgentsConfigRejectsBrokenFiles(t *testing.T) {
+	// 重复 YAML 键视为语法错误。
+	_, err := ParseAgentsConfig([]byte("roles:\n  a: {label: A}\nroles:\n  b: {label: B}\n"))
+	if err == nil || !strings.Contains(err.Error(), "重复 YAML 键") {
+		t.Fatalf("expected duplicate key error, got %v", err)
 	}
-	report, err := LoadAgentsReport(home)
+	// 未知顶层键（含已移除的旧版结构）被严格解析拒绝，并提示仅支持的四类顶层键。
+	for _, raw := range []string{"harnesses: {}\n", "executors: {}\n", "unknown_top: 1\n"} {
+		_, err := ParseAgentsConfig([]byte(raw))
+		if err == nil || !strings.Contains(err.Error(), "model_routing / presets / mcps / roles") {
+			t.Fatalf("expected strict unknown-key error for %q, got %v", raw, err)
+		}
+	}
+	home := t.TempDir()
+	_ = os.WriteFile(filepath.Join(home, "agents.yaml"), []byte("executors:\n  w1:\n    host: h1\n"), 0600)
+	if _, exists, err := LoadAgentsConfig(home); err == nil || !exists {
+		t.Fatalf("expected load error for removed top-level keys, got exists=%v err=%v", exists, err)
+	}
+
+	// 语义校验：MCP 传输方式、角色隔离与白名单逐项报错。
+	for name, raw := range map[string]string{
+		"mcp stdio without cmd":    "mcps:\n  a:\n    transport: stdio\n",
+		"mcp http without url":     "mcps:\n  a:\n    transport: streamable-http\n",
+		"mcp unknown transport":    "mcps:\n  a:\n    transport: grpc\n    url: http://x\n",
+		"zero_spoiler with mcp":    "roles:\n  r:\n    archetype: walkthrough\n    isolation: zero_spoiler\n    enable_mcps: [a]\n",
+		"zero_spoiler with skills": "roles:\n  r:\n    archetype: walkthrough\n    isolation: zero_spoiler\n    inject_skills: [s]\n",
+		"invalid isolation":        "roles:\n  r:\n    archetype: plan\n    isolation: clean\n",
+		"invalid archetype":        "roles:\n  r:\n    archetype: coding\n",
+		"invalid surface":          "roles:\n  r:\n    surface: terminal\n",
+		"invalid preferred host":   "roles:\n  r:\n    preferred_host: \"bad host!\"\n",
+		"absolute write path":      "roles:\n  r:\n    allowed_write_paths: [\"/etc/**\"]\n",
+		"escaping write path":      "roles:\n  r:\n    allowed_write_paths: [\"../x/**\"]\n",
+	} {
+		user, err := ParseAgentsConfig([]byte(raw))
+		if err != nil {
+			t.Fatalf("%s: syntax must parse, semantic validation should report: %v", name, err)
+		}
+		if _, err := ValidateAgentsConfig(user); err == nil {
+			t.Fatalf("%s: expected validation error", name)
+		}
+	}
+
+	// streamable-http / sse 带请求头的合法 MCP 可加载，并保留 headers 供工作机透传。
+	ok, err := ParseAgentsConfig([]byte("mcps:\n  remote:\n    transport: streamable-http\n    url: https://mcp.example/mcp\n    headers:\n      Authorization: Bearer secret\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.SyntaxError != "" {
-		t.Fatalf("unexpected syntax error: %s", report.SyntaxError)
-	}
-	if _, ok := report.ValidAgents.Roles["impl"]; !ok {
-		t.Fatalf("expected valid role impl to remain usable, diagnostics=%+v", report.Diagnostics)
-	}
-	if _, broken := report.BrokenRoles["broken"]; !broken {
-		t.Fatalf("expected role broken to be isolated in BrokenRoles")
-	}
-	if _, err := LoadAgents(home); err == nil {
-		t.Fatal("strict LoadAgents must fail when diagnostics exist")
-	}
-	// Duplicate key must be rejected as syntax error.
-	dup := "harnesses:\n  a: {runtime: dsh}\n  a: {runtime: codex}\n"
-	if err := os.WriteFile(filepath.Join(home, "agents.yaml"), []byte(dup), 0600); err != nil {
+	merged, err := ValidateAgentsConfig(ok)
+	if err != nil {
 		t.Fatal(err)
 	}
-	dupReport, err := LoadAgentsReport(home)
-	if err != nil || dupReport.SyntaxError == "" {
-		t.Fatalf("expected duplicate key syntax error, got report=%+v err=%v", dupReport, err)
-	}
-	// Effective hash ignores label and comments, tracks instructions and timeout_sec.
-	a1 := Agents{Roles: map[string]Role{"r": {Label: "A", Instructions: "x", TimeoutSec: 60}}}
-	a2 := Agents{Roles: map[string]Role{"r": {Label: "B", Instructions: "x", TimeoutSec: 60}}}
-	a3 := Agents{Roles: map[string]Role{"r": {Label: "A", Instructions: "y", TimeoutSec: 60}}}
-	a4 := Agents{Roles: map[string]Role{"r": {Label: "A", Instructions: "x", TimeoutSec: 120}}}
-	if ComputeAgentsEffectiveHash(a1) != ComputeAgentsEffectiveHash(a2) {
-		t.Fatal("label change should not alter effective hash")
-	}
-	if ComputeAgentsEffectiveHash(a1) == ComputeAgentsEffectiveHash(a3) {
-		t.Fatal("instructions change must alter effective hash")
-	}
-	if ComputeAgentsEffectiveHash(a1) == ComputeAgentsEffectiveHash(a4) {
-		t.Fatal("timeout_sec change must alter effective hash")
+	if got := merged.MCPs["remote"]; got.Headers["Authorization"] != "Bearer secret" || got.Name != "remote" {
+		t.Fatalf("unexpected mcp spec: %+v", got)
 	}
 }
 
@@ -173,11 +200,11 @@ func TestDefaultAgentTemplatesAndCanonicalHarnessName(t *testing.T) {
 	if !ok || !reflect.DeepEqual(agy.Cmd, []string{"agy", "acp", "--sandbox"}) || agy.Driver != "acp" || agy.Surface != "cli" || agy.Runtime != "agy" {
 		t.Fatalf("unexpected agy-cli template: %+v", agy)
 	}
-	if _, ok := templates["antigravity-cli"]; !ok {
-		t.Fatal("expected antigravity-cli alias in DefaultAgentTemplates")
+	if _, ok := templates["antigravity-cli"]; ok {
+		t.Fatal("antigravity-cli alias must be removed from DefaultAgentTemplates")
 	}
-	if _, ok := templates["z-cli"]; !ok {
-		t.Fatal("expected z-cli alias in DefaultAgentTemplates")
+	if _, ok := templates["z-cli"]; ok {
+		t.Fatal("z-cli alias must be removed from DefaultAgentTemplates")
 	}
 	codex, ok := templates["codex-cli"]
 	if !ok || codex.Driver != "codex" || codex.Surface != "cli" || codex.Runtime != "codex" {
@@ -193,11 +220,9 @@ func TestDefaultAgentTemplatesAndCanonicalHarnessName(t *testing.T) {
 	}
 
 	for in, want := range map[string]string{
-		"antigravity-cli": "agy-cli",
-		"agy":             "agy-cli",
-		"z-cli":           "zcode-cli",
-		"codex":           "codex-cli",
-		"codebuddy":       "codebuddy",
+		"agy":       "agy-cli",
+		"codex":     "codex-cli",
+		"codebuddy": "codebuddy",
 	} {
 		if got := CanonicalHarnessName(in); got != want {
 			t.Fatalf("CanonicalHarnessName(%q) = %q, want %q", in, got, want)
@@ -207,30 +232,25 @@ func TestDefaultAgentTemplatesAndCanonicalHarnessName(t *testing.T) {
 
 func TestNormalizeArchetypeAndIsolation(t *testing.T) {
 	cases := map[string]string{
-		"design":         "plan",
-		"plan":           "plan",
-		"ui_interactive": "interactive",
-		"interactive":    "interactive",
-		"implement":      "execute",
-		"execute":        "execute",
-		"review":         "review",
-		"walkthrough":    "walkthrough",
+		" Plan ":      "plan",
+		"plan":        "plan",
+		"interactive": "interactive",
+		"execute":     "execute",
+		"review":      "review",
+		"walkthrough": "walkthrough",
 	}
 	for in, want := range cases {
 		if got := NormalizeArchetype(in); got != want {
 			t.Fatalf("NormalizeArchetype(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := NormalizeIsolation("clean"); got != "zero_spoiler" {
-		t.Fatalf("NormalizeIsolation(clean) = %q, want zero_spoiler", got)
-	}
-	if got := NormalizeIsolation("independent_ro"); got != "independent_ro" {
-		t.Fatalf("NormalizeIsolation(independent_ro) = %q, want independent_ro", got)
+	if got := NormalizeIsolation(" Independent_Ro "); got != "independent_ro" {
+		t.Fatalf("NormalizeIsolation must trim and lowercase, got %q", got)
 	}
 }
 
-func TestDefaultAgentsV2AndLoadAgentsV2(t *testing.T) {
-	def := DefaultAgentsV2()
+func TestDefaultAgentsConfigAndLoadAgentsConfig(t *testing.T) {
+	def := DefaultAgentsConfig()
 	for _, fam := range []string{"gpt", "gemini", "glm", "deepseek"} {
 		if _, ok := def.ModelRouting[fam]; !ok {
 			t.Fatalf("missing default model_routing family %q", fam)
@@ -249,21 +269,28 @@ func TestDefaultAgentsV2AndLoadAgentsV2(t *testing.T) {
 			t.Fatalf("missing default role %q", role)
 		}
 	}
+	// reviewer 必须保持只读独立：绝不破坏 candidate_tree_hash 防漂移校验。
 	if def.Roles["reviewer"].Isolation != "independent_ro" || !def.Roles["reviewer"].ReadOnly {
 		t.Fatalf("unexpected reviewer role: %+v", def.Roles["reviewer"])
 	}
 	if def.Roles["walkthrough_verifier"].Isolation != "zero_spoiler" || def.Roles["walkthrough_verifier"].Surface != "desktop" {
 		t.Fatalf("unexpected walkthrough_verifier role: %+v", def.Roles["walkthrough_verifier"])
 	}
+	// 内置角色不再默认引用任何全局 Skill，避免本地未建同步包时出现幽灵引用。
+	for id, role := range def.Roles {
+		if role.InjectSkills != nil {
+			t.Fatalf("builtin role %s must not inject skills by default: %+v", id, role.InjectSkills)
+		}
+	}
 
 	// Missing or empty file returns defaults with exists=false.
 	missingHome := t.TempDir()
-	got, exists, err := LoadAgentsV2(missingHome)
+	got, exists, err := LoadAgentsConfig(missingHome)
 	if err != nil || exists || len(got.Roles) != len(def.Roles) {
 		t.Fatalf("missing file: exists=%v err=%v", exists, err)
 	}
 	_ = os.WriteFile(filepath.Join(missingHome, "agents.yaml"), []byte("   \n"), 0600)
-	got, exists, err = LoadAgentsV2(missingHome)
+	got, exists, err = LoadAgentsConfig(missingHome)
 	if err != nil || exists || len(got.Presets) != len(def.Presets) {
 		t.Fatalf("empty file: exists=%v err=%v", exists, err)
 	}
@@ -273,26 +300,27 @@ func TestDefaultAgentsV2AndLoadAgentsV2(t *testing.T) {
 	mergeYAML := `
 model_routing:
   glm:
-    cli: z-cli
+    cli: zcode-cli
 presets:
   custom-mix:
     label: "自定义混编"
     slots:
-      design: { model_family: gpt, reasoning: high }
-      implement: { model_family: glm, reasoning: high }
-heavy_mcps:
+      plan: { model_family: gpt, reasoning: high }
+      execute: { model_family: glm, reasoning: high }
+mcps:
   db-inspector:
     transport: stdio
     cmd: ["mcp-db-inspector"]
 roles:
   implementer:
     timeout_sec: 1800
-    enable_heavy_mcps: ["db-inspector"]
+    enable_mcps: ["db-inspector"]
+    preferred_host: linux-main
 `
 	if err := os.WriteFile(filepath.Join(mergeHome, "agents.yaml"), []byte(mergeYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
-	merged, exists, err := LoadAgentsV2(mergeHome)
+	merged, exists, err := LoadAgentsConfig(mergeHome)
 	if err != nil || !exists {
 		t.Fatalf("merge load failed: exists=%v err=%v", exists, err)
 	}
@@ -306,21 +334,40 @@ roles:
 	if custom.Slots["plan"].ModelFamily != "gpt" || custom.Slots["execute"].ModelFamily != "glm" {
 		t.Fatalf("expected archetype aliases normalized in preset slots: %+v", custom.Slots)
 	}
-	if merged.Roles["implementer"].TimeoutSec != 1800 || merged.Roles["implementer"].Archetype != "execute" {
-		t.Fatalf("expected implementer partial merge: %+v", merged.Roles["implementer"])
+	impl := merged.Roles["implementer"]
+	if impl.TimeoutSec != 1800 || impl.Archetype != "execute" || impl.PreferredHost != "linux-main" || len(impl.EnableMCPs) != 1 {
+		t.Fatalf("expected implementer partial merge: %+v", impl)
 	}
-
-	// Legacy executors file gives clear error.
-	legacyHome := t.TempDir()
-	_ = os.WriteFile(filepath.Join(legacyHome, "agents.yaml"), []byte("executors:\n  w1:\n    host: h1\n"), 0600)
-	if _, _, err := LoadAgentsV2(legacyHome); err == nil || !strings.Contains(err.Error(), "旧版") {
-		t.Fatalf("expected migration guidance error for legacy executors, got %v", err)
+	// designer 的受限写入白名单在局部覆盖（未写 archetype）时随内置默认继承；
+	// 完整配置（含 archetype）清空 allowed_write_paths 后不再被内置默认值悄悄回填；显式改成只读后白名单自动失效。
+	if d := merged.Roles["designer"]; d.ReadOnly || len(d.AllowedWritePaths) != 3 {
+		t.Fatalf("designer must stay writable within docs/openspec/tmp by default: %+v", d)
 	}
-
-	// zero_spoiler forbids inject_skills or enable_heavy_mcps.
+	partial, err := ValidateAgentsConfig(AgentsConfig{Roles: map[string]RoleConfig{"designer": {TimeoutSec: 2400}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := partial.Roles["designer"]; d.ReadOnly || d.TimeoutSec != 2400 || len(d.AllowedWritePaths) != 3 {
+		t.Fatalf("partial designer override must inherit default write whitelist: %+v", d)
+	}
+	cleared, err := ValidateAgentsConfig(AgentsConfig{Roles: map[string]RoleConfig{"designer": {Archetype: "plan", ReadOnly: false}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := cleared.Roles["designer"]; d.ReadOnly || len(d.AllowedWritePaths) != 0 {
+		t.Fatalf("full designer config clearing allowed_write_paths must stay empty: %+v", d)
+	}
+	ro, err := ValidateAgentsConfig(AgentsConfig{Roles: map[string]RoleConfig{"designer": {ReadOnly: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := ro.Roles["designer"]; !d.ReadOnly || len(d.AllowedWritePaths) != 0 {
+		t.Fatalf("read-only designer must drop write whitelist: %+v", d)
+	}
+	// zero_spoiler forbids inject_skills or enable_mcps.
 	badHome := t.TempDir()
-	_ = os.WriteFile(filepath.Join(badHome, "agents.yaml"), []byte("roles:\n  bad_walk:\n    archetype: walkthrough\n    isolation: clean\n    inject_skills: [clear-expression]\n"), 0600)
-	if _, _, err := LoadAgentsV2(badHome); err == nil {
+	_ = os.WriteFile(filepath.Join(badHome, "agents.yaml"), []byte("roles:\n  bad_walk:\n    archetype: walkthrough\n    isolation: zero_spoiler\n    inject_skills: [clear-expression]\n"), 0600)
+	if _, _, err := LoadAgentsConfig(badHome); err == nil {
 		t.Fatal("expected zero_spoiler role with inject_skills to fail validation")
 	}
 }
@@ -330,6 +377,9 @@ func TestDefaultWorkflowTemplatesAndExamples(t *testing.T) {
 	for _, id := range []string{"l1-quick", "l2-standard", "l3-full"} {
 		if _, ok := tpls[id]; !ok {
 			t.Fatalf("missing workflow template %q", id)
+		}
+		if err := ValidateWorkflowTemplate(id, tpls[id]); err != nil {
+			t.Fatalf("builtin template %s invalid: %v", id, err)
 		}
 	}
 	if len(tpls["l2-standard"].Stages) != 5 || len(tpls["l3-full"].Stages) != 8 {
@@ -349,6 +399,21 @@ func TestDefaultWorkflowTemplatesAndExamples(t *testing.T) {
 	}
 	if len(wfDoc.Workflows) != 3 {
 		t.Fatalf("expected 3 workflows in workflows.example.yaml, got %d", len(wfDoc.Workflows))
+	}
+	for name, tpl := range wfDoc.Workflows {
+		if err := ValidateWorkflowTemplate(name, tpl); err != nil {
+			t.Fatalf("example workflow %s invalid: %v", name, err)
+		}
+	}
+	// 已移除的旧版阶段字段（decision / freeze / mode）被严格解析拒绝。
+	if _, err := ParseYAMLDocument([]byte("workflows:\n  x:\n    mode: automatic\n    stages:\n      - {id: s1, role: analyst, decision: auto}\n"), "workflows.yaml", &wfDoc); err == nil {
+		t.Fatal("expected strict parser to reject removed workflow fields")
+	}
+	if err := ValidateWorkflowTemplate("bad", WorkflowTemplate{Stages: []WorkflowStageTemplate{{ID: "a"}, {ID: "a"}}}); err == nil {
+		t.Fatal("expected duplicate stage id to fail validation")
+	}
+	if err := ValidateWorkflowTemplate("bad", WorkflowTemplate{Stages: []WorkflowStageTemplate{{ID: "a", TimeoutSec: -1}}}); err == nil {
+		t.Fatal("expected negative stage timeout to fail validation")
 	}
 }
 
@@ -401,8 +466,8 @@ overrides:
 
 func TestFamilyCarrierValidationAndSlotModel(t *testing.T) {
 	// 载体只按模型族配置：别名归一，未改的一端沿用内置值，新家族至少要有 cli 或 desktop 之一。
-	merged, err := ValidateAgentsV2(AgentsV2{ModelRouting: map[string]ModelCarrier{
-		"glm":   {CLI: "z-cli"},
+	merged, err := ValidateAgentsConfig(AgentsConfig{ModelRouting: map[string]ModelCarrier{
+		"glm":   {CLI: "zcode-cli"},
 		"qwen":  {CLI: "codebuddy"},
 		"other": {Desktop: "other-desktop"},
 	}})
@@ -425,14 +490,14 @@ func TestFamilyCarrierValidationAndSlotModel(t *testing.T) {
 		"invalid family":    {"bad family!": {CLI: "dsh"}},
 		"unknown family id": {"qwen/x": {CLI: "codebuddy"}},
 	} {
-		if _, err := ValidateAgentsV2(AgentsV2{ModelRouting: routing}); err == nil {
+		if _, err := ValidateAgentsConfig(AgentsConfig{ModelRouting: routing}); err == nil {
 			t.Fatalf("%s: expected validation error", name)
 		}
 	}
 	// 岗位槽位写明具体模型（可为带账号前缀的任意合法 ID）并可用 harness 覆盖家族路由。
-	presets, err := ValidateAgentsV2(AgentsV2{Presets: map[string]LineupPreset{
+	presets, err := ValidateAgentsConfig(AgentsConfig{Presets: map[string]LineupPreset{
 		"custom": {Label: "自定义", Slots: map[string]SlotTarget{
-			"execute": {ModelFamily: "glm", Model: "account%3Abigmodel/GLM-5.4", Harness: "z-cli", Reasoning: "max"},
+			"execute": {ModelFamily: "glm", Model: "account%3Abigmodel/GLM-5.4", Harness: "zcode-cli", Reasoning: "max"},
 			"review":  {ModelFamily: "deepseek", Model: "deepseek-v4.1-flash", Reasoning: "max"},
 		}},
 	}})
@@ -447,7 +512,7 @@ func TestFamilyCarrierValidationAndSlotModel(t *testing.T) {
 		t.Fatalf("unexpected review slot: %+v", slots["review"])
 	}
 	// 内置预设的每个槽位都写明族内具体模型。
-	for _, preset := range []LineupPreset{DefaultAgentsV2().Presets["balanced-mix"], DefaultAgentsV2().Presets["gpt-prime"], DefaultAgentsV2().Presets["gemini-all"]} {
+	for _, preset := range []LineupPreset{DefaultAgentsConfig().Presets["balanced-mix"], DefaultAgentsConfig().Presets["gpt-prime"], DefaultAgentsConfig().Presets["gemini-all"]} {
 		targets := []SlotTarget{}
 		if preset.Default != nil {
 			targets = append(targets, *preset.Default)
@@ -467,7 +532,7 @@ func TestFamilyCarrierValidationAndSlotModel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "agents.yaml"), []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := LoadAgentsV2(home); err == nil || !strings.Contains(err.Error(), "models") {
+	if _, _, err := LoadAgentsConfig(home); err == nil || !strings.Contains(err.Error(), "models") {
 		t.Fatalf("expected strict parser to reject model_routing.<family>.models, got %v", err)
 	}
 

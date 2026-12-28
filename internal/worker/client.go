@@ -390,21 +390,9 @@ func (w *Worker) HandleCommand(ctx context.Context, kind string, raw json.RawMes
 			return nil, e
 		}
 		return w.Extend(ctx, q)
-	case "entry.probe":
-		var q protocol.EntryProbeRequest
-		if e := json.Unmarshal(raw, &q); e != nil {
-			return nil, e
-		}
-		return w.ProbeEntry(ctx, q)
 	case "capabilities.probe":
 		harnesses := w.ProbeAllHarnesses(ctx)
 		return map[string]any{"harnesses": harnesses}, nil
-	case "entries.reload":
-		entries, agents, e := w.ReloadEntries()
-		if e != nil {
-			return nil, e
-		}
-		return map[string]any{"ok": true, "entries": entries, "agents": agents}, nil
 	case "mcp.set_readonly":
 		var q struct {
 			ProjectID string `json:"project_id"`

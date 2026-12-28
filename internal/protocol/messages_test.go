@@ -98,12 +98,12 @@ func TestCapabilitiesAndLoadoutRoundTrip(t *testing.T) {
 		Surface: "cli",
 		Model:   "glm-5",
 		Loadout: &Loadout{
-			Persona:         "reviewer",
-			Instructions:    "只读核查",
-			InjectSkills:    []string{"clear-expression"},
-			EnableHeavyMCPs: []string{"db-inspector"},
-			BlockNative:     []string{"memory"},
-			Isolation:       "independent_ro",
+			Persona:      "reviewer",
+			Instructions: "只读核查",
+			InjectSkills: []string{"clear-expression"},
+			EnableMCPs:   []string{"db-inspector"},
+			BlockNative:  []string{"memory"},
+			Isolation:    "independent_ro",
 		},
 	}
 	eb, err := json.Marshal(exec)
@@ -131,5 +131,22 @@ func TestCapabilitiesAndLoadoutRoundTrip(t *testing.T) {
 	var gotEv TaskEvent
 	if err := json.Unmarshal(evb, &gotEv); err != nil || gotEv.ContentFingerprint != "sha256:abc" {
 		t.Fatalf("unexpected task event roundtrip: %+v err=%v", gotEv, err)
+	}
+}
+
+func TestVerdictCaseInsensitive(t *testing.T) {
+	for raw, want := range map[string]string{
+		"PASS":             "pass",
+		" Fail ":           "fail",
+		"CHANGES_REQUIRED": "changes_required",
+		"NEEDS_INPUT":      "needs_input",
+		"BLOCKED":          "blocked",
+		"Inconclusive":     "inconclusive",
+		"unknown":          "",
+	} {
+		ev := TaskEvent{StructuredResult: map[string]any{"verdict": raw}}
+		if got := ev.Verdict(); got != want {
+			t.Fatalf("Verdict(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }

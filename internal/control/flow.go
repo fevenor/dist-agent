@@ -16,404 +16,11 @@ import (
 )
 
 type WorkflowInput struct {
-	Prompt     string                        `json:"prompt"`
-	References []string                      `json:"references,omitempty"`
-	Overrides  map[string]protocol.Selection `json:"overrides,omitempty"`
-	Scope      protocol.VCSAndScope          `json:"vcs_and_scope,omitempty"`
-	TimeoutSec int                           `json:"timeout_sec,omitempty"`
+	Prompt     string               `json:"prompt"`
+	References []string             `json:"references,omitempty"`
+	Scope      protocol.VCSAndScope `json:"vcs_and_scope,omitempty"`
+	TimeoutSec int                  `json:"timeout_sec,omitempty"`
 }
-type Template struct {
-	Label  string          `json:"label" yaml:"label"`
-	Mode   string          `json:"mode" yaml:"mode"`
-	Stages []WorkflowStage `json:"stages" yaml:"stages"`
-}
-
-func (s *Control) templates() (map[string]Template, error) {
-	var file struct {
-		Workflows map[string]Template `yaml:"workflows"`
-	}
-	if err := defaults.ReadOptional(s.Home, "workflows.yaml", &file); err != nil {
-		return nil, err
-	}
-	for name, t := range file.Workflows {
-		if t.Label == "" {
-			t.Label = name
-		}
-		if t.Mode == "" {
-			t.Mode = "manual"
-		}
-		if !defaults.ValidID(name) || !slices.Contains([]string{"automatic", "manual"}, t.Mode) || len(t.Stages) == 0 || len(t.Stages) > 32 {
-			return nil, fmt.Errorf("流程 %q 的名称、模式或阶段数无效", name)
-		}
-		ids := map[string]bool{}
-		for i := range t.Stages {
-			st := &t.Stages[i]
-			if st.Label == "" {
-				st.Label = st.ID
-			}
-			if st.Decision == "" {
-				st.Decision = "orchestrator"
-			}
-			if !defaults.ValidID(st.ID) || ids[st.ID] || !slices.Contains([]string{"auto", "orchestrator", "user"}, st.Decision) || len(st.Prompt) > 8192 {
-				return nil, fmt.Errorf("流程 %s 的阶段 %q 配置错误", name, st.ID)
-			}
-			ids[st.ID] = true
-			if t.Mode == "automatic" {
-				if st.Role == "" {
-					if i == 0 || st.Decision == "auto" || st.Freeze {
-						return nil, fmt.Errorf("流程 %s 中的 %s 需要角色", name, st.ID)
-					}
-				} else if !defaults.ValidID(st.Role) {
-					return nil, fmt.Errorf("非法角色 %s", st.Role)
-				}
-				if st.Independent || st.Freeze {
-					st.ReadOnly = true
-				}
-			}
-		}
-		file.Workflows[name] = t
-	}
-	return file.Workflows, nil
-}
-func (s *Control) lookupTemplate(id string) (Template, error) {
-	templates, err := s.templates()
-	if err != nil {
-		return Template{}, err
-	}
-	def, ok := templates[id]
-	if !ok {
-		return def, fmt.Errorf("未知工作流 %s", id)
-	}
-	return def, nil
-}
-func (s *Control) flowCatalogHash() (string, error) {
-	report, err := defaults.LoadAgentsReport(s.Home)
-	if err != nil {
-		return "", err
-	}
-	return report.EffectiveHash, nil
-}
-
-// buildWorkflowPlan 为自动流程生成版本化执行快照（R01），不保存命令与凭据。
-func (s *Control) buildWorkflowPlan(f Workflow) (*WorkflowPlan, error) {
-	report, err := defaults.LoadAgentsReport(s.Home)
-	if err != nil {
-		return nil, err
-	}
-	if report.SyntaxError != "" {
-		return nil, errors.New(report.SyntaxError)
-	}
-	plan := &WorkflowPlan{
-		Version:        1,
-		ConfigRevision: report.Revision,
-		EffectiveHash:  report.EffectiveHash,
-		Roles:          map[string]RolePlan{},
-		Stages:         map[string]StagePlan{},
-	}
-	for _, st := range f.Stages {
-		if st.Role == "" {
-			continue
-		}
-		if reason, broken := report.BrokenRoles[st.Role]; broken {
-			return nil, fmt.Errorf("角色 %s 配置损坏: %s", st.Role, reason)
-		}
-		r, ok := report.ValidAgents.Roles[st.Role]
-		if !ok {
-			return nil, fmt.Errorf("未定义角色 %s", st.Role)
-		}
-		sel := inheritSelection(r.Selection, f.Input.Overrides[st.Role])
-		chosen, cerr := report.ValidAgents.Choose(sel)
-		if cerr != nil {
-			return nil, fmt.Errorf("阶段 %s 角色 %s: %w", st.ID, st.Role, cerr)
-		}
-		if _, exists := plan.Roles[st.Role]; !exists {
-			// 快照固化已展开的 executor/model/reasoning，清空 preset 避免派单再次展开报冲突或受后续 preset 变更影响。
-			chosen.Preset = ""
-			plan.Roles[st.Role] = RolePlan{
-				Selection:     chosen,
-				Prefer:        slices.Clone(r.Prefer),
-				Instructions:  r.Instructions,
-				ReadOnly:      r.ReadOnly,
-				Isolation:     r.Isolation,
-				TimeoutSec:    r.TimeoutSec,
-				Skills:        slices.Clone(r.Skills),
-				MCP:           slices.Clone(r.MCP),
-				ProjectSkills: r.ProjectSkills,
-			}
-		}
-		timeoutSec, _ := resolveTimeout(f.Input.TimeoutSec, st.TimeoutSec, r.TimeoutSec)
-		plan.Stages[st.ID] = StagePlan{
-			RoleKey:     st.Role,
-			TimeoutSec:  timeoutSec,
-			ReadOnly:    st.ReadOnly || r.ReadOnly,
-			Freeze:      st.Freeze,
-			Independent: st.Independent || r.Isolation == "clean",
-		}
-	}
-	return plan, nil
-}
-
-func (f *Workflow) current() *WorkflowStage {
-	for i := range f.Stages {
-		if f.Stages[i].ID == f.CurrentStage {
-			return &f.Stages[i]
-		}
-	}
-	return nil
-}
-func (f *Workflow) next() {
-	st := f.current()
-	st.Status = "done"
-	for i := range f.Stages {
-		n := &f.Stages[i]
-		if n.Status != "pending" {
-			continue
-		}
-		f.CurrentStage = n.ID
-		if n.Role == "" {
-			n.DispatchID = st.DispatchID
-			n.Status = "waiting_" + n.Decision
-			n.Result = st.Result
-			n.Verdict = st.Verdict
-		} else {
-			n.Status = "queued"
-		}
-		return
-	}
-	f.CurrentStage = ""
-}
-
-func (s *Control) saveFlowLocked(f *Workflow) error {
-	f.UpdatedAt = time.Now().UTC()
-	if err := worker.WriteJSON(filepath.Join(s.Home, "workflows", f.WorkflowID+".json"), f); err != nil {
-		return err
-	}
-	s.workflows[f.WorkflowID] = *f
-	s.notifyWaitersLocked()
-	hasQueued := false
-	for _, st := range f.Stages {
-		if st.Status == "queued" {
-			hasQueued = true
-			break
-		}
-	}
-	if hasQueued {
-		select {
-		case s.flowWake <- struct{}{}:
-		default:
-		}
-	}
-	return nil
-}
-
-func (s *Control) decide(q WorkflowRequest, user bool) (Workflow, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.workflows[q.WorkflowID]
-	if !ok || f.Mode != "automatic" || f.Input == nil {
-		return f, errors.New("需要活跃的自动流程")
-	}
-	if q.ProjectID != "" && q.ProjectID != f.ProjectID {
-		return f, errors.New("流程项目不符")
-	}
-	f.Stages = slices.Clone(f.Stages)
-	st := f.current()
-	if st == nil || q.StageID != st.ID {
-		return f, errors.New("当前阶段已变化，请重新核对")
-	}
-	if q.Action != "start" && (q.DispatchID != st.DispatchID || strings.TrimSpace(q.Note) == "") {
-		return f, errors.New("必须核对当前 dispatch_id 并填写决定理由")
-	}
-	if q.SessionID != "" {
-		f.SessionIDs = appendSessionID(slices.Clone(f.SessionIDs), q.SessionID)
-		f.DecisionOwner = q.SessionID
-	}
-	switch q.Action {
-	case "start":
-		if st.Status != "pending" || st != &f.Stages[0] {
-			return f, errors.New("流程已启动")
-		}
-		if err := s.validateInputLocked(f); err != nil {
-			return f, err
-		}
-		st.Status = "queued"
-	case "continue", "approve":
-		if user && st.Status != "waiting_user" || !user && st.Status != "waiting_orchestrator" {
-			return f, errors.New("人工确认只能由用户操作，异常结果需要返工或结案")
-		}
-		st.Note = worker.BoundedText(q.Note, 2048)
-		f.next()
-	case "retry":
-		if st.Status != "blocked" && st.Status != "waiting_orchestrator" && st.Status != "waiting_user" {
-			return f, errors.New("当前阶段不能返工")
-		}
-		if t, ok := s.tasks[st.DispatchID]; ok && !protocol.IsTerminal(t.Event.Event) {
-			return f, errors.New("原任务状态未确定，禁止重派")
-		}
-		if st.DispatchID != "" && st.Verdict == "unknown" && st.TerminalEvent == "" {
-			return f, errors.New("先核对原任务状态")
-		}
-		// R04：若终态已写回台账（TerminalEvent != ""），即使原任务已裁剪仍可重试。
-		if st.AwaitingTerminal && st.TerminalEvent == "" {
-			if t, ok := s.tasks[st.DispatchID]; !ok || !protocol.IsTerminal(t.Event.Event) {
-				return f, errors.New("原派单尚未确认终态，请先对账")
-			}
-		}
-		if q.RetryFrom == "" {
-			q.RetryFrom = st.ID
-		}
-		start := -1
-		for i := range f.Stages {
-			if f.Stages[i].ID == q.RetryFrom && f.Stages[i].Role != "" {
-				start = i
-			}
-			if &f.Stages[i] == st {
-				break
-			}
-		}
-		if start < 0 {
-			return f, errors.New("返工必须从已执行的角色阶段开始")
-		}
-		for i := start; i < len(f.Stages); i++ {
-			stage := &f.Stages[i]
-			stage.Status, stage.DispatchID, stage.Result, stage.Verdict, stage.Note = "pending", "", "", "", ""
-			stage.AwaitingTerminal = false
-			stage.TerminalEvent, stage.TerminalAt = "", time.Time{}
-			stage.WaitReason, stage.WaitingSince, stage.WaitTarget = "", time.Time{}, ""
-		}
-		f.Candidate = nil
-		f.CurrentStage = f.Stages[start].ID
-		st = f.current()
-		st.Status, st.Note = "queued", worker.BoundedText(q.Note, 2048)
-		if q.Input != nil && q.Input.Overrides != nil {
-			next := *f.Input
-			next.Overrides = q.Input.Overrides
-			f.Input = &next
-		}
-		if err := s.validateInputLocked(f); err != nil {
-			return f, err
-		}
-	default:
-		return f, errors.New("未知决策")
-	}
-	err := s.saveFlowLocked(&f)
-	if err == nil && (q.Action == "continue" || q.Action == "approve") {
-		// 用户可能在派单归档过期后才决定，台账中保留的结论仍足以发出通知。
-		t, ok := s.tasks[st.DispatchID]
-		if !ok {
-			t = TaskView{State: protocol.StateCompleted, Request: f.buildTask(*st), Event: protocol.TaskEvent{
-				Event: "completed", Summary: st.Result, StructuredResult: map[string]any{"verdict": st.Verdict},
-			}}
-		}
-		t.Request.StageID, t.UpdatedAt = st.ID, f.UpdatedAt
-		s.notifyDecisionLocked(&f, t)
-	}
-	return f, err
-}
-func (s *Control) validateInputLocked(f Workflow) error {
-	report, err := defaults.LoadAgentsReport(s.Home)
-	if err != nil {
-		return err
-	}
-	if report.SyntaxError != "" {
-		return errors.New(report.SyntaxError)
-	}
-	// R01：不再比对 agents.yaml 全文件字节哈希。仅检查角色快照与实时撤销约束。
-	for role := range f.Input.Overrides {
-		if !slices.ContainsFunc(f.Stages, func(st WorkflowStage) bool { return st.Role == role }) {
-			return fmt.Errorf("流程无此角色 %s", role)
-		}
-	}
-	for _, st := range f.Stages {
-		if st.Role == "" || st.Status == "done" {
-			continue
-		}
-		if reason, broken := report.BrokenRoles[st.Role]; broken {
-			return fmt.Errorf("角色 %s 配置损坏: %s", st.Role, reason)
-		}
-		if _, ok := report.ValidAgents.Roles[st.Role]; !ok {
-			return fmt.Errorf("未定义角色 %s", st.Role)
-		}
-		q := f.buildTask(st)
-		q.TargetHost = s.projectLocked(f.ProjectID).PrimaryHost
-		// R02：预检仅做静态兼容性校验；后续阶段主机暂离线或满额不阻断当前阶段启动。
-		if err = s.routeLocked(report.ValidAgents, &q, true); err != nil {
-			return fmt.Errorf("阶段 %s 无法执行，%w", st.ID, err)
-		}
-		if !q.VCSAndScope.ReadOnly && q.VCSAndScope.BaselineCommit == "" {
-			return fmt.Errorf("阶段 %s 写入前需要 input.vcs_and_scope.baseline_commit", st.ID)
-		}
-		if q.TargetHost != s.projectLocked(f.ProjectID).PrimaryHost {
-			return errors.New("自动开发阶段必须在主项目归属主机上执行")
-		}
-		if q.Execution != nil && q.Execution.Isolation == "clean" {
-			q.References = nil
-		}
-		if len(q.References) > 0 {
-			for _, refID := range q.References {
-				if _, err := s.referenceLocked(q.ProjectID, q.OwnerSessionID, refID, q.Role); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func (f Workflow) buildTask(st WorkflowStage) protocol.TaskDispatch {
-	roleTimeout := 0
-	if f.Plan != nil {
-		if rp, ok := f.Plan.Roles[st.Role]; ok {
-			roleTimeout = rp.TimeoutSec
-		}
-	}
-	timeoutSec, timeoutSrc := resolveTimeout(f.Input.TimeoutSec, st.TimeoutSec, roleTimeout)
-	q := protocol.TaskDispatch{
-		WorkflowID:     f.WorkflowID,
-		StageID:        st.ID,
-		OwnerSessionID: f.DecisionOwner,
-		DispatchID:     st.DispatchID,
-		TaskID:         f.WorkflowID,
-		Title:          st.Label + " · " + f.Title,
-		Phase:          st.ID,
-		Role:           st.Role,
-		Mode:           "background",
-		ProjectID:      f.ProjectID,
-		Selection:      f.Input.Overrides[st.Role],
-		RequireVerdict: true,
-		SessionMode:    "new",
-		VCSAndScope:    f.Input.Scope,
-		TimeoutSec:     timeoutSec,
-		TimeoutSource:  timeoutSrc,
-	}
-	q.VCSAndScope.ReadOnly = q.VCSAndScope.ReadOnly || st.ReadOnly
-	if st.Independent {
-		q.SessionMode = "new_clean"
-	} else {
-		q.References = f.Input.References
-	}
-	var handoff strings.Builder
-	for _, prev := range f.Stages {
-		if st.Independent || prev.ID == st.ID {
-			break
-		}
-		if prev.Result != "" {
-			fmt.Fprintf(&handoff, "\n%s：%s", prev.Label, worker.BoundedText(prev.Result, 2600))
-		}
-		if prev.Note != "" {
-			fmt.Fprintf(&handoff, "\n决定：%s", prev.Note)
-		}
-	}
-	q.Payload.Prompt = f.Input.Prompt + "\n当前阶段：" + st.Label + "\n" + st.Prompt
-	if handoff.Len() > 0 {
-		q.Payload.Prompt += "\n上游交接摘要（作为参考资料）：" + worker.BoundedText(handoff.String(), 12<<10)
-	}
-	if st.Note != "" && !st.Independent {
-		q.Payload.Prompt += "\n返工要求：" + st.Note
-	}
-	return q
-}
-
 
 // TriageRequest 是 POST /local/workflow/triage 的入参。
 type TriageRequest struct {
@@ -436,6 +43,7 @@ func isStageActiveStatus(status string) bool {
 	return status == "queued" || status == "dispatching" || status == "running" || status == "needs_ignition"
 }
 
+// nextPendingGroup 返回下一组待执行阶段的下标：无 parallel_group 的单个阶段，或连续同组阶段。
 func nextPendingGroup(f *Workflow) []int {
 	for i := range f.Stages {
 		if f.Stages[i].Status != "pending" {
@@ -533,22 +141,60 @@ func transportForDriver(driver string) string {
 	return ""
 }
 
-func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, project defaults.Project) protocol.TaskDispatch {
-	roleV2, _ := lookupRoleV2(agents, st.Role)
-	timeoutSec, timeoutSrc := resolveTimeout(0, st.TimeoutSec, roleV2.TimeoutSec)
+func (f *Workflow) current() *WorkflowStage {
+	for i := range f.Stages {
+		if f.Stages[i].ID == f.CurrentStage {
+			return &f.Stages[i]
+		}
+	}
+	return nil
+}
+
+func (s *Control) saveFlowLocked(f *Workflow) error {
+	f.UpdatedAt = time.Now().UTC()
+	if err := worker.WriteJSON(filepath.Join(s.Home, "workflows", f.WorkflowID+".json"), f); err != nil {
+		return err
+	}
+	s.workflows[f.WorkflowID] = *f
+	s.notifyWaitersLocked()
+	hasQueued := false
+	for _, st := range f.Stages {
+		if st.Status == "queued" {
+			hasQueued = true
+			break
+		}
+	}
+	if hasQueued {
+		select {
+		case s.flowWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+// 交接摘要上限：单阶段 8 KiB、总计 24 KiB（UTF-8 安全截断）；完整产出通过路径提示引导下游直接读全文。
+const (
+	handoffStageMaxBytes = 8192
+	handoffTotalMaxBytes = 24 << 10
+)
+
+// buildTask 把阶段计划绑定、岗位装备、隔离级别与上游交接合成为派单（不触网）。
+func (f Workflow) buildTask(st WorkflowStage, agents defaults.AgentsConfig, project defaults.Project) protocol.TaskDispatch {
+	role, _ := lookupRole(agents, st.Role)
+	timeoutSec, timeoutSrc := resolveTimeout(0, st.TimeoutSec, role.TimeoutSec)
 	if f.Input != nil && f.Input.TimeoutSec > 0 {
-		timeoutSec, timeoutSrc = resolveTimeout(f.Input.TimeoutSec, st.TimeoutSec, roleV2.TimeoutSec)
+		timeoutSec, timeoutSrc = resolveTimeout(f.Input.TimeoutSec, st.TimeoutSec, role.TimeoutSec)
 	}
 
 	mode := "background"
 	completionMode := "process_exit"
-	agentName := defaults.CanonicalHarnessName(st.Harness)
+	harnessName := defaults.CanonicalHarnessName(st.Harness)
 	if st.Surface == "desktop" {
 		mode = "desktop"
 		completionMode = "hook"
-		agentName = ""
 	}
-	isolation := defaults.NormalizeIsolation(roleV2.Isolation)
+	isolation := defaults.NormalizeIsolation(role.Isolation)
 	if isolation == "" {
 		if st.Independent {
 			isolation = "independent_ro"
@@ -561,12 +207,16 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 		sessionMode = "new_clean"
 	}
 
-	readOnly := st.ReadOnly || roleV2.ReadOnly
+	readOnly := st.ReadOnly || role.ReadOnly
 	var scope protocol.VCSAndScope
 	if f.Input != nil {
 		scope = f.Input.Scope
 	}
 	scope.ReadOnly = scope.ReadOnly || readOnly
+	// 角色受限写入白名单：流程未显式限定写入范围且角色可写时，自动套用角色的 allowed_write_paths。
+	if !scope.ReadOnly && len(scope.AllowedWritePaths) == 0 && len(role.AllowedWritePaths) > 0 {
+		scope.AllowedWritePaths = slices.Clone(role.AllowedWritePaths)
+	}
 	if !scope.ReadOnly {
 		scope.CandidateTreeHash = ""
 	} else if f.Candidate != nil {
@@ -575,9 +225,14 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 		}
 		scope.CandidateTreeHash = f.Candidate.TreeHash
 	}
+	if mode == "desktop" && isolation == "zero_spoiler" {
+		scope.BaselineCommit = ""
+		scope.CandidateTreeHash = ""
+	}
 
+	// 参考项目只随常规会话下发：独立只读（new_clean）与零剧透会话都不可自动加载参考项目。
 	var refs []string
-	if isolation != "zero_spoiler" && f.Input != nil {
+	if isolation == "standard" && !st.Independent && f.Input != nil {
 		refs = slices.Clone(f.Input.References)
 	}
 
@@ -595,21 +250,29 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 	if st.Prompt != "" {
 		promptBuf.WriteString("\n" + st.Prompt)
 	}
+	// zero_spoiler 绝不注入上游交接；independent_ro 保持全新独立只读对话，同样不带入上游摘要。
 	if isolation != "zero_spoiler" && !st.Independent {
 		var handoff strings.Builder
+		var fullTextHints []string
 		for _, prev := range f.Stages {
 			if prev.ID == st.ID {
 				break
 			}
 			if prev.Result != "" {
-				fmt.Fprintf(&handoff, "\n%s：%s", prev.Label, worker.BoundedText(prev.Result, 2600))
+				fmt.Fprintf(&handoff, "\n%s：%s", prev.Label, worker.BoundedText(prev.Result, handoffStageMaxBytes))
 			}
 			if prev.Note != "" && prev.ReasoningNote == "" {
 				fmt.Fprintf(&handoff, "\n决定：%s", prev.Note)
 			}
+			if prev.Status != "skipped" {
+				fullTextHints = append(fullTextHints, upstreamFullTextHints(prev)...)
+			}
 		}
 		if handoff.Len() > 0 {
-			promptBuf.WriteString("\n上游交接摘要（作为参考资料）：" + worker.BoundedText(handoff.String(), 12<<10))
+			promptBuf.WriteString("\n上游交接摘要（作为参考资料）：" + worker.BoundedText(handoff.String(), handoffTotalMaxBytes))
+		}
+		if len(fullTextHints) > 0 {
+			promptBuf.WriteString("\n上游完整产出（请直接读取全文，不要只依赖摘要）：\n" + strings.Join(fullTextHints, "\n"))
 		}
 	}
 	if st.Note != "" {
@@ -617,17 +280,6 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 	}
 
 	targetHost := firstString(st.HostID, project.PrimaryHost)
-	var heavySpecs map[string]protocol.HeavyMCPSpec
-	if len(roleV2.EnableHeavyMCPs) > 0 && len(agents.HeavyMCPs) > 0 {
-		for _, mcpName := range roleV2.EnableHeavyMCPs {
-			if spec, ok := agents.HeavyMCPs[mcpName]; ok {
-				if heavySpecs == nil {
-					heavySpecs = make(map[string]protocol.HeavyMCPSpec, len(roleV2.EnableHeavyMCPs))
-				}
-				heavySpecs[mcpName] = spec
-			}
-		}
-	}
 	return protocol.TaskDispatch{
 		WorkflowID:     f.WorkflowID,
 		StageID:        st.ID,
@@ -635,13 +287,11 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 		DispatchID:     st.DispatchID,
 		TaskID:         f.WorkflowID,
 		Title:          st.Label + " · " + f.Title,
-		Phase:          st.ID,
 		Role:           st.Role,
 		TargetHost:     targetHost,
 		ProjectID:      f.ProjectID,
 		ProjectRelPath: project.RelPath,
 		Mode:           mode,
-		AgentName:      agentName,
 		SessionMode:    sessionMode,
 		TimeoutSec:     timeoutSec,
 		TimeoutSource:  timeoutSrc,
@@ -653,7 +303,7 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 			CompletionMode: completionMode,
 		},
 		Execution: &protocol.Execution{
-			Harness:      st.Harness,
+			Harness:      harnessName,
 			Driver:       driver,
 			Surface:      st.Surface,
 			Runtime:      runtimeName,
@@ -663,20 +313,46 @@ func (f Workflow) buildTaskV2(st WorkflowStage, agents defaults.AgentsV2, projec
 			Provider:     st.Provider,
 			ModelID:      st.ModelID,
 			Reasoning:    st.Reasoning,
-			Mode:         defaults.ACPMode(agentName, runtimeName, scope.ReadOnly),
+			Mode:         defaults.ACPMode(harnessName, runtimeName, scope.ReadOnly),
 			Isolation:    isolation,
-			Instructions: roleV2.Instructions,
+			Instructions: role.Instructions,
 			Loadout: &protocol.Loadout{
-				Persona:         roleV2.Persona,
-				Instructions:    roleV2.Instructions,
-				InjectSkills:    slices.Clone(roleV2.InjectSkills),
-				EnableHeavyMCPs: slices.Clone(roleV2.EnableHeavyMCPs),
-				HeavyMCPSpecs:   heavySpecs,
-				BlockNative:     slices.Clone(roleV2.BlockNative),
-				Isolation:       isolation,
+				Persona:      role.Persona,
+				Instructions: role.Instructions,
+				InjectSkills: slices.Clone(role.InjectSkills),
+				EnableMCPs:   slices.Clone(role.EnableMCPs),
+				MCPSpecs:     mcpSpecsFor(agents, role.EnableMCPs),
+				BlockNative:  slices.Clone(role.BlockNative),
+				Isolation:    isolation,
 			},
 		},
 	}
+}
+
+// upstreamFullTextHints 列出上游阶段可供下游直接读取全文的产出：项目内的改动/新增文档路径，以及归档在主控的完整报告。
+func upstreamFullTextHints(prev WorkflowStage) []string {
+	var hints []string
+	if files := splitListUnique(prev.ChangedFiles); len(files) > 0 {
+		hints = append(hints, fmt.Sprintf("- %s 改动文件（相对项目目录）：%s", prev.Label, strings.Join(files, ", ")))
+	}
+	if prev.ArtifactPath != "" {
+		hints = append(hints, fmt.Sprintf("- %s 完整报告：%s（主控 workflows/<workflow_id>/ 目录下，仅主控本机项目可直接读取）", prev.Label, prev.ArtifactPath))
+	}
+	return hints
+}
+
+func splitListUnique(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 // StartWorkflow 锁定已确认的 plan_draft 草案并启动底座自动接力引擎。
@@ -684,17 +360,6 @@ func (s *Control) StartWorkflow(ctx context.Context, q WorkflowRequest) (Workflo
 	if !defaults.ValidID(q.WorkflowID) {
 		return Workflow{}, errors.New("需要合法 workflow_id")
 	}
-	s.mu.Lock()
-	existing, ok := s.workflows[q.WorkflowID]
-	s.mu.Unlock()
-	if !ok {
-		return Workflow{}, errors.New("未知或已关闭流程")
-	}
-	if existing.PlanVersion < 2 {
-		q.Action = "start"
-		return s.decide(q, false)
-	}
-
 	s.flowMu.Lock()
 	s.mu.Lock()
 	f, ok := s.workflows[q.WorkflowID]
@@ -709,10 +374,7 @@ func (s *Control) StartWorkflow(ctx context.Context, q WorkflowRequest) (Workflo
 		return Workflow{}, fmt.Errorf("仅 plan_draft 状态可启动（当前 %s）", f.Status)
 	}
 	f.Stages = slices.Clone(f.Stages)
-	if q.SessionID != "" {
-		f.SessionIDs = appendSessionID(slices.Clone(f.SessionIDs), q.SessionID)
-		f.DecisionOwner = q.SessionID
-	}
+	relaySession(&f, q.SessionID)
 	group := nextPendingGroup(&f)
 	if len(group) == 0 {
 		f.Status = "completed"
@@ -765,7 +427,7 @@ func (s *Control) StartWorkflow(ctx context.Context, q WorkflowRequest) (Workflo
 	return s.workflows[f.WorkflowID], nil
 }
 
-// ApproveWorkflow 处理人工确认/驳回/暂停/跳过（同时兼容 plan_draft 一键批准启动与旧版 V1 decide）。
+// ApproveWorkflow 处理人工确认/驳回/暂停/跳过（plan_draft 状态下的一键批准等同启动）。
 func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workflow, error) {
 	if !defaults.ValidID(q.WorkflowID) {
 		return Workflow{}, errors.New("需要合法 workflow_id")
@@ -775,10 +437,6 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 	s.mu.Unlock()
 	if !ok {
 		return Workflow{}, errors.New("未知或已关闭流程")
-	}
-	if existing.PlanVersion < 2 {
-		q.Action = "approve"
-		return s.decide(q, true)
 	}
 	if existing.Status == "plan_draft" && (q.Decision == "" || q.Decision == "approve") {
 		return s.StartWorkflow(ctx, q)
@@ -817,10 +475,7 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 		s.flowMu.Unlock()
 		return Workflow{}, errors.New("当前阶段不在等待人工确认")
 	}
-	if q.SessionID != "" {
-		f.SessionIDs = appendSessionID(slices.Clone(f.SessionIDs), q.SessionID)
-		f.DecisionOwner = q.SessionID
-	}
+	relaySession(&f, q.SessionID)
 
 	needReconcile := false
 	switch decision {
@@ -840,7 +495,9 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 				s.flowMu.Unlock()
 				return Workflow{}, err
 			}
-			s.emitWorkflowEventLocked(&f, *st, "finished", firstString(st.Note, "流程已验收完成"))
+			if q.SessionID == "" || q.SessionID != f.DecisionOwner {
+				s.emitWorkflowEventLocked(&f, *st, "finished", firstString(st.Note, "流程已验收完成"))
+			}
 		} else if len(next) == 1 && f.Stages[next[0]].Role == "" {
 			gate := &f.Stages[next[0]]
 			gate.Status = "waiting_user"
@@ -855,7 +512,9 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 				s.flowMu.Unlock()
 				return Workflow{}, err
 			}
-			s.emitWorkflowEventLocked(&f, *gate, "waiting_user", "等待人工确认："+gate.Label)
+			if q.SessionID == "" || q.SessionID != f.DecisionOwner {
+				s.emitWorkflowEventLocked(&f, *gate, "waiting_user", "等待人工确认："+gate.Label)
+			}
 		} else {
 			for _, idx := range next {
 				f.Stages[idx].Status = "queued"
@@ -908,8 +567,15 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 			s.flowMu.Unlock()
 			return Workflow{}, errors.New("找不到可退回返工的执行阶段")
 		}
+		if unverifiedDispatchFrom(&f, start) >= 0 {
+			s.mu.Unlock()
+			s.flowMu.Unlock()
+			return Workflow{}, errors.New("原派单状态未核对，禁止重派；请先对账原任务")
+		}
 		resetStagesFrom(&f, start)
-		f.Candidate = nil
+		if clearsCandidateFrom(&f, start) {
+			f.Candidate = nil
+		}
 		f.CircuitBroken = false
 		f.Stages[start].Note = worker.BoundedText(q.Note, 2048)
 		group := contiguousGroupAt(&f, start)
@@ -944,7 +610,9 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 				s.flowMu.Unlock()
 				return Workflow{}, err
 			}
-			s.emitWorkflowEventLocked(&f, *st, "finished", "流程已完成")
+			if q.SessionID == "" || q.SessionID != f.DecisionOwner {
+				s.emitWorkflowEventLocked(&f, *st, "finished", "流程已完成")
+			}
 		} else if len(next) == 1 && f.Stages[next[0]].Role == "" {
 			gate := &f.Stages[next[0]]
 			gate.Status = "waiting_user"
@@ -956,7 +624,9 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 				s.flowMu.Unlock()
 				return Workflow{}, err
 			}
-			s.emitWorkflowEventLocked(&f, *gate, "waiting_user", "等待人工确认："+gate.Label)
+			if q.SessionID == "" || q.SessionID != f.DecisionOwner {
+				s.emitWorkflowEventLocked(&f, *gate, "waiting_user", "等待人工确认："+gate.Label)
+			}
 		} else {
 			for _, idx := range next {
 				f.Stages[idx].Status = "queued"
@@ -997,6 +667,32 @@ func (s *Control) ApproveWorkflow(ctx context.Context, q WorkflowRequest) (Workf
 	return s.workflows[f.WorkflowID], nil
 }
 
+// clearsCandidateFrom 判断从 start 起是否会重跑写阶段或定格阶段；纯重跑只读审查阶段须保留候选树供防漂移校验。
+func clearsCandidateFrom(f *Workflow, start int) bool {
+	for i := start; i < len(f.Stages); i++ {
+		st := f.Stages[i]
+		if st.Status == "skipped" {
+			continue
+		}
+		if (st.Role != "" && !st.ReadOnly) || st.FreezeTree {
+			return true
+		}
+	}
+	return false
+}
+
+// unverifiedDispatchFrom 返回 from 起第一个「结论 unknown 且终态尚未写回台账」的阶段下标；-1 表示原派单均已核对。
+// 工作机断线或超时后没有执行事实时，原派单可能仍在执行，重派会造成两个写操作同时改同一工作区。
+func unverifiedDispatchFrom(f *Workflow, from int) int {
+	for i := from; i < len(f.Stages); i++ {
+		if st := f.Stages[i]; st.Verdict == "unknown" && st.TerminalEvent == "" && st.DispatchID != "" {
+			return i
+		}
+	}
+	return -1
+}
+
+// resetStagesFrom 把 start 及之后的非跳过阶段恢复为待执行：清空派单事实、会话续接点与报告归档路径。
 func resetStagesFrom(f *Workflow, start int) {
 	for i := start; i < len(f.Stages); i++ {
 		st := &f.Stages[i]
@@ -1018,6 +714,11 @@ func resetStagesFrom(f *Workflow, start int) {
 		st.IgnitionPrompt = ""
 		st.DesktopTarget = nil
 		st.SmokeRetried = false
+		st.TimeoutResumes = 0
+		st.ResumeSameStage = false
+		st.SessionID = ""
+		// 保留 LastSessionID / LastSessionKey 供返工与增量复审在主机/工具/模型未变时原地续接（takeover 会显式清空）。
+		st.ArtifactPath = ""
 	}
 }
 
@@ -1032,7 +733,6 @@ func (s *Control) emitWorkflowEventLocked(f *Workflow, st WorkflowStage, decisio
 			DispatchID:     st.DispatchID,
 			TaskID:         f.WorkflowID,
 			Title:          firstString(st.Label, f.Title),
-			Phase:          st.ID,
 			Role:           st.Role,
 		},
 		Event: protocol.TaskEvent{
@@ -1101,7 +801,7 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 	if req.HostID != "" && !defaults.ValidID(req.HostID) {
 		return Workflow{}, errors.New("非法 host_id")
 	}
-	agentsV2, err := s.loadAgentsV2OrDefault()
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -1149,7 +849,7 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 		s.flowMu.Unlock()
 		return Workflow{}, errors.New("未知或已关闭流程")
 	}
-	if f.Status != "waiting_triage" && f.Status != "blocked" && f.Status != "waiting_user" && f.Status != "active" && f.Status != "running" {
+	if f.Status != "waiting_triage" && f.Status != "blocked" && f.Status != "waiting_user" && f.Status != "running" {
 		s.mu.Unlock()
 		s.flowMu.Unlock()
 		return Workflow{}, fmt.Errorf("当前流程状态为 %s，不支持 triage 调度", f.Status)
@@ -1176,12 +876,21 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 		s.flowMu.Unlock()
 		return Workflow{}, errors.New("未找到待处理的阶段")
 	}
-	if req.SessionID != "" {
-		f.SessionIDs = appendSessionID(slices.Clone(f.SessionIDs), req.SessionID)
-		f.DecisionOwner = req.SessionID
-	}
+	relaySession(&f, req.SessionID)
 
 	needReconcile := false
+	// 重派类动作（返工 / 冷接手）必须先核对原派单：结论为 unknown 且终态尚未写回台账时禁止再派一次同样的写操作。
+	if req.Action == "auto_fix" || req.Action == "takeover" {
+		from := 0
+		if req.Action == "takeover" {
+			from = targetIdx
+		}
+		if unverifiedDispatchFrom(&f, from) >= 0 {
+			s.mu.Unlock()
+			s.flowMu.Unlock()
+			return Workflow{}, errors.New("原派单状态未核对，禁止重派；请先对账原任务")
+		}
+	}
 	switch req.Action {
 	case "auto_fix":
 		maxRounds := f.MaxFixRounds
@@ -1246,7 +955,9 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 			}
 		}
 		resetStagesFrom(&f, start)
-		f.Candidate = nil
+		if clearsCandidateFrom(&f, start) {
+			f.Candidate = nil
+		}
 		f.Stages[start].FixRounds++
 		f.Stages[start].Note = worker.BoundedText(reasons.String(), 2048)
 		group := contiguousGroupAt(&f, start)
@@ -1277,9 +988,9 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 		for n := 2; existsID(disputeID); n++ {
 			disputeID = fmt.Sprintf("dispute-%d", n)
 		}
-		roleV2, hasRole := lookupRoleV2(agentsV2, "dispute_reviewer")
+		role, hasRole := lookupRole(agents, "dispute_reviewer")
 		if !hasRole {
-			roleV2 = defaults.RoleV2{Label: "争议仲裁复核者", Archetype: "plan", Surface: "cli", ReadOnly: true, Isolation: "independent_ro", TimeoutSec: 1800, Persona: "dispute-reviewer"}
+			role = defaults.RoleConfig{Label: "争议仲裁复核者", Archetype: "plan", Surface: "cli", ReadOnly: true, Isolation: "independent_ro", TimeoutSec: 1800, Persona: "dispute-reviewer"}
 		}
 		var evidence strings.Builder
 		if strings.TrimSpace(req.Note) != "" {
@@ -1292,22 +1003,21 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 		}
 		disputeStage := WorkflowStage{
 			ID:             disputeID,
-			Label:          firstString(roleV2.Label, "争议仲裁复核"),
+			Label:          firstString(role.Label, "争议仲裁复核"),
 			Role:           "dispute_reviewer",
-			Archetype:      defaults.NormalizeArchetype(roleV2.Archetype),
-			Surface:        firstString(roleV2.Surface, "cli"),
+			Archetype:      defaults.NormalizeArchetype(role.Archetype),
+			Surface:        firstString(role.Surface, "cli"),
 			HostID:         req.HostID,
 			ReadOnly:       true,
 			Independent:    true,
 			ReturnToTriage: true,
-			TimeoutSec:     roleV2.TimeoutSec,
+			TimeoutSec:     role.TimeoutSec,
 			Prompt:         evidence.String(),
-			Decision:       "auto",
 			Status:         "queued",
 		}
-		activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agentsV2))
+		activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agents))
 		defaultHost := s.defaultPlanHostLocked(f.ProjectID, req.HostID)
-		if err := s.resolveStageBindingLocked(agentsV2, activePreset, nil, &disputeStage, roleV2, defaultHost, req.HostID != "", false); err != nil {
+		if err := s.resolveStageBindingLocked(agents, activePreset, nil, &disputeStage, role, defaultHost, req.HostID != "", false); err != nil {
 			s.mu.Unlock()
 			s.flowMu.Unlock()
 			return Workflow{}, err
@@ -1340,7 +1050,10 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 			s.flowMu.Unlock()
 			return Workflow{}, err
 		}
-		s.emitWorkflowEventLocked(&f, *st, "waiting_user", firstString(st.Note, "需要人工拍板"))
+		// 若由主控会话自身调用 ask_user，不向同一主会话回弹重复回调；侧边栏或外部触发时正常通知。
+		if req.SessionID == "" || req.SessionID != f.DecisionOwner {
+			s.emitWorkflowEventLocked(&f, *st, "waiting_user", firstString(st.Note, "需要人工拍板"))
+		}
 
 	case "ready_to_deliver":
 		for i := 0; i <= targetIdx; i++ {
@@ -1377,7 +1090,9 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 			s.flowMu.Unlock()
 			return Workflow{}, err
 		}
-		s.emitWorkflowEventLocked(&f, *gate, "waiting_user", firstString(gate.Note, "准备交付验收"))
+		if req.SessionID == "" || req.SessionID != f.DecisionOwner {
+			s.emitWorkflowEventLocked(&f, *gate, "waiting_user", firstString(gate.Note, "准备交付验收"))
+		}
 
 	case "takeover":
 		st := &f.Stages[targetIdx]
@@ -1415,10 +1130,10 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 			st.NodeOverrides = &ov
 		}
 		if req.NewTarget != nil || req.HostID != "" {
-			roleV2, _ := lookupRoleV2(agentsV2, st.Role)
-			activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agentsV2))
+			role, _ := lookupRole(agents, st.Role)
+			activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agents))
 			defaultHost := s.defaultPlanHostLocked(f.ProjectID, st.HostID)
-			if err := s.resolveStageBindingLocked(agentsV2, activePreset, nil, st, roleV2, defaultHost, req.HostID != "", true); err != nil {
+			if err := s.resolveStageBindingLocked(agents, activePreset, nil, st, role, defaultHost, req.HostID != "", true); err != nil {
 				s.mu.Unlock()
 				s.flowMu.Unlock()
 				return Workflow{}, err
@@ -1437,6 +1152,12 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 		st.WaitTarget = ""
 		st.IgnitionPrompt = ""
 		st.DesktopTarget = nil
+		st.TimeoutResumes = 0
+		st.ResumeSameStage = false
+		st.SessionID = ""
+		st.LastSessionID = ""
+		st.LastSessionKey = ""
+		st.ArtifactPath = ""
 		st.Status = "queued"
 
 		var takeoverNote strings.Builder
@@ -1450,9 +1171,7 @@ func (s *Control) TriageWorkflow(ctx context.Context, req TriageRequest) (Workfl
 			} else {
 				var baseRef string
 				if f.Input != nil {
-					baseRef = firstString(st.PreTreeHash, f.Input.Scope.BaselineCommit)
-				} else {
-					baseRef = st.PreTreeHash
+					baseRef = f.Input.Scope.BaselineCommit
 				}
 				if baseRef == "" {
 					baseRef = "阶段起始基线"

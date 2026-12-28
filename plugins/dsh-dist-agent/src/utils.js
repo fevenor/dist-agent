@@ -230,9 +230,7 @@ export function resolveScope({ manualScope, sessionId, state }) {
   if (!sessionId) {
     return { scope: currentProjectId ? 'workspace' : 'global', autoFallback: false, currentProjectId, hasSessionActivity: false };
   }
-  if (!hasSessionActivity && currentProjectId) {
-    return { scope: 'workspace', autoFallback: true, currentProjectId, hasSessionActivity: false };
-  }
+  // 存在明确 sessionId 时始终严格隔离到本会话，不再自动回退展示旧会话遗留在工作区里的编队/历史任务；看全工作区统一走「总览」Tab。
   return { scope: 'session', autoFallback: false, currentProjectId, hasSessionActivity };
 }
 
@@ -577,9 +575,7 @@ export function groupModelOptions(options, preferredHost = '') {
 export function canonicalHarness(name) {
   const trimmed = String(name ?? '').trim();
   switch (trimmed.toLowerCase()) {
-    case 'antigravity-cli':
     case 'agy': return 'agy-cli';
-    case 'z-cli': return 'zcode-cli';
     case 'codex': return 'codex-cli';
     default: return trimmed;
   }
@@ -646,7 +642,7 @@ export function collectModelFamilies(state, routing = {}) {
   for (const family of order) ensure(family);
   const add = (entry, family) => {
     const item = ensure(family);
-    // 工具名归一（z-cli → zcode-cli），与载体路由里的写法保持一致，方便下拉直接比对。
+    // 工具名归一（agy → agy-cli、codex → codex-cli），与载体路由里的写法保持一致，方便下拉直接比对。
     const harness = canonicalHarness(entry.harness);
     item.models.push({ ...entry, harness });
     for (const [list, value] of [[item.harnesses, harness], [item.defaults, entry.default_reasoning], ...entry.reasoning_levels.map(lvl => [item.levels, lvl])]) {
@@ -681,14 +677,24 @@ export function familyModelByKey(families, target = {}) {
 
 const FALLBACK_REASONING = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-// 槽位可选思考档位：所选具体模型（指定工具时再收窄到该工具）在探测池里出现过的档位；
-// 未选具体模型时取所选家族；探测池为空时回退通用档位表。
+// 槽位可选思考档位：已选定具体模型且该模型在探测池中存在时，严格只返回该模型自身探测到的档位
+// （若该模型为固定推理策略且未上报档位，返回空数组，绝不借用同家族其他模型或通用兜底表）。
+// 仅在未选具体模型时汇总家族档位；仅在模型或家族完全未探测时才回退通用档位表。
 export function reasoningOptionsForTarget(families, target = {}) {
   const { family, model } = familyModelByKey(families, target);
   const harness = low(canonicalHarness(target.harness));
   const inScope = entry => (!harness || low(canonicalHarness(entry.harness)) === harness)
     && (!model || canonicalModelKey(entry.model) === model.key);
   const scoped = (family?.models ?? []).filter(inScope);
+  if (model && !model.unprobed && scoped.length > 0) {
+    const levels = [];
+    for (const entry of scoped) {
+      for (const lvl of entry.reasoning_levels ?? []) if (lvl && !levels.includes(lvl)) levels.push(lvl);
+    }
+    if (!levels.length) return target.reasoning ? [target.reasoning] : [];
+    if (target.reasoning && !levels.includes(target.reasoning)) levels.push(target.reasoning);
+    return [...levels].sort((a, b) => (REASONING_RANK[a] ?? 99) - (REASONING_RANK[b] ?? 99));
+  }
   const levels = [];
   for (const entry of scoped.length ? scoped : (family?.models ?? [])) {
     for (const lvl of entry.reasoning_levels ?? []) if (lvl && !levels.includes(lvl)) levels.push(lvl);
@@ -697,6 +703,17 @@ export function reasoningOptionsForTarget(families, target = {}) {
   // 当前值不在候选里时仍保留为可选项（排在已知档位之后），避免受控下拉丢值。
   if (target.reasoning && !levels.includes(target.reasoning)) levels.push(target.reasoning);
   return [...levels].sort((a, b) => (REASONING_RANK[a] ?? 99) - (REASONING_RANK[b] ?? 99));
+}
+
+// 判定目标是否指向「已探测且内置固定推理策略（无可选档位）」的具体模型。
+export function isFixedReasoningModel(families, target = {}) {
+  const { family, model } = familyModelByKey(families, target);
+  if (!model || model.unprobed) return false;
+  const harness = low(canonicalHarness(target.harness));
+  const scoped = (family?.models ?? []).filter(entry =>
+    (!harness || low(canonicalHarness(entry.harness)) === harness)
+    && canonicalModelKey(entry.model) === model.key);
+  return scoped.length > 0 && scoped.every(entry => !Array.isArray(entry.reasoning_levels) || entry.reasoning_levels.length === 0);
 }
 
 // 槽位可选工具：选了具体模型时只列探测到该模型的工具，否则列该家族的全部工具；当前值始终保留。
@@ -738,7 +755,7 @@ export function collectHarnessChoices(state) {
   return { cli, desktop };
 }
 
-// 保存前的本地预检，与 Go 端 ValidateAgentsV2 的硬性约束对齐，返回中文提示；空串表示可保存。
+// 保存前的本地预检，与 Go 端 ValidateAgentsConfig 的硬性约束对齐，返回中文提示；空串表示可保存。
 export function validateAgentsDraft(data, t = key => key) {
   for (const [id, preset] of Object.entries(data?.presets ?? {})) {
     const targets = [['default', preset.default], ...Object.entries(preset.slots ?? {})];
@@ -789,12 +806,9 @@ export function alignReasoningLevel(currentReasoning, supportedLevels = [], defa
   return levels[0];
 }
 
-const ARCHETYPE_ALIAS = { design: 'plan', ui_interactive: 'interactive', implement: 'execute' };
-
-// 与 Go 端 NormalizeArchetype 一致：历史别名归一为标准 5 类岗位类型。
+// 与 Go 端 NormalizeArchetype 一致：归一为标准 5 类岗位类型。
 export function normalizeArchetype(value) {
-  const norm = low(value).trim();
-  return ARCHETYPE_ALIAS[norm] ?? norm;
+  return low(value).trim();
 }
 
 export const WORKFLOW_TEMPLATE_ORDER = ['l1-quick', 'l2-standard', 'l3-full'];

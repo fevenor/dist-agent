@@ -6,11 +6,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 )
 
@@ -166,26 +167,10 @@ func (s *Control) workspaceRoutes(mux *http.ServeMux) {
 			localResult(w, nil, err)
 			return
 		}
-		// 仅当 agents.yaml 明确为旧版 harnesses/executors 结构时附带旧版兼容视图，避免 V2 配置出现假 syntax_error。
-		if _, _, v2Err := defaults.LoadAgentsV2(s.Home); v2Err != nil && strings.Contains(v2Err.Error(), "旧版 harnesses/executors") {
-			if report, e := defaults.LoadAgentsReport(s.Home); e == nil {
-				out["agents"] = report.ValidAgents
-				out["revision"] = report.Revision
-				out["diagnostics"] = report.Diagnostics
-				out["broken_roles"] = report.BrokenRoles
-				if report.SyntaxError != "" {
-					out["syntax_error"] = report.SyntaxError
-				}
-			}
-			if flows, fe := s.templates(); fe == nil {
-				out["workflows"] = flows
-			} else if _, has := out["workflows_error"]; !has {
-				out["workflows_error"] = fe.Error()
-			}
-		} else {
-			if tpls, terr := s.workflowTemplatesV2(); terr == nil {
-				out["workflows"] = tpls
-			}
+		if tpls, terr := s.workflowTemplates(); terr == nil {
+			out["workflows"] = tpls
+		} else if _, has := out["workflows_error"]; !has {
+			out["workflows_error"] = terr.Error()
 		}
 		protocol.JSON(w, 200, out)
 	})
@@ -272,18 +257,36 @@ func (s *Control) workspaceRoutes(mux *http.ServeMux) {
 			localResult(w, nil, e)
 			return
 		}
-		q.Action = "close"
-		f, e := s.Workflow(q)
+		f, e := s.CloseWorkflow(r.Context(), q)
 		respond(w, map[string]any{"ok": true, "workflow": f}, e)
 	})
-	mux.HandleFunc("POST /local/workflow", func(w http.ResponseWriter, r *http.Request) {
-		var q WorkflowRequest
-		if e := protocol.Decode(w, r, &q); e != nil {
+	// 阶段完整报告只读查询：本机免鉴权（环回校验在外层），workflow_id / stage_id 严格校验并核对真实路径仍在 workflows/ 下。
+	mux.HandleFunc("GET /local/workflow/artifact", func(w http.ResponseWriter, r *http.Request) {
+		workflowID, stageID := r.URL.Query().Get("workflow_id"), r.URL.Query().Get("stage_id")
+		path, e := s.resolveArtifact(workflowID, stageID)
+		if errors.Is(e, os.ErrNotExist) {
+			protocol.JSON(w, http.StatusNotFound, map[string]string{"error": "阶段报告不存在或已随归档清理"})
+			return
+		}
+		if e != nil {
 			localResult(w, nil, e)
 			return
 		}
-		f, e := s.Workflow(q)
-		respond(w, map[string]any{"ok": true, "workflow": f}, e)
+		content, e := os.ReadFile(path)
+		if errors.Is(e, os.ErrNotExist) {
+			protocol.JSON(w, http.StatusNotFound, map[string]string{"error": "阶段报告不存在或已随归档清理"})
+			return
+		}
+		if e != nil {
+			localResult(w, nil, e)
+			return
+		}
+		protocol.JSON(w, http.StatusOK, map[string]any{
+			"workflow_id": workflowID,
+			"stage_id":    stageID,
+			"path":        filepath.ToSlash(filepath.Join("artifacts", stageID+"-report.md")),
+			"content":     string(content),
+		})
 	})
 	mux.HandleFunc("POST /local/settings", func(w http.ResponseWriter, r *http.Request) {
 		var q map[string]json.RawMessage

@@ -145,7 +145,7 @@ func TestMissingProjectDirectoryErrorIsReadable(t *testing.T) {
 		t.Fatal("非法 project_id 被接受", e)
 	}
 	// Dispatch 在创建任务前拒绝，并返回同样的可读错误。
-	_, e = w.Dispatch(protocol.TaskDispatch{DispatchID: "d-absent", TaskID: "t-absent", ProjectID: "absent", ProjectRelPath: "absent", Mode: "background", AgentName: "fixture", Payload: protocol.DispatchPayload{Prompt: "fixture"}})
+	_, e = w.Dispatch(protocol.TaskDispatch{DispatchID: "d-absent", TaskID: "t-absent", ProjectID: "absent", ProjectRelPath: "absent", Mode: "background", Selection: protocol.Selection{Harness: "fixture"}, Payload: protocol.DispatchPayload{Prompt: "fixture"}})
 	if e == nil || !strings.HasPrefix(e.Error(), "主机 test 不存在项目目录 ~/projects/absent (") || !errors.Is(e, os.ErrNotExist) {
 		t.Fatalf("派单目录缺失错误不可读: %v", e)
 	}

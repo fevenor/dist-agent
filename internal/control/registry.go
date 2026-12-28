@@ -30,6 +30,16 @@ type HostView struct {
 	LastHelloAt     time.Time          `json:"last_hello_at,omitzero"`
 	Notice          string             `json:"notice,omitempty"`
 }
+
+func (h HostView) harness(name string) (protocol.HarnessCapability, bool) {
+	canon := defaults.CanonicalHarnessName(name)
+	for _, item := range h.Harnesses {
+		if defaults.CanonicalHarnessName(item.Name) == canon {
+			return item, true
+		}
+	}
+	return protocol.HarnessCapability{}, false
+}
 type TaskView struct {
 	ChangedCount      *int                  `json:"task_changed_count,omitempty"`
 	Request           protocol.TaskDispatch `json:"request"`
@@ -61,7 +71,6 @@ type TaskTransitionEvent struct {
 	WorkflowID       string    `json:"workflow_id"`
 	Title            string    `json:"title"`
 	StageID          string    `json:"stage_id,omitempty"`
-	Phase            string    `json:"phase"`
 	Role             string    `json:"role"`
 	State            string    `json:"state"`
 	Event            string    `json:"event"`
@@ -90,14 +99,12 @@ type peer struct {
 type Control struct {
 	diskProjects       map[string]bool
 	discoveredProjects map[string]bool
-	sessionProjects    map[string]bool
 	corruptedWorkflows map[string]string
-	entryProbes        map[string]protocol.EntryProbeResult
 	noProgressNotified map[string]time.Time
-	writes             map[grantKey]writeGrant
+	autoExtendCount    map[string]int
+	autoExtendInFlight map[string]bool
 	flowMu             sync.Mutex
 	flowWake           chan struct{}
-	grants             map[grantKey]time.Time
 	runCtx             context.Context
 	runCancel          context.CancelFunc
 	shutdownFn         func()
@@ -142,9 +149,7 @@ func New(home string, c defaults.ControlConfig, version string) (*Control, error
 	s := &Control{flowWake: make(chan struct{}, 1), configured: make(map[string]map[string]string), waitCh: make(chan struct{}), workflows: map[string]Workflow{}, projectViews: map[string]ProjectView{}, Home: home, Config: c, Version: version, hosts: map[string]HostView{}, tasks: map[string]TaskView{}, projects: map[string]defaults.Project{}, peers: map[string]*peer{}, candidates: map[string]protocol.Candidate{}, bundles: map[string]Bundle{}, cua: map[string]*RemoteMCP{}}
 	s.diskProjects = map[string]bool{}
 	s.discoveredProjects = map[string]bool{}
-	s.sessionProjects = map[string]bool{}
 	s.corruptedWorkflows = map[string]string{}
-	s.entryProbes = map[string]protocol.EntryProbeResult{}
 	s.noProgressNotified = map[string]time.Time{}
 	for _, p := range projects {
 		s.diskProjects[p.ID] = true
@@ -559,7 +564,7 @@ func (s *Control) recordAtLocked(host string, q protocol.TaskDispatch, e protoco
 		s.confirmStageTerminalLocked(q.WorkflowID, q.StageID, e.DispatchID, e.Event)
 	}
 	// 实时运行变更总是参与判定；终态释放槽位也唤醒等待队列。
-	if f, exists := s.workflows[q.WorkflowID]; exists && f.Mode == "automatic" {
+	if _, exists := s.workflows[q.WorkflowID]; exists {
 		select {
 		case s.flowWake <- struct{}{}:
 		default:
@@ -600,6 +605,21 @@ func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known 
 	if known && old.State == t.State {
 		return
 	}
+	// 抑制续接后对旧 waiting_input 派单的内部收尾取消回调，避免主会话被重复唤醒。
+	if !isWorkflowEvent && t.State == protocol.StateCancelled && strings.HasPrefix(t.Event.Summary, "已由派单 ") {
+		return
+	}
+	// 抑制重连/重启后首次看到的陈旧桌面超时失败回调（如离线主机几小时后上线补报的过期任务）。
+	if !known && !isWorkflowEvent && t.Request.Mode == "desktop" && t.State == protocol.StateFailed &&
+		strings.Contains(t.Event.Summary, "桌面任务等待回调超时") && !t.StartedAt.IsZero() {
+		timeout := t.Request.TimeoutSec
+		if timeout <= 0 {
+			timeout = 3600
+		}
+		if time.Since(t.StartedAt) > time.Duration(timeout)*time.Second+10*time.Minute {
+			return
+		}
+	}
 	for _, event := range s.taskEvents {
 		if event.WorkflowID == t.Request.WorkflowID && event.DispatchID == dispatchID && event.State == string(t.State) && event.Decision == decision && (decision == "" || event.StageID == t.Request.StageID) {
 			return
@@ -615,7 +635,6 @@ func (s *Control) recordTransitionLocked(dispatchID string, old TaskView, known 
 		Title:            t.Request.Title,
 		StageID:          t.Request.StageID,
 		Decision:         decision,
-		Phase:            t.Request.Phase,
 		Role:             t.Request.Role,
 		State:            string(t.State),
 		Event:            t.Event.Event,
@@ -664,7 +683,7 @@ func (s *Control) waitChannelLocked() <-chan struct{} {
 }
 func (s *Control) confirmStageTerminalLocked(workflowID, stageID, dispatchID, event string) {
 	f, ok := s.workflows[workflowID]
-	if !ok || f.Mode != "automatic" || !protocol.IsTerminal(event) {
+	if !ok || !protocol.IsTerminal(event) {
 		return
 	}
 	changed := false
@@ -690,9 +709,6 @@ func (s *Control) confirmStageTerminalLocked(workflowID, stageID, dispatchID, ev
 
 func (s *Control) isAwaitingStageTerminalLocked(dispatchID string) bool {
 	for _, f := range s.workflows {
-		if f.Mode != "automatic" {
-			continue
-		}
 		for _, st := range f.Stages {
 			if st.DispatchID == dispatchID && st.AwaitingTerminal && st.TerminalEvent == "" {
 				return true
@@ -881,7 +897,7 @@ func (s *Control) disconnected(host string, p *peer) {
 			t.State = protocol.StateUnknown
 			t.UpdatedAt = time.Now().UTC()
 			s.tasks[id] = t
-			if f := s.workflows[t.Request.WorkflowID]; f.Mode == "automatic" {
+			if f, ok := s.workflows[t.Request.WorkflowID]; ok {
 				for _, st := range f.Stages {
 					if st.DispatchID == id && (st.Status == "running" || st.Status == "dispatching" || st.Status == "needs_ignition") {
 						t.Event.Summary = "工作机失联，等待核对原派单，禁止重派。"
@@ -964,11 +980,8 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 			return json.Marshal(resp)
 		}
 	}
-	// R09：普通派单先解析项目主工作机，再选型；显式指定冲突主机时报错。
+	// R09：普通派单保留未显式钉死的 TargetHost，交给 resolveExecution 按运行面与隔离策略自动选机（如走查优先桌面机，离线回落本机）；解析后仍为空再回落主工作机。
 	if !managed {
-		if q.TargetHost == "" {
-			q.TargetHost = p.PrimaryHost
-		}
 		if err := s.resolveExecution(&q); err != nil {
 			return nil, err
 		}
@@ -986,10 +999,10 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 		s.mu.Lock()
 		f, ok := s.workflows[q.WorkflowID]
 		s.mu.Unlock()
-		if f.Mode == "automatic" && !managed {
+		if ok && !managed {
 			return nil, errors.New("此流程由调度器派发，请通过流程决策推进")
 		}
-		if !ok || f.ProjectID != q.ProjectID || (f.Status != "active" && f.Status != "running") {
+		if !ok || f.ProjectID != q.ProjectID || !isWorkflowOpenStatus(f.Status) {
 			return nil, errors.New("workflow_id 未关联当前项目的活跃流程")
 		}
 		if q.StageID != "" {
@@ -1057,6 +1070,17 @@ func (s *Control) dispatchLocked(ctx context.Context, q protocol.TaskDispatch, m
 			return nil, errors.New("dispatch_id 已用于不同任务")
 		}
 	} else {
+		if q.Mode == "background" && !q.VCSAndScope.ReadOnly {
+			for id, t := range s.tasks {
+				if id != q.DispatchID && t.Request.Mode == "background" && !t.Request.VCSAndScope.ReadOnly &&
+					t.Request.TargetHost == q.TargetHost && t.Request.ProjectID == q.ProjectID &&
+					!protocol.IsTerminal(t.Event.Event) && t.State == protocol.StateRunning {
+					s.mu.Unlock()
+					s.activityMu.Unlock()
+					return nil, fmt.Errorf("项目 %s 在主机 %s 上已有运行中的可写任务 %s，请等待其完成或取消后再派发可写任务（只读任务允许并发）", q.ProjectID, q.TargetHost, id)
+				}
+			}
+		}
 		s.tasks[q.DispatchID] = TaskView{Request: q, State: protocol.StateUnknown, StartedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
 		s.notifyWaitersLocked()
 	}
@@ -1156,7 +1180,7 @@ func sameDispatchIntent(orig, next protocol.TaskDispatch, p defaults.Project) bo
 	if next.Role != "" && orig.Role != next.Role {
 		return false
 	}
-	if next.AgentName != "" && orig.AgentName != next.AgentName {
+	if next.Harness != "" && defaults.CanonicalHarnessName(orig.ResolvedHarness()) != defaults.CanonicalHarnessName(next.Harness) {
 		return false
 	}
 	if next.Payload.Prompt != "" && orig.Payload.Prompt != next.Payload.Prompt {

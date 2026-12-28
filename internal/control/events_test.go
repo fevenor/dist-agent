@@ -79,7 +79,7 @@ func TestHelloBackfillNeverProducesTransitionEvents(t *testing.T) {
 func TestLiveTransitionProducesExactlyOneCompleteEvent(t *testing.T) {
 	s := testControl(t)
 	onlineRemote(s)
-	q := protocol.TaskDispatch{DispatchID: "d-live", TaskID: "t-live", ProjectID: "demo", Mode: "background", OwnerSessionID: "owner-live", WorkflowID: "wf-live", Title: "门禁实现", Phase: "implement", Role: "implementer", VCSAndScope: protocol.VCSAndScope{AllowedWritePaths: []string{"backend/**"}}}
+	q := protocol.TaskDispatch{DispatchID: "d-live", TaskID: "t-live", ProjectID: "demo", Mode: "background", OwnerSessionID: "owner-live", WorkflowID: "wf-live", StageID: "implement", Title: "门禁实现", Role: "implementer", VCSAndScope: protocol.VCSAndScope{AllowedWritePaths: []string{"backend/**"}}}
 	s.mu.Lock()
 	s.recordLocked("remote", q, protocol.TaskEvent{DispatchID: q.DispatchID, Event: "accepted", SessionID: "agent-session"})
 	running := len(s.taskEvents)
@@ -98,13 +98,13 @@ func TestLiveTransitionProducesExactlyOneCompleteEvent(t *testing.T) {
 		t.Fatal("缺少 updated_at")
 	}
 	got.UpdatedAt = time.Time{}
-	want := TaskTransitionEvent{Seq: 1, DispatchID: "d-live", OwnerSessionID: "owner-live", ProjectID: "demo", WorkflowID: "wf-live", Title: "门禁实现", Phase: "implement", Role: "implementer", State: "completed", Event: "completed", Summary: "已实现", NewTreeHash: "tree-hash", SessionID: "agent-session", OutOfScopeCount: 1}
+	want := TaskTransitionEvent{Seq: 1, DispatchID: "d-live", OwnerSessionID: "owner-live", ProjectID: "demo", WorkflowID: "wf-live", StageID: "implement", Title: "门禁实现", Role: "implementer", State: "completed", Event: "completed", Summary: "已实现", NewTreeHash: "tree-hash", SessionID: "agent-session", OutOfScopeCount: 1}
 	if got != want {
 		t.Fatalf("事件字段不符:\n got %+v\nwant %+v", got, want)
 	}
 	// 字段固定输出：零值也不省略，保证消费端解析形状稳定。
 	raw, _ := json.Marshal(TaskTransitionEvent{})
-	for _, key := range []string{"seq", "dispatch_id", "owner_session_id", "project_id", "workflow_id", "title", "phase", "role", "state", "event", "summary", "new_tree_hash", "session_id", "needs_input_reason", "error_category", "out_of_scope_count", "updated_at"} {
+	for _, key := range []string{"seq", "dispatch_id", "owner_session_id", "project_id", "workflow_id", "title", "role", "state", "event", "summary", "new_tree_hash", "session_id", "needs_input_reason", "error_category", "out_of_scope_count", "updated_at"} {
 		if !strings.Contains(string(raw), `"`+key+`":`) {
 			t.Fatal("事件缺少固定字段", key, string(raw))
 		}
@@ -384,7 +384,7 @@ func backfillHello(q protocol.TaskDispatch, event protocol.TaskEvent) protocol.H
 func TestReconnectBackfillAnnouncesTrackedTaskCompletion(t *testing.T) {
 	s := testControl(t)
 	onlineRemote(s)
-	q := protocol.TaskDispatch{DispatchID: "d-reconnect", TaskID: "t-reconnect", ProjectID: "demo", Mode: "background", TargetHost: "remote", OwnerSessionID: "owner", WorkflowID: "wf-reconnect", Title: "门禁实现", Phase: "implement", Role: "implementer", VCSAndScope: protocol.VCSAndScope{AllowedWritePaths: []string{"backend/**"}}}
+	q := protocol.TaskDispatch{DispatchID: "d-reconnect", TaskID: "t-reconnect", ProjectID: "demo", Mode: "background", TargetHost: "remote", OwnerSessionID: "owner", WorkflowID: "wf-reconnect", StageID: "implement", Title: "门禁实现", Role: "implementer", VCSAndScope: protocol.VCSAndScope{AllowedWritePaths: []string{"backend/**"}}}
 	p := &peer{pending: map[string]chan protocol.CommandResult{}}
 	s.mu.Lock()
 	s.recordLocked("remote", q, protocol.TaskEvent{DispatchID: q.DispatchID, Event: "accepted"})
@@ -423,7 +423,7 @@ func TestReconnectBackfillAnnouncesTrackedTaskCompletion(t *testing.T) {
 		t.Fatal("缺少 updated_at")
 	}
 	got.UpdatedAt = time.Time{}
-	want := TaskTransitionEvent{Seq: 1, DispatchID: "d-reconnect", OwnerSessionID: "owner", ProjectID: "demo", WorkflowID: "wf-reconnect", Title: "门禁实现", Phase: "implement", Role: "implementer", State: "completed", Event: "completed", Summary: "断线期间完成", NewTreeHash: "tree-hash", SessionID: "agent-session", OutOfScopeCount: 1}
+	want := TaskTransitionEvent{Seq: 1, DispatchID: "d-reconnect", OwnerSessionID: "owner", ProjectID: "demo", WorkflowID: "wf-reconnect", StageID: "implement", Title: "门禁实现", Role: "implementer", State: "completed", Event: "completed", Summary: "断线期间完成", NewTreeHash: "tree-hash", SessionID: "agent-session", OutOfScopeCount: 1}
 	if got != want {
 		t.Fatalf("事件字段不符:\n got %+v\nwant %+v", got, want)
 	}

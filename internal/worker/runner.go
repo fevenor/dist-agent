@@ -87,7 +87,7 @@ func ExecuteRun(home, id string) error {
 		r.Event.Facts.ResultReady = !r.Event.Facts.TerminationPending
 		return s.Save(&r)
 	}
-	if isACPTransport(r.Request.AgentName, r.Template) {
+	if isACPTransport(r.Request.ResolvedHarness(), r.Template) {
 		return executeACPRun(home, id, s, &r, finish)
 	}
 	args, e := expandCommand(r.Template, r, home)
@@ -110,7 +110,7 @@ func ExecuteRun(home, id string) error {
 	cmd.Env = append(append(os.Environ(), r.RuntimeEnv...), "DIST_DISPATCH_ID="+id, "DIST_RESULT_FILE="+filepath.Join(s.LogDir(id), "result.json"), "DIST_AGENT_HOME="+home)
 	if r.Template.Stdin {
 		prompt := first(r.Prompt, r.Request.Payload.Prompt)
-		if agentRuntimeKind(r.Request.AgentName, r.Template) == "agy" && contains(args, "stream-json") && contains(args, "--input-format") {
+		if agentRuntimeKind(r.Request.ResolvedHarness(), r.Template) == "agy" && contains(args, "stream-json") && contains(args, "--input-format") {
 			b, _ := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"content": prompt}})
 			prompt = string(b) + "\n"
 		}
@@ -195,7 +195,7 @@ loop:
 			}
 		}
 	}
-	_ = logFile.file.Sync()
+	_ = logFile.Sync()
 	logState.read(filepath.Join(s.LogDir(id), "output.log"), &parsed, true)
 	r.Event.SessionID = first(parsed.SessionID, r.Event.SessionID)
 	r.Event.Event, r.Event.Summary, r.Event.ErrorCategory, r.Event.NeedsInputReason = parsed.Event, parsed.Summary, parsed.ErrorCategory, parsed.NeedsInputReason

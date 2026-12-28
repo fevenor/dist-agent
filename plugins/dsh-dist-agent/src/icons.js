@@ -101,4 +101,10 @@ export const Icons = {
   message: (size = 14) => svg(size, [
     h('path', { d: 'M2.5 3.3h11v7.4H6.8L3.7 13.2v-2.5H2.5V3.3z' }),
   ]),
+  // 插头：按需挂载的 MCP
+  plug: (size = 14) => svg(size, [
+    h('path', { d: 'M5.5 2.5v3M10.5 2.5v3' }),
+    h('path', { d: 'M4 5.5h8v2.8a4 4 0 0 1-8 0V5.5z' }),
+    h('path', { d: 'M8 12.3v1.7' }),
+  ]),
 };

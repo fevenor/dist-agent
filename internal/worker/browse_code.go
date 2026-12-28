@@ -85,6 +85,16 @@ func (w *Worker) BrowseCode(ctx context.Context, q protocol.BrowseCode) (any, er
 		if strings.TrimSpace(q.Query) == "" || len(q.Query) > 512 {
 			return nil, errors.New("请提供不超过 512 字节的搜索文本")
 		}
+		info, err := root.Lstat(name)
+		if err != nil {
+			return nil, fileIOError(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fileError("outside-workspace", "路径不可访问或超出项目")
+		}
+		if info.Mode().IsRegular() {
+			return searchSingleFile(ctx, root, name, q.Query, min(q.Limit, 100), allow)
+		}
 		dir, err := root.OpenRoot(name)
 		if err != nil {
 			return nil, fileIOError(err)
@@ -169,4 +179,42 @@ func searchText(ctx context.Context, dir *os.Root, prefix, query string, limit i
 		return nil
 	})
 	return map[string]any{"matches": matches, "truncated": truncated, "incomplete": incomplete}, err
+}
+
+func searchSingleFile(ctx context.Context, root *os.Root, rel, query string, limit int, allow func(string, bool) bool) (any, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	matches := []codeMatch{}
+	if !allow(rel, false) {
+		return map[string]any{"matches": matches, "truncated": false, "incomplete": false}, nil
+	}
+	f, info, err := openProjectFile(root, rel)
+	if err != nil {
+		return nil, fileIOError(err)
+	}
+	defer f.Close()
+	if info.Size() > projectTextLimit {
+		return map[string]any{"matches": matches, "truncated": false, "incomplete": true}, nil
+	}
+	truncated, incomplete := false, false
+	scanner := bufio.NewScanner(io.LimitReader(f, projectTextLimit))
+	scanner.Buffer(make([]byte, 4096), 256<<10)
+	for n := 1; scanner.Scan(); n++ {
+		line := scanner.Text()
+		if strings.IndexByte(line, 0) >= 0 || !utf8.ValidString(line) {
+			break
+		}
+		if strings.Contains(line, query) {
+			matches = append(matches, codeMatch{rel, n, BoundedText(strings.TrimSpace(line), 480)})
+			if len(matches) >= limit {
+				truncated = true
+				break
+			}
+		}
+	}
+	if scanner.Err() != nil {
+		incomplete = true
+	}
+	return map[string]any{"matches": matches, "truncated": truncated, "incomplete": incomplete}, nil
 }

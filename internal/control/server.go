@@ -7,17 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 	"dist-agent/internal/worker"
 	"github.com/coder/websocket"
@@ -188,16 +189,6 @@ func (s *Control) LocalHandler() http.Handler {
 	})
 	mux.HandleFunc("GET /local/state", s.state)
 	mux.HandleFunc("POST /local/code", s.codeHandler(false))
-	mux.HandleFunc("POST /local/references", func(w http.ResponseWriter, r *http.Request) {
-		var q Grant
-		if err := protocol.Decode(w, r, &q); err != nil {
-			localResult(w, nil, err)
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-		defer cancel()
-		respond(w, map[string]bool{"ok": true}, s.associate(ctx, q))
-	})
 	mux.HandleFunc("/local/mcp/code/{project_id}", s.proxyCodeMCP)
 	s.workspaceRoutes(mux)
 	mux.HandleFunc("GET /local/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -231,21 +222,6 @@ func (s *Control) LocalHandler() http.Handler {
 		defer c()
 		data, e := s.Dispatch(ctx, q)
 		localResult(w, data, e)
-	})
-	mux.HandleFunc("POST /local/projects", func(w http.ResponseWriter, r *http.Request) {
-		var p defaults.Project
-		if e := protocol.Decode(w, r, &p); e != nil {
-			localResult(w, nil, e)
-			return
-		}
-		if p.RelPath == "" {
-			p.RelPath = p.ID
-		}
-		if p.PrimaryHost == "" {
-			p.PrimaryHost = s.Project(p.ID).PrimaryHost
-		}
-		_, e := s.Attach(r.Context(), AttachRequest{HostID: p.PrimaryHost, RelPath: p.RelPath, ProjectID: p.ID, MCPBackend: p.MCPBackend})
-		localResult(w, nil, e)
 	})
 	mux.HandleFunc("POST /local/desktop/event", func(w http.ResponseWriter, r *http.Request) {
 		var h protocol.Hook
@@ -724,7 +700,7 @@ func (s *Control) Run(ctx context.Context) error {
 	return e
 }
 
-// runNoProgressWatch 按配置检查在途任务无进展时长，每个停滞期最多提醒一次，有新进展自动复位。
+// runNoProgressWatch 按配置检查在途任务无进展时长与临近超时的活跃任务自动续期。
 func (s *Control) runNoProgressWatch(ctx context.Context) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -734,7 +710,93 @@ func (s *Control) runNoProgressWatch(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			s.checkNoProgress(now)
+			s.checkAutoExtend(ctx, now)
 		}
+	}
+}
+
+// 活跃任务自动续期策略；包级变量供单测临时覆写。
+var (
+	autoExtendLead     = 2 * time.Minute
+	autoExtendStepSec  = 1800
+	autoExtendMaxCount = 2
+)
+
+// checkAutoExtend 为临近截止且近期仍有真实进展的后台任务自动温和续期（默认每次 +1800s，最多 2 次）。
+func (s *Control) checkAutoExtend(ctx context.Context, now time.Time) {
+	type candidate struct {
+		dispatchID string
+		revision   int
+		nextCount  int
+	}
+	activeWindow := 10 * time.Minute
+	s.mu.Lock()
+	if s.Config.NoProgressMin > 0 {
+		activeWindow = time.Duration(s.Config.NoProgressMin) * time.Minute
+	}
+	for id := range s.autoExtendCount {
+		if t, ok := s.tasks[id]; !ok || t.State != protocol.StateRunning {
+			delete(s.autoExtendCount, id)
+		}
+	}
+	var cands []candidate
+	for id, t := range s.tasks {
+		if t.State != protocol.StateRunning || t.Request.Mode != "background" {
+			continue
+		}
+		if t.DeadlineAt.IsZero() {
+			continue
+		}
+		remain := t.DeadlineAt.Sub(now)
+		if remain <= 0 || remain > autoExtendLead {
+			continue
+		}
+		if t.LastProgressAt.IsZero() || now.Sub(t.LastProgressAt) >= activeWindow {
+			continue
+		}
+		if s.autoExtendCount[id] >= autoExtendMaxCount || s.autoExtendInFlight[id] {
+			continue
+		}
+		host, ok := s.hosts[t.Request.TargetHost]
+		if !ok || (host.State != protocol.HostOnline && host.State != protocol.HostBusy) {
+			continue
+		}
+		if len(host.Capabilities) > 0 && !slices.Contains(host.Capabilities, "task_extend") {
+			continue
+		}
+		if s.autoExtendInFlight == nil {
+			s.autoExtendInFlight = map[string]bool{}
+		}
+		s.autoExtendInFlight[id] = true
+		cands = append(cands, candidate{
+			dispatchID: id,
+			revision:   t.DeadlineRevision,
+			nextCount:  s.autoExtendCount[id] + 1,
+		})
+	}
+	s.mu.Unlock()
+
+	for _, cand := range cands {
+		extCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		res, err := s.extendTask(extCtx, protocol.ExtendRequest{
+			DispatchID:       cand.dispatchID,
+			OperationID:      fmt.Sprintf("auto-ext-%s-%d", cand.dispatchID, cand.nextCount),
+			ExpectedRevision: cand.revision,
+			AddSec:           autoExtendStepSec,
+		})
+		cancel()
+		s.mu.Lock()
+		delete(s.autoExtendInFlight, cand.dispatchID)
+		if err == nil && res.OK {
+			if s.autoExtendCount == nil {
+				s.autoExtendCount = map[string]int{}
+			}
+			s.autoExtendCount[cand.dispatchID] = cand.nextCount
+			log.Printf("任务 %s 临近截止且仍有进展，已自动续期 +%ds（第 %d/%d 次）", cand.dispatchID, autoExtendStepSec, cand.nextCount, autoExtendMaxCount)
+		} else {
+			log.Printf("任务 %s 自动续期未生效：err=%v res=%+v", cand.dispatchID, err, res)
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -747,7 +809,7 @@ func (s *Control) checkNoProgress(now time.Time) {
 	threshold := time.Duration(s.Config.NoProgressMin) * time.Minute
 	changed := false
 	for id, t := range s.tasks {
-		if t.State != protocol.StateRunning {
+		if t.State != protocol.StateRunning || t.Request.Mode == "desktop" {
 			delete(s.noProgressNotified, id)
 			continue
 		}
@@ -774,7 +836,6 @@ func (s *Control) checkNoProgress(now time.Time) {
 			WorkflowID:     t.Request.WorkflowID,
 			Title:          t.Request.Title,
 			StageID:        t.Request.StageID,
-			Phase:          t.Request.Phase,
 			Role:           t.Request.Role,
 			State:          string(t.State),
 			Event:          "no_progress",

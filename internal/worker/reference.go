@@ -21,7 +21,7 @@ import (
 func (w *Worker) referenceMCP(rw http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("dispatch")
 	run, err := w.Store.Read(id)
-	if err != nil || len(run.Request.References) == 0 || protocol.IsTerminal(run.Event.Event) || run.Request.Mode != "background" || run.Request.SessionMode == "new_clean" || run.Request.Execution != nil && run.Request.Execution.Isolation == "clean" {
+	if err != nil || len(run.Request.References) == 0 || protocol.IsTerminal(run.Event.Event) || run.Request.Mode != "background" || run.Request.SessionMode == "new_clean" || run.Request.Execution != nil && run.Request.Execution.Isolation == "zero_spoiler" {
 		http.Error(rw, "无在途参考任务", 404)
 		return
 	}

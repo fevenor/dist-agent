@@ -8,7 +8,7 @@ import (
 
 func TestResumeRetiresOnlyWaitingPredecessor(t *testing.T) {
 	w := newTestWorker(t)
-	original := protocol.TaskDispatch{Mode: "background", ProjectID: "demo", DispatchID: "old", AgentName: "dsh"}
+	original := protocol.TaskDispatch{Mode: "background", ProjectID: "demo", DispatchID: "old", Selection: protocol.Selection{Harness: "dsh"}}
 	code := protocol.ExitCodeNeedsInput
 	r := Run{Request: original, Stage: "finished", Event: protocol.TaskEvent{Event: "needs_input", SessionID: "session", Facts: protocol.RunFacts{ExitCode: &code, ResultReady: true}}}
 	if err := w.Store.Create(&r); err != nil {

@@ -59,19 +59,15 @@ func (s *Control) loadPersistedState() error {
 	return nil
 }
 
-func (s *Control) loadAgentsV2OrDefault() (defaults.AgentsV2, error) {
-	agents, _, err := defaults.LoadAgentsV2(s.Home)
-	if err == nil {
-		return agents, nil
+func (s *Control) loadAgentsConfigOrDefault() (defaults.AgentsConfig, error) {
+	agents, _, err := defaults.LoadAgentsConfig(s.Home)
+	if err != nil {
+		return defaults.DefaultAgentsConfig(), err
 	}
-	// 旧版 harnesses/executors 结构的测试或过渡文件回退内置默认配置，避免阻塞目录查询。
-	if strings.Contains(err.Error(), "旧版 harnesses/executors") {
-		return defaults.DefaultAgentsV2(), nil
-	}
-	return defaults.DefaultAgentsV2(), err
+	return agents, nil
 }
 
-func (s *Control) effectiveActivePresetLocked(agents defaults.AgentsV2) string {
+func (s *Control) effectiveActivePresetLocked(agents defaults.AgentsConfig) string {
 	cand := strings.TrimSpace(s.activePreset)
 	if cand == "" {
 		cand = defaultActivePreset
@@ -99,7 +95,7 @@ func (s *Control) SetActivePreset(preset string) (string, error) {
 	if !defaults.ValidID(preset) {
 		return "", errors.New("需要合法的预设标识 preset")
 	}
-	agents, err := s.loadAgentsV2OrDefault()
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return "", err
 	}
@@ -119,7 +115,8 @@ func (s *Control) SetActivePreset(preset string) (string, error) {
 	return preset, nil
 }
 
-func (s *Control) harnessesMapLocked() map[string][]protocol.HarnessCapability {
+// rawHarnessesMapLocked 返回各主机上报的原始能力池副本（调用方持有 s.mu）。
+func (s *Control) rawHarnessesMapLocked() map[string][]protocol.HarnessCapability {
 	out := make(map[string][]protocol.HarnessCapability, len(s.hosts))
 	for id, h := range s.hosts {
 		if len(h.Harnesses) == 0 {
@@ -131,8 +128,15 @@ func (s *Control) harnessesMapLocked() map[string][]protocol.HarnessCapability {
 	return out
 }
 
-func sanitizeRolesV2(roles map[string]defaults.RoleV2) map[string]defaults.RoleV2 {
-	out := make(map[string]defaults.RoleV2, len(roles))
+// harnessesMapLocked 返回供选型、预览与目录使用的集群能力池视图（调用方持有 s.mu）：
+// 在线主机上模型清单为空的桌面应用自动借用集群内同家族 CLI 已探测到的模型，纯桌面机零手抄即可对齐最新探测结果。
+func (s *Control) harnessesMapLocked() map[string][]protocol.HarnessCapability {
+	return s.borrowDesktopModelsLocked(s.rawHarnessesMapLocked())
+}
+
+// sanitizeRoles 去掉岗位角色的补充要求原文，目录与面板只展示装备摘要。
+func sanitizeRoles(roles map[string]defaults.RoleConfig) map[string]defaults.RoleConfig {
+	out := make(map[string]defaults.RoleConfig, len(roles))
 	for id, r := range roles {
 		r.Instructions = ""
 		out[id] = r
@@ -140,36 +144,126 @@ func sanitizeRolesV2(roles map[string]defaults.RoleV2) map[string]defaults.RoleV
 	return out
 }
 
-func sanitizeHeavyMCPs(mcps map[string]protocol.HeavyMCPSpec) map[string]protocol.HeavyMCPSpec {
-	out := make(map[string]protocol.HeavyMCPSpec, len(mcps))
+// sanitizeMCPs 脱敏 MCP 定义里环境变量与请求头的取值，只保留键名，避免目录与日志泄露密钥。
+func sanitizeMCPs(mcps map[string]protocol.MCPSpec) map[string]protocol.MCPSpec {
+	out := make(map[string]protocol.MCPSpec, len(mcps))
 	for id, m := range mcps {
-		m.Env = nil
+		m.Env = redactMapValues(m.Env)
+		m.Headers = redactMapValues(m.Headers)
 		out[id] = m
 	}
 	return out
 }
 
+func redactMapValues(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		if strings.TrimSpace(v) == "" {
+			out[k] = ""
+			continue
+		}
+		out[k] = "<redacted>"
+	}
+	return out
+}
+
+// desktopCLIFamily 内置桌面应用与其同家族 CLI 的配对（与 worker 侧 desktop_detect.go 保持一致）。
+var desktopCLIFamily = map[string]string{
+	"antigravity-app": "agy-cli",
+	"chatgpt-desktop": "codex-cli",
+	"zcode-desktop":   "zcode-cli",
+}
+
+// DesktopCLIFamily 返回桌面应用对应的同家族 CLI 工具名（未内置的桌面应用返回空串）。
+func DesktopCLIFamily(desktopApp string) string {
+	return desktopCLIFamily[defaults.CanonicalHarnessName(desktopApp)]
+}
+
+// borrowDesktopModelsLocked 在能力池副本上做桌面模型借用：在线主机上报了可用但模型清单为空的桌面应用时，
+// 自动从集群内任意在线主机同家族 CLI 已探测到的 models 克隆填充；桌面应用自身已上报/配置了 models 的条目绝不覆盖。
+func (s *Control) borrowDesktopModelsLocked(raw map[string][]protocol.HarnessCapability) map[string][]protocol.HarnessCapability {
+	// 同家族 CLI 在集群内探测到的模型清单（跨主机合并去重，保持首次出现顺序）。
+	familyModels := map[string][]protocol.ModelCapability{}
+	seen := map[string]map[string]bool{}
+	for _, hostID := range s.orderedOnlineHostsLocked("") {
+		for _, h := range raw[hostID] {
+			if h.Surface == "desktop" || !h.Available || len(h.Models) == 0 {
+				continue
+			}
+			for _, m := range h.Models {
+				key := defaults.CanonicalModelKey(m.ID)
+				if key == "" || seen[h.Name][key] {
+					continue
+				}
+				if seen[h.Name] == nil {
+					seen[h.Name] = map[string]bool{}
+				}
+				seen[h.Name][key] = true
+				familyModels[h.Name] = append(familyModels[h.Name], m)
+			}
+		}
+	}
+	out := make(map[string][]protocol.HarnessCapability, len(raw))
+	for hostID, list := range raw {
+		if host := s.hosts[hostID]; host.State != protocol.HostOnline && host.State != protocol.HostBusy {
+			out[hostID] = list
+			continue
+		}
+		cloned := slices.Clone(list)
+		changed := false
+		for i := range cloned {
+			if cloned[i].Surface != "desktop" || !cloned[i].Available || len(cloned[i].Models) > 0 {
+				continue
+			}
+			cli := desktopCLIFamily[cloned[i].Name]
+			if cli == "" || len(familyModels[cli]) == 0 {
+				continue
+			}
+			cloned[i].Models = cloneModels(familyModels[cli])
+			changed = true
+		}
+		if changed {
+			out[hostID] = cloned
+		} else {
+			out[hostID] = list
+		}
+	}
+	return out
+}
+
+func cloneModels(in []protocol.ModelCapability) []protocol.ModelCapability {
+	out := make([]protocol.ModelCapability, len(in))
+	for i, m := range in {
+		out[i] = m
+		out[i].ReasoningLevels = slices.Clone(m.ReasoningLevels)
+	}
+	return out
+}
+
 func (s *Control) catalogSnapshot() (map[string]any, error) {
-	agentsV2, aerr := s.loadAgentsV2OrDefault()
-	tpls, terr := s.workflowTemplatesV2()
+	agents, aerr := s.loadAgentsConfigOrDefault()
+	tpls, terr := s.workflowTemplates()
 	if terr != nil && len(tpls) == 0 {
 		tpls = defaults.DefaultWorkflowTemplates()
 	}
 	s.mu.Lock()
-	activePreset := s.effectiveActivePresetLocked(agentsV2)
+	activePreset := s.effectiveActivePresetLocked(agents)
 	harnesses := s.harnessesMapLocked()
 	s.mu.Unlock()
 	out := map[string]any{
 		"active_preset":      activePreset,
-		"presets":            agentsV2.Presets,
-		"model_routing":      agentsV2.ModelRouting,
+		"presets":            agents.Presets,
+		"model_routing":      agents.ModelRouting,
 		"harnesses":          harnesses,
-		"roles_v2":           sanitizeRolesV2(agentsV2.Roles),
-		"heavy_mcps":         sanitizeHeavyMCPs(agentsV2.HeavyMCPs),
+		"roles":              sanitizeRoles(agents.Roles),
+		"mcps":               sanitizeMCPs(agents.MCPs),
 		"workflow_templates": tpls,
 	}
 	if aerr != nil {
-		out["agents_v2_error"] = aerr.Error()
+		out["agents_error"] = aerr.Error()
 	}
 	if terr != nil {
 		out["workflows_error"] = terr.Error()

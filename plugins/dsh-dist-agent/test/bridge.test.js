@@ -132,24 +132,26 @@ test('host tools register on real Cordis context; no orchestration state in plug
   for (const [tool, path] of [['dist_verify','verify'],['dist_diff','diff']]) { await tools.get(tool).execute({project_id:'demo',baseline_commit:'base',candidate_tree_hash:'tree'},exec); assert.equal(f.calls.at(-1).path, '/local/'+path); }
   await tools.get('dist_logs').execute({ dispatch_id: 'd one', file: 'runner.log' }, exec);
   assert.equal(f.calls.at(-1).path, '/local/logs?dispatch_id=d+one&file=runner.log&tail_bytes=32768');
-  await tools.get('dist_workflow').execute({ action: 'init', project_id:'demo' }, exec);
+  await tools.get('dist_workflow').execute({ action: 'triage', workflow_id: 'wf-1', stage_id: 'review', triage_action: 'auto_fix', note: 'retry' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/triage');
+  assert.equal(f.calls.at(-1).body.action, 'auto_fix');
   assert.equal(f.calls.at(-1).body.session_id, 'main-session');
   await tools.get('dist_dispatch').execute({ project_id: 'demo', payload: { prompt: 'fixture' } }, { agent: { session: { header: { id: 'main-session' } } }, signal: new AbortController().signal });
   assert.equal(f.calls.at(-1).body.owner_session_id, 'main-session');
   const remote = ctx.get('distAgent');
   assert.deepEqual(JSON.parse(await remote.state('project_id=demo')).tasks, []);
   await assert.rejects(remote.action('commit', '{}'), /不允许/);
-  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow','preset/active','capabilities/refresh','workflow/plan','workflow/update-node','workflow/start','workflow/triage','workflow/approve']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state?view=registry' : '/local/'+route); }
+  for (const route of ['browse','workspace/refresh','workspace/clean-tmp','workflow/close','workflow/triage','preset/active','capabilities/refresh','workflow/plan','workflow/update-node','workflow/start','workflow/triage','workflow/approve']) { await remote.action(route,'{}'); assert.equal(f.calls.at(-1).path, route==='workspace/refresh' ? '/local/state?view=registry' : '/local/'+route); }
   await remote.action('catalog', '{}'); assert.equal(f.calls.at(-1).path, '/local/catalog');
   await remote.action('settings/update','{"sync_cron":""}'); assert.equal(f.calls.at(-1).path,'/local/settings');
   await remote.action('config/get','{"kind":"agents"}'); assert.equal(f.calls.at(-1).path,'/local/config/agents');
   await remote.action('config/get','{"kind":"workflows"}'); assert.equal(f.calls.at(-1).path,'/local/config/workflows');
   await assert.rejects(remote.action('config/get','{"kind":"control"}'), /不支持的配置类别/);
-  for (const route of ['config/preview','config/save','workflow/preview','extend']) {
+  for (const route of ['config/save','workflow/preview','extend']) {
     await remote.action(route,'{}');
     assert.equal(f.calls.at(-1).path, '/local/'+route);
   }
-  for (const deprecated of ['workflow/rebind', 'entries/probe', 'entries/reload', 'references']) {
+  for (const deprecated of ['workflow/rebind', 'entries/probe', 'entries/reload', 'references', 'config/preview']) {
     await assert.rejects(remote.action(deprecated, '{}'), /不允许/);
   }
   for (const route of ['config/save']) {
@@ -158,7 +160,6 @@ test('host tools register on real Cordis context; no orchestration state in plug
     const invalid = JSON.parse(await remote.action(route, '{"base_revision":"invalid"}'));
     assert.deepEqual(invalid.diagnostics, [{ message: '缺少角色' }]);
   }
-  await assert.rejects(remote.action('config/preview', '{"base_revision":"stale"}'), /外部修改/);
   await remote.action('logs','{"dispatch_id":"dsp-a","file":"result.json"}'); assert.equal(f.calls.at(-1).path,'/local/logs?dispatch_id=dsp-a&file=result.json');
   assert.ok(Object.keys(TYPERT.invocations).length || TYPERT.invocations.length);
 });
@@ -168,14 +169,15 @@ test('CUA uses official MCP content adapter and desktop-only bridge tools with 5
   await applyCUA(ctx, { controlApiUrl: f.url });
   assert.deepEqual([...tools.keys()], ['dist_cua_tools', 'dist_cua_report', 'dist_cua_call']);
   assert.match(tools.get('dist_cua_tools').description, /目标模型与思考档位/);
-  assert.match(tools.get('dist_cua_report').description, /5 步选模点火.*严禁默认模型冒充/);
+  assert.match(tools.get('dist_cua_report').description, /6 步选模与权限点火规程.*严禁默认模型冒充/);
   assert.match(tools.get('dist_cua_call').description, /模型与思考档位选择器/);
   const result = await tools.get('dist_cua_call').execute({ dispatch_id: 'desktop-a', name: 'click', arguments: {} }, { signal: new AbortController().signal });
   assert.equal(result.content[0].text, 'clicked');
   assert.equal(f.calls.at(-1).body.dispatch_id, 'desktop-a');
   const patch = await (await import('node:fs/promises')).readFile(new URL('../presets/dist-cua-igniter.patch.yml', import.meta.url), 'utf8');
   assert.match(patch, /order: 99/);
-  assert.match(patch, /5 步选模点火规矩/);
+  assert.match(patch, /6 步选模与权限点火规程/);
+  assert.match(patch, /launch_app/);
   assert.match(patch, /严禁偷偷用默认模型冒充/);
 });
 test('client contributes a conversation view and right sidebar tab, preserving host navigation', async () => {
@@ -214,9 +216,10 @@ test('package exposes localized bundle and CUA metadata with a valid packaged SV
   const icon = await readFile(new URL('../icon.svg', import.meta.url), 'utf8');
   assert.match(icon, /<svg[^>]+viewBox=/); assert.ok(Buffer.byteLength(icon) < 256 * 1024);
   assert.ok(manifest.files.includes('icon.svg') && manifest.files.includes('locale'));
-  assert.equal(manifest.engines.dsh, '>=0.2.3-alpha.2 <0.4.0-0');
+  assert.equal(manifest.version, '1.5.0');
+  assert.equal(manifest.engines.dsh, '>=0.3.0-rc.1 <0.5.0-0');
   for (const pkg of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-mcp-client', '@deepseek-ai/dsh-typert-protocol']) {
-    assert.match(manifest.peerDependencies[pkg], />=0\.3\.0-rc\.1 <0\.4\.0-0/);
+    assert.match(manifest.peerDependencies[pkg], />=0\.3\.0-rc\.1 <0\.5\.0-0/);
   }
   assert.match(manifest.peerDependencies['@deepseek-ai/cordis'], /^\^4\.2\.0/);
   assert.match(manifest.peerDependencies['@deepseek-ai/schemastery'], /^\^3\.20\.0/);
@@ -418,7 +421,7 @@ test('all orchestration tools describe fields and require only unconditional inp
     dist_mcp_readonly: ['project_id', 'read_only'], dist_freeze: ['baseline_commit', 'project_id', 'task_id'],
     dist_verify: ['baseline_commit', 'candidate_tree_hash', 'project_id'], dist_diff: ['baseline_commit', 'candidate_tree_hash'],
     dist_commit: ['baseline_commit', 'candidate_tree_hash', 'message', 'project_id', 'task_id'], dist_logs: ['dispatch_id'],
-    dist_plan: ['action'], dist_workflow: ['action'],
+    dist_plan: ['action'], dist_workflow: ['action', 'workflow_id'],
     dist_git_status: [], dist_list: [], dist_search: ['query'], dist_read: ['path'], dist_catalog: [], dist_code_tools: [],
   };
   const inspectFields = (properties, path) => {
@@ -438,7 +441,10 @@ test('all orchestration tools describe fields and require only unconditional inp
   assert.deepEqual(dispatch.properties.payload.required, ['prompt']);
   assert.deepEqual(dispatch.properties.payload.properties.completion_mode.enum, ['process_exit', 'hook', 'file_sentinel']);
   assert.match(dispatch.properties.payload.properties.completion_mode.description, /background.*process_exit.*desktop/);
-  assert.match(dispatch.properties.agent_name.description, /background.*必填/);
+  assert.equal(dispatch.properties.agent_name, undefined);
+  for (const key of ['role', 'harness', 'model', 'reasoning']) assert.ok(dispatch.properties[key], key);
+  assert.match(dispatch.properties.model.description, /严禁擅填/);
+  assert.match(dispatch.properties.role.description, /默认只传 role/);
   assert.deepEqual(dispatch.properties.mode.enum, ['background', 'desktop']);
   assert.deepEqual(dispatch.properties.session_mode.enum, ['new', 'new_clean', 'resume']);
   assert.equal(dispatch.properties.title.type, 'string');
@@ -446,10 +452,14 @@ test('all orchestration tools describe fields and require only unconditional inp
   const plan = tools.get('dist_plan').parameters;
   assert.deepEqual(plan.properties.action.enum, ['create', 'escalate', 'update_node', 'start']);
   const workflow = tools.get('dist_workflow').parameters;
-  assert.deepEqual(workflow.properties.action.enum, ['init', 'advance', 'reclassify', 'close', 'start', 'continue', 'retry', 'triage']);
+  // 流程推进由底座自动完成：工具只保留人工关口审批、异常分诊与提前关闭。
+  assert.deepEqual(workflow.properties.action.enum, ['approve', 'triage', 'close']);
+  assert.deepEqual(workflow.properties.decision.enum, ['approve', 'reject', 'skip', 'pause']);
   assert.deepEqual(workflow.properties.triage_action.enum, ['auto_fix', 'dispute', 'ask_user', 'ready_to_deliver', 'takeover']);
-  assert.match(workflow.properties.reason.description, /init\/reclassify 必填/);
-  assert.match(workflow.properties.note.description, /skipped.*必填/);
+  for (const legacy of ['init', 'advance', 'reclassify', 'continue', 'retry', 'level', 'stage_status', 'input']) assert.equal(workflow.properties[legacy], undefined);
+  assert.match(workflow.properties.note.description, /skip.*必填/);
+  assert.match(dispatch.properties.harness.description, /^可选执行工具（CLI 或桌面应用），按 dist_catalog 返回的主机与 Harness 绑定。/);
+  assert.equal(tools.get('dist_dispatch').parameters.properties.executor, undefined);
   const exec = { agent: { session: { header: { id: 'main-session' } } }, signal: new AbortController().signal };
   await tools.get('dist_plan').execute({ action: 'create', project_id: 'demo', template: 'l2-standard', prompt: '调研并出报告' }, exec);
   assert.equal(f.calls.at(-1).path, '/local/workflow/plan');
@@ -471,8 +481,13 @@ test('all orchestration tools describe fields and require only unconditional inp
   assert.equal(f.calls.at(-1).body.action, 'takeover');
   assert.deepEqual(f.calls.at(-1).body.new_target, { model: 'gpt-5.x', reasoning: 'xhigh', harness: 'codex-cli' });
   await assert.rejects(tools.get('dist_workflow').execute({ action: 'triage', workflow_id: 'wf-one' }, exec), /triage_action/);
-  await tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-one' }, exec);
-  await tools.get('dist_workflow').execute({ action: 'advance', workflow_id: 'wf-one', stage_id: 'implement', stage_status: 'done' }, exec);
+  await assert.rejects(tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-one' }, exec), /note/);
+  await tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-one', note: '用户取消' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/close');
+  await tools.get('dist_workflow').execute({ action: 'approve', workflow_id: 'wf-one', stage_id: 'accept', note: '通过验收' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/approve');
+  assert.equal(f.calls.at(-1).body.decision, 'approve');
+  await assert.rejects(tools.get('dist_workflow').execute({ action: 'approve', workflow_id: 'wf-one', decision: 'reject' }, exec), /note/);
   await tools.get('dist_dispatch').execute({ project_id: 'demo', mode: 'desktop', payload: { prompt: 'task', completion_mode: 'hook' } }, exec);
   await tools.get('dist_dispatch').execute({ project_id: 'demo', title: '门禁实现首轮审查', payload: { prompt: 'task' } }, exec);
   assert.equal(f.calls.at(-1).path, '/local/dispatch'); assert.equal(f.calls.at(-1).body.title, '门禁实现首轮审查');
@@ -491,6 +506,8 @@ test('all orchestration tools describe fields and require only unconditional inp
   assert.equal(registered.length, 1); assert.equal(promptSections.length, 0);
   const prompt = registered[0].section.text();
   for (const text of ['remote-<project_id>', 'remote-project', 'dist_plan', 'dist_workflow', 'auto_fix', 'ask_user', 'takeover',
+    '不要先用问答让用户选择模型额度或手选 L1/L2/L3 模板', 'active_preset',
+    '轻读建表、重活委派', '严禁主控自己做大范围源码巡检', '严禁在建计划前擅自手工 dist_dispatch', 'dist_openspec',
     'needs_ignition', 'cua_ignite', '深度调研', '写报告', '非 Git 文件夹',
     'dist_wait', 'dist_logs(tail_bytes)', 'bash: sleep', 'wait_agent', '未确认卡死前',
     '2 分钟内的短任务最多调用 1–2 次 dist_wait', '已派发在途', '自动回调唤醒本会话', '禁止用相同参数连续循环调用 dist_wait', 'waiting_input',
@@ -515,6 +532,18 @@ test('dist_git_status is a concurrency-safe read-only POST to /local/git-status'
   await tool.execute({ project_id: 'demo' }, exec);
   assert.equal(f.calls.at(-1).path, '/local/git-status'); assert.deepEqual(f.calls.at(-1).body, { project_id: 'demo' });
   await assert.rejects(tool.execute({ host_id: 'worker' }, exec), /project_id/);
+  // 跨机工作区内调用 dist_git_status({}) 与 dist_diff({}) 自动默认当前 project_id。
+  f.state.projects = { demo: { id: 'demo', anchor_path: '/projects/demo', primary_host: 'worker' } };
+  await ctx.get('distAgent').action('workspace/refresh', '{}');
+  const wsExec = { signal: new AbortController().signal, agent: { session: { header: { id: 's-1', cwd: '/projects/demo' } } } };
+  await tool.execute({}, wsExec);
+  assert.equal(f.calls.at(-1).path, '/local/git-status');
+  assert.equal(f.calls.at(-1).body.project_id, 'demo');
+  const diffTool = tools.get('dist_diff');
+  await diffTool.execute({ baseline_commit: 'abc', candidate_tree_hash: 'def' }, wsExec);
+  assert.equal(f.calls.at(-1).path, '/local/diff');
+  assert.equal(f.calls.at(-1).body.project_id, 'demo');
+  assert.match(tools.get('dist_list').description, /不能传文件路径/);
 });
 
 test('model logs use bounded tails and status omits static state while Remote keeps it', async t => {
@@ -523,7 +552,7 @@ test('model logs use bounded tails and status omits static state while Remote ke
     tasks: [{ request: { owner_session_id: 'session-a' }, state: 'running' }], workflows: [{ workflow_id: 'wf-one' }], candidates: { demo: { tree_hash: 'tree' } },
     release: { static: 'release' }, assets: { static: 'assets' }, settings: { static: 'settings' }, sync: { static: 'sync' },
     projects: { demo: { id: 'demo', mcp_backend: 'none' } },
-    hosts: { worker: { host_id: 'worker', display_name: '工作机', state: 'busy', os: 'linux', arch: 'amd64', daemon_version: 'dev', binary_hash: 'hash', instance_id: 'process-one', agents: ['dsh'], desktop_capable: false, desktop_paused: false, version_mismatch: false, read_only: {}, notice: '', active_runs: ['too long'.repeat(10000)], mcp_base_url: 'http://remote', sync_hash: 'hash' } },
+    hosts: { worker: { host_id: 'worker', display_name: '工作机', state: 'busy', os: 'linux', arch: 'amd64', daemon_version: 'dev', binary_hash: 'hash', instance_id: 'process-one', harnesses: [{ name: 'dsh', surface: 'cli', driver: 'acp', available: true, status: 'available', models: [{ id: 'glm-5' }] }], desktop_capable: false, desktop_paused: false, version_mismatch: false, read_only: {}, notice: '', active_runs: ['too long'.repeat(10000)], mcp_base_url: 'http://remote', sync_hash: 'hash' } },
   });
   ctx.provide('tools', { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name); } });
   ctx.provide('systemPrompt', { context() {} });
@@ -537,7 +566,7 @@ test('model logs use bounded tails and status omits static state while Remote ke
   const status = await tools.get('dist_status').execute({ project_id: 'demo', owner_session_id: null }, exec);
   assert.equal(f.calls.at(-1).path, '/local/state?project_id=demo&view=summary');
   assert.deepEqual(Object.keys(status).sort(), ['candidates', 'hosts', 'tasks', 'workflows']);
-  const hostKeys = ['host_id', 'display_name', 'state', 'os', 'arch', 'daemon_version', 'binary_hash', 'instance_id', 'agents', 'desktop_capable', 'desktop_paused', 'version_mismatch', 'read_only', 'notice'];
+  const hostKeys = ['host_id', 'display_name', 'state', 'os', 'arch', 'daemon_version', 'binary_hash', 'instance_id', 'harnesses', 'desktop_capable', 'desktop_paused', 'version_mismatch', 'read_only', 'notice'];
   assert.deepEqual(Object.keys(status.hosts.worker).sort(), hostKeys.sort());
   assert.deepEqual(status.tasks, f.state.tasks); assert.deepEqual(status.workflows, f.state.workflows); assert.deepEqual(status.candidates, f.state.candidates);
   assert.ok(JSON.stringify(status).length < 2000);
@@ -699,7 +728,7 @@ test('task transition callbacks wake the owning session by followup and then flu
   const polls = () => f.calls.filter(call => call.path.startsWith('/local/events'));
   assert.equal(polls()[0].path, '/local/events'); assert.equal(polls()[0].body, undefined);
   assert.equal(polls()[1].path, '/local/events?since=0&timeout_sec=25');
-  const base = { project_id: 'demo', workflow_id: 'wf-one', title: '双门禁后端与前端实现', role: 'implementer', phase: 'implement', event: 'completed', summary: '实现完成\n测试通过', session_id: 'agent-session-1', new_tree_hash: 'tree-abc' };
+  const base = { project_id: 'demo', workflow_id: 'wf-one', title: '双门禁后端与前端实现', role: 'implementer', stage_id: 'implement', event: 'completed', summary: '实现完成\n测试通过', session_id: 'agent-session-1', new_tree_hash: 'tree-abc' };
   f.events.push({ ...base, dispatch_id: 'dsp-one', owner_session_id: 'session-owner', state: 'completed', out_of_scope_count: 0 });
   await until(() => flushed.length === 1);
   assert.deepEqual(resolved, ['session-owner']);
@@ -710,7 +739,7 @@ test('task transition callbacks wake the owning session by followup and then flu
   assert.deepEqual(message.source, { kind: 'dist-agent', form: 'notice', summary: '任务 completed：双门禁后端与前端实现' });
   for (const value of [message, message.content, message.content[0], message.source]) assert.ok(Object.isFrozen(value));
   assert.deepEqual(message.content, [{ type: 'text', text }]);
-  for (const part of ['不是用户输入', 'dispatch_id：dsp-one', 'project_id：demo', 'workflow_id：wf-one', 'title：双门禁后端与前端实现', 'role / phase：implementer / implement',
+  for (const part of ['不是用户输入', 'dispatch_id：dsp-one', 'project_id：demo', 'workflow_id：wf-one', 'title：双门禁后端与前端实现', 'role / stage：implementer / implement',
     'state：completed（event：completed）', 'agent_session_id：agent-session-1', 'new_tree_hash：tree-abc', 'out_of_scope_count：0', '实现完成 测试通过',
     'dist_status(dispatch_id)', 'dist_logs', 'resume', 'dist_freeze', 'dist_workflow']) assert.ok(text.includes(part), part);
   assert.ok(!text.includes('needs_input_reason') && !text.includes('error_category'));
@@ -984,8 +1013,8 @@ test('batch callback merges 3 unconsumed events, dedupes batch repeats, and pres
   await until(() => f.events.waiting.length === 1);
   // 连续到达 3 个未消费终态（且 dsp-b1 同任务先 waiting_input 后 completed，按最新 seq 保留）。
   f.events.push({ dispatch_id: 'dsp-b1', owner_session_id: 'session-batch', state: 'waiting_input', event: 'needs_input', title: '后端实现' });
-  f.events.push({ dispatch_id: 'dsp-b1', owner_session_id: 'session-batch', state: 'completed', event: 'completed', title: '后端实现', role: 'implementer', phase: 'implement', session_id: 'as-1', out_of_scope_count: 0, summary: '后端已完成' });
-  f.events.push({ dispatch_id: 'dsp-b2', owner_session_id: 'session-batch', state: 'failed', event: 'failed', title: '单测复验', role: 'tester', phase: 'verify', session_id: 'as-2', out_of_scope_count: 2, error_category: 'quota_exceeded', summary: 'z'.repeat(400) });
+  f.events.push({ dispatch_id: 'dsp-b1', owner_session_id: 'session-batch', state: 'completed', event: 'completed', title: '后端实现', role: 'implementer', stage_id: 'implement', session_id: 'as-1', out_of_scope_count: 0, summary: '后端已完成' });
+  f.events.push({ dispatch_id: 'dsp-b2', owner_session_id: 'session-batch', state: 'failed', event: 'failed', title: '单测复验', role: 'tester', stage_id: 'verify', session_id: 'as-2', out_of_scope_count: 2, error_category: 'quota_exceeded', summary: 'z'.repeat(400) });
   f.events.push({ dispatch_id: 'dsp-b3', owner_session_id: 'session-batch', state: 'paused', event: 'paused', title: '桌面走查', needs_input_reason: '桌面已暂停' });
   await until(() => followups.length === 1 && flushed.length === 1);
   const batch = followups[0], batchText = batch.content[0].text;
@@ -993,13 +1022,13 @@ test('batch callback merges 3 unconsumed events, dedupes batch repeats, and pres
   for (const value of [batch, batch.content, batch.content[0], batch.source]) assert.ok(Object.isFrozen(value));
   assert.deepEqual(batch.source, { kind: 'dist-agent', form: 'notice', summary: '任务状态更新 3 条' });
   for (const part of ['汇总 3 条', '不是用户输入', 'dispatch_id：dsp-b1', 'dispatch_id：dsp-b2', 'dispatch_id：dsp-b3',
-    'title：后端实现', 'role / phase：implementer / implement', 'state：completed（event：completed）', 'agent_session_id：as-1', 'out_of_scope_count：0', '后端已完成',
-    'role / phase：tester / verify', 'state：failed（event：failed）', 'agent_session_id：as-2', 'out_of_scope_count：2', 'error_category：quota_exceeded',
+    'title：后端实现', 'role / stage：implementer / implement', 'state：completed（event：completed）', 'agent_session_id：as-1', 'out_of_scope_count：0', '后端已完成',
+    'role / stage：tester / verify', 'state：failed（event：failed）', 'agent_session_id：as-2', 'out_of_scope_count：2', 'error_category：quota_exceeded',
     'z'.repeat(240) + '…', 'state：paused（event：paused）', 'needs_input_reason：桌面已暂停']) assert.ok(batchText.includes(part), part);
   assert.ok(!batchText.includes('z'.repeat(241)));
   // 批量路径下的 delivered 去重：重复推送同一批事件不得二次投递。
-  f.events.push({ dispatch_id: 'dsp-b1', owner_session_id: 'session-batch', state: 'completed', event: 'completed' });
-  f.events.push({ dispatch_id: 'dsp-b2', owner_session_id: 'session-batch', state: 'failed', event: 'failed' });
+  f.events.push({ dispatch_id: 'dsp-b1', owner_session_id: 'session-batch', state: 'completed', event: 'completed', stage_id: 'implement' });
+  f.events.push({ dispatch_id: 'dsp-b2', owner_session_id: 'session-batch', state: 'failed', event: 'failed', stage_id: 'verify' });
   f.events.push({ dispatch_id: 'dsp-b3', owner_session_id: 'session-batch', state: 'paused', event: 'paused' });
   await new Promise(resolve => setTimeout(resolve, 450));
   assert.equal(followups.length, 1);
@@ -1175,12 +1204,22 @@ test('普通读取不挂载代码 MCP，显式挂载仅作用于当前项目', a
   await tools.get('dist_code_tools').execute({}, exec);
   await tools.get('dist_code_tools').execute({}, exec);
   assert.deepEqual([...servers], ['remote-demo']);
-  await tools.get('dist_workflow').execute({ action: 'init', project_id: 'demo', template: 'read', input: {
-    prompt: 'test', references: ['demo-b'], overrides: { analyst: { preset: 'quick' } },
-  } }, exec);
+  // 计划合成只携带参考项目与口头覆盖，不登记任何参考授权；授权仍由派单时的 references 显式声明。
+  await tools.get('dist_plan').execute({ action: 'create', project_id: 'demo', template: 'read', title: 't', prompt: 'test', references: ['demo-b'], verbal_overrides: { by_stage: { analyst: { preset: 'quick' } } } }, exec);
   assert.equal(refs().length, 0);
-  assert.equal(f.calls.findLast(call => call.path === '/local/workflow').body.input.overrides.analyst.preset, 'quick');
-  await assert.rejects(tools.get('dist_workflow').execute({ action: 'approve' }, exec), /action/);
+  const plan = f.calls.findLast(call => call.path === '/local/workflow/plan').body;
+  assert.deepEqual(plan.references, ['demo-b']);
+  assert.equal(plan.verbal_overrides.by_stage.analyst.preset, 'quick');
+  // dist_workflow 只保留人工关口 / 分诊 / 关闭：审批与关闭各自落到专用路由，缺理由即拒绝。
+  await tools.get('dist_workflow').execute({ action: 'approve', workflow_id: 'wf-1', decision: 'reject', stage_id: 'review' }, exec).catch(error => assert.match(error.message, /note/));
+  await tools.get('dist_workflow').execute({ action: 'approve', workflow_id: 'wf-1', decision: 'approve', stage_id: 'accept', note: 'ok' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/approve');
+  assert.equal(f.calls.at(-1).body.decision, 'approve');
+  await tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-1' }, exec).catch(error => assert.match(error.message, /note/));
+  await tools.get('dist_workflow').execute({ action: 'close', workflow_id: 'wf-1', note: 'cancelled' }, exec);
+  assert.equal(f.calls.at(-1).path, '/local/workflow/close');
+  assert.equal(f.calls.at(-1).body.note, 'cancelled');
+  await assert.rejects(tools.get('dist_workflow').execute({ action: 'approve' }, exec), /workflow_id/);
   assert.deepEqual(JSON.parse(await ctx.get('distAgent').action('workflow/approve', '{}')), { ok: true });
 });
 
@@ -1324,4 +1363,32 @@ test('bridge retries transient outage, skips raw spawn for system service, and m
   assert.deepEqual(spawnCalls[0].args, ['control', '--home', tmpHome, '--managed-by', 'plugin-fallback']);
   assert.equal(spawnCalls[0].opts.env.INVOCATION_ID, undefined);
   assert.equal(spawnCalls[0].opts.env.SYSTEMD_EXEC_PID, undefined);
+});
+
+test('dist_status isolates current session from old terminal history while keeping active cross-session tasks', async t => {
+  const f = await fixture(t), ctx = new Context(), tools = new Map();
+  Object.assign(f.state, {
+    tasks: [
+      { state: 'completed', request: { dispatch_id: 'dsp-mine', owner_session_id: 's-cur', project_id: 'demo' } },
+      { state: 'cancelled', request: { dispatch_id: 'dsp-old-done', owner_session_id: 's-old', project_id: 'demo' } },
+      { state: 'running', request: { dispatch_id: 'dsp-other-live', owner_session_id: 's-other', project_id: 'demo' } },
+    ],
+    workflows: [
+      { workflow_id: 'wf-mine', session_id: 's-cur', status: 'plan_draft' },
+      { workflow_id: 'wf-old-done', session_id: 's-old', status: 'completed' },
+      { workflow_id: 'wf-other-live', session_id: 's-other', status: 'running' },
+    ],
+  });
+  ctx.provide('tools', { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name); } });
+  ctx.provide('systemPrompt', { context() {} });
+  t.after(() => ctx.fiber.dispose());
+  await apply(ctx, Config({ controlApiUrl: f.url, autoStartControl: false }));
+  const exec = { signal: new AbortController().signal, agent: { session: { header: { id: 's-cur', cwd: '/tmp/no-project' } } } };
+  const scoped = await tools.get('dist_status').execute({ project_id: 'demo' }, exec);
+  assert.deepEqual(scoped.tasks.map(x => x.request.dispatch_id), ['dsp-mine', 'dsp-other-live']);
+  assert.deepEqual(scoped.workflows.map(x => x.workflow_id), ['wf-mine', 'wf-other-live']);
+  // 显式 owner_session_id: null 返回全部。
+  const all = await tools.get('dist_status').execute({ project_id: 'demo', owner_session_id: null }, exec);
+  assert.deepEqual(all.tasks.map(x => x.request.dispatch_id), ['dsp-mine', 'dsp-old-done', 'dsp-other-live']);
+  assert.deepEqual(all.workflows.map(x => x.workflow_id), ['wf-mine', 'wf-old-done', 'wf-other-live']);
 });

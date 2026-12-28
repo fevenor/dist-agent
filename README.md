@@ -67,7 +67,7 @@ curl -sS http://127.0.0.1:7701/local/dispatch \
 
 | 文件 | 用法 |
 |---|---|
-| [agents.yaml](configs/agents.example.yaml) | 定义 `model_routing`（模型家族到 CLI/桌面首选工具的配对）、`presets`（默认模型阵容预设）、`heavy_mcps`（按需临时挂载的重型 MCP）和 `roles`（岗位类型、权限与环境装配包）。具体可用模型由工作机自动探测报上来。 |
+| [agents.yaml](configs/agents.example.yaml) | 定义 `model_routing`（模型家族到 CLI/桌面首选工具的配对）、`presets`（默认模型阵容预设）、`mcps`（按需临时挂载的 MCP）和 `roles`（岗位类型、权限与环境装配包）。具体可用模型由工作机自动探测报上来。 |
 | [workflows.yaml](configs/workflows.example.yaml) | 定义不绑死具体模型的流程模板（如 `l1-quick`、`l2-standard`、`l3-full`），支持阶段级 `smoke_check`、`parallel_group`、`human_gate` 与 2 轮熔断。 |
 | [projects.yaml](configs/projects.example.yaml) | 可选例外项目覆盖，标注 `primary_host`、代码 MCP 后端和长期只读参考范围。 |
 | `orchestrator.local.md` | 向跨机工作区的 DSH 主会话补充个人统筹规则。 |
@@ -84,7 +84,7 @@ curl -sS http://127.0.0.1:7701/local/dispatch \
 
 ## 同步和升级
 
-`global-sync/` 放通用规则、Skills（如 `clear-expression`）和重型 MCP 元数据，`walkthrough-sync/` 只放语言偏好 `AGENTS.md`。同步仅原子替换 `synced/<bundle>/`，不修改用户原生配置；启动任务时按次装配（工具自带默认能用 + 防剧透按需屏蔽 + 个人 Skill 注入与重型 MCP 用完即撤）。主控的 `sync_cron` 默认每天 9 点、21 点检查哈希，仅对存在差异的在线主机同步；显式空串关闭定时检查。
+`global-sync/` 放通用规则、Skills（如 `clear-expression`）和按需 MCP 元数据，`walkthrough-sync/` 只放语言偏好 `AGENTS.md`。同步仅原子替换 `synced/<bundle>/`，不修改用户原生配置；启动任务时按次装配（工具自带默认能用 + 防剧透按需屏蔽 + 个人 Skill 注入与按需 MCP 用完即撤）。主控的 `sync_cron` 默认每天 9 点、21 点检查哈希，仅对存在差异的在线主机同步；显式空串关闭定时检查。
 
 ```bash
 dist-agent sync --all

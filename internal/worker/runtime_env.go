@@ -103,18 +103,16 @@ func PrepareAgentRuntime(wHome, hostBundle, agentName, sessionMode, projectDir s
 
 func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string, extraVars map[string]string, plan *protocol.Execution) (AgentRuntime, error) {
 	var out AgentRuntime
-	var assets *protocol.Assets
 	var loadout *protocol.Loadout
 	if plan != nil {
-		assets = plan.Assets
 		loadout = plan.Loadout
 	}
 	zeroSpoiler := hostBundle == "walkthrough"
 	if !zeroSpoiler {
 		if loadout != nil && loadout.Isolation != "" {
-			zeroSpoiler = loadout.Isolation == "zero_spoiler" || loadout.Isolation == "clean"
+			zeroSpoiler = loadout.Isolation == "zero_spoiler"
 		} else if plan != nil && plan.Isolation != "" {
-			zeroSpoiler = plan.Isolation == "zero_spoiler" || plan.Isolation == "clean"
+			zeroSpoiler = plan.Isolation == "zero_spoiler"
 		} else {
 			zeroSpoiler = sessionMode == "new_clean"
 		}
@@ -163,17 +161,16 @@ func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string
 		return out, err
 	}
 
-	mcpDefs, err := loadHeavyMCPDefs(wHome, bundle, extraVars, loadout, zeroSpoiler)
+	mcpDefs, err := loadMCPDefs(wHome, bundle, loadout, zeroSpoiler)
 	if err != nil {
 		return out, err
 	}
-	allowLegacyAll := plan == nil && (kind == "codex" || kind == "dsh")
-	selectedMCPs, mcpSpecs, err := selectRuntimeMCPs(mcpDefs, plan, extraVars, zeroSpoiler, allowLegacyAll)
+	selectedMCPs, mcpSpecs, err := selectRuntimeMCPs(mcpDefs, plan, extraVars, zeroSpoiler)
 	if err != nil {
 		return out, err
 	}
 
-	skillRoot, injectedSkillsText, err := prepareSkillRuntime(wHome, bundle, source, root, assets, loadout, zeroSpoiler)
+	skillRoot, injectedSkillsText, err := prepareSkillRuntime(wHome, bundle, source, root, loadout, zeroSpoiler)
 	if err != nil {
 		return out, err
 	}
@@ -215,7 +212,7 @@ func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string
 			out.Args = append(out.Args, "-c", "project_doc_max_bytes=0")
 		}
 		trust := "trusted"
-		if blockRepo || (assets != nil && !assets.ProjectSkills) {
+		if blockRepo {
 			trust = "untrusted"
 		}
 		text += "\n[projects." + strconv.Quote(projectDir) + "]\ntrust_level = " + strconv.Quote(trust) + "\n" + tables
@@ -269,7 +266,8 @@ func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string
 		out.PromptPrefix = promptPrefix
 		patch := []map[string]any{}
 		skillDirs := []string{skillRoot}
-		if !zeroSpoiler && !blockNative["repo-context"] && (assets == nil || assets.ProjectSkills) {
+		// 项目内技能目录仅在未屏蔽 repo-context / skills 时纳入；角色显式注入的全局技能由 skillRoot 单独链接。
+		if !zeroSpoiler && !blockNative["repo-context"] && !blockNative["skills"] {
 			skillDirs = append(skillDirs, filepath.Join(projectDir, ".agents", "skills"), filepath.Join(projectDir, ".dsh", "skills"))
 		}
 		if plan != nil && plan.Provider != "" {
@@ -300,7 +298,8 @@ func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string
 				map[string]any{"id": "approval", "config": map[string]any{"policy": "never"}},
 			)
 		}
-		needInspect := zeroSpoiler || assets != nil || blockNative["mcp"] || blockNative["hooks"] || blockNative["memory"] || blockNative["memories"]
+		// 带装备包（主控按岗位显式下发资源清单）或需要屏蔽原生能力时，检查 DSH 配置并关闭清单外的外部资源。
+		needInspect := zeroSpoiler || loadout != nil || blockNative["mcp"] || blockNative["hooks"] || blockNative["memory"] || blockNative["memories"]
 		if needInspect {
 			profile := "headless"
 			if isACP {
@@ -388,7 +387,9 @@ func prepareRuntime(wHome, hostBundle, agentName, sessionMode, projectDir string
 	return out, nil
 }
 
-func loadHeavyMCPDefs(wHome, bundle string, extraVars map[string]string, loadout *protocol.Loadout, zeroSpoiler bool) (map[string]map[string]any, error) {
+// loadMCPDefs 汇总本次派单可按需挂载的 MCP 定义：同步包 global-mcp.yaml 里的全部定义，
+// 加上派单 Loadout.MCPSpecs 随单下发的规格（含 streamable-http / sse 的请求头）；零剧透会话一律为空。
+func loadMCPDefs(wHome, bundle string, loadout *protocol.Loadout, zeroSpoiler bool) (map[string]map[string]any, error) {
 	defs := map[string]map[string]any{}
 	if zeroSpoiler {
 		return defs, nil
@@ -410,46 +411,40 @@ func loadHeavyMCPDefs(wHome, bundle string, extraVars map[string]string, loadout
 			defs[name] = normalizeMCPMap(srv)
 		}
 	}
-	mergeHeavySpecMap := func(heavy map[string]protocol.HeavyMCPSpec) error {
-		for name, spec := range heavy {
+	if loadout != nil {
+		for name, spec := range loadout.MCPSpecs {
 			if !defaults.ValidID(name) {
-				return errors.New("非法重型 MCP 标识")
+				return nil, errors.New("非法 MCP 标识")
 			}
-			m := map[string]any{}
-			if spec.Transport != "" {
-				m["transport"] = spec.Transport
-			}
-			if len(spec.Cmd) > 0 {
-				m["command"] = spec.Cmd[0]
-				if len(spec.Cmd) > 1 {
-					m["args"] = spec.Cmd[1:]
-				}
-			}
-			if spec.URL != "" {
-				m["url"] = spec.URL
-			}
-			if len(spec.Env) > 0 {
-				m["env"] = spec.Env
-			}
-			defs[name] = m
-		}
-		return nil
-	}
-	if raw := strings.TrimSpace(extraVars["heavy_mcps_json"]); raw != "" {
-		var heavy map[string]protocol.HeavyMCPSpec
-		if err := json.Unmarshal([]byte(raw), &heavy); err != nil {
-			return nil, fmt.Errorf("解析 heavy_mcps_json 失败: %w", err)
-		}
-		if err := mergeHeavySpecMap(heavy); err != nil {
-			return nil, err
-		}
-	}
-	if loadout != nil && len(loadout.HeavyMCPSpecs) > 0 {
-		if err := mergeHeavySpecMap(loadout.HeavyMCPSpecs); err != nil {
-			return nil, err
+			defs[name] = mcpSpecMap(spec)
 		}
 	}
 	return defs, nil
+}
+
+// mcpSpecMap 把派单下发的 MCP 规格转为各驱动统一消费的 command / args / url / env / headers 映射。
+// 环境变量与请求头里可能带密钥：只在此处进入运行时配置，绝不能写进日志。
+func mcpSpecMap(spec protocol.MCPSpec) map[string]any {
+	m := map[string]any{}
+	if spec.Transport != "" {
+		m["transport"] = spec.Transport
+	}
+	if len(spec.Cmd) > 0 {
+		m["command"] = spec.Cmd[0]
+		if len(spec.Cmd) > 1 {
+			m["args"] = spec.Cmd[1:]
+		}
+	}
+	if spec.URL != "" {
+		m["url"] = spec.URL
+	}
+	if len(spec.Env) > 0 {
+		m["env"] = spec.Env
+	}
+	if len(spec.Headers) > 0 {
+		m["headers"] = spec.Headers
+	}
+	return m
 }
 
 func normalizeMCPMap(src map[string]any) map[string]any {
@@ -457,7 +452,7 @@ func normalizeMCPMap(src map[string]any) map[string]any {
 	for k, v := range src {
 		out[k] = v
 	}
-	// 兼容 HeavyMCPSpec 风格的 cmd 数组，转为 command + args 供 Codex / ACP / DSH 统一消费。
+	// 兼容 cmd 数组写法，转为 command + args 供 Codex / ACP / DSH 统一消费。
 	if _, hasCmd := out["command"]; !hasCmd {
 		if cmdSlice := toStringSlice(out["cmd"]); len(cmdSlice) > 0 {
 			out["command"] = cmdSlice[0]
@@ -469,12 +464,14 @@ func normalizeMCPMap(src map[string]any) map[string]any {
 	return out
 }
 
-func selectRuntimeMCPs(defs map[string]map[string]any, plan *protocol.Execution, extraVars map[string]string, zeroSpoiler, allowLegacyAll bool) (map[string]map[string]any, []acpMCPServerSpec, error) {
+// selectRuntimeMCPs 挑出本次会话真正挂载的 MCP：派单显式声明的 enable_mcps（及其同步资源），加任务专用的只读参考口。
+// 未显式声明时不挂载任何同步 MCP，任务结束随进程一起释放。
+func selectRuntimeMCPs(defs map[string]map[string]any, plan *protocol.Execution, extraVars map[string]string, zeroSpoiler bool) (map[string]map[string]any, []acpMCPServerSpec, error) {
 	selected := map[string]map[string]any{}
 	if zeroSpoiler {
 		return selected, nil, nil
 	}
-	explicitMode := plan != nil && (plan.Loadout != nil || plan.Assets != nil)
+	explicitMode := plan != nil && plan.Loadout != nil
 	if explicitMode {
 		wanted := []string{}
 		seen := map[string]bool{}
@@ -484,25 +481,14 @@ func selectRuntimeMCPs(defs map[string]map[string]any, plan *protocol.Execution,
 				wanted = append(wanted, name)
 			}
 		}
-		if plan.Loadout != nil {
-			for _, name := range plan.Loadout.EnableHeavyMCPs {
-				addName(name)
-			}
-		}
-		if plan.Assets != nil {
-			for _, name := range plan.Assets.MCP {
-				addName(name)
-			}
+		for _, name := range plan.Loadout.EnableMCPs {
+			addName(name)
 		}
 		for _, name := range wanted {
 			if !defaults.ValidID(name) || defs[name] == nil {
-				return nil, nil, fmt.Errorf("同步包或重型 MCP 配置缺少 %q", name)
+				return nil, nil, fmt.Errorf("同步包或 MCP 配置缺少 %q", name)
 			}
 			selected[name] = defs[name]
-		}
-	} else if allowLegacyAll {
-		for k, v := range defs {
-			selected[k] = v
 		}
 	}
 	if extraVars["reference_url"] != "" {
@@ -594,40 +580,21 @@ type injectedSkill struct {
 	Content string
 }
 
-func prepareSkillRuntime(wHome, bundle, source, root string, assets *protocol.Assets, loadout *protocol.Loadout, zeroSpoiler bool) (string, []injectedSkill, error) {
+func prepareSkillRuntime(wHome, bundle, source, root string, loadout *protocol.Loadout, zeroSpoiler bool) (string, []injectedSkill, error) {
 	skillRoot := filepath.Join(source, "skills")
 	if zeroSpoiler {
 		return skillRoot, nil, nil
 	}
 	var injected []injectedSkill
 	seen := map[string]bool{}
-	hasExplicit := (assets != nil) || (loadout != nil && len(loadout.InjectSkills) > 0)
+	hasExplicit := loadout != nil && len(loadout.InjectSkills) > 0
 	if !hasExplicit {
 		return skillRoot, nil, nil
 	}
 	skillRoot = filepath.Join(root, "skills")
-	if assets != nil {
-		for _, name := range assets.Skills {
-			if !defaults.ValidID(name) {
-				return "", nil, errors.New("非法 skill 名称")
-			}
-			dir := filepath.Join(source, "skills", name)
-			skillMD := filepath.Join(dir, "SKILL.md")
-			b, err := os.ReadFile(skillMD)
-			if err != nil {
-				return "", nil, fmt.Errorf("同步包缺少 Skill %q", name)
-			}
-			if err = runtimeLink(dir, filepath.Join(skillRoot, name)); err != nil {
-				return "", nil, err
-			}
-			if !seen[name] {
-				seen[name] = true
-				injected = append(injected, injectedSkill{Name: name, Content: string(b)})
-			}
-		}
-	}
 	if loadout != nil {
-		devSkillsRoot := filepath.Join(wHome, "synced", "dev", "skills")
+		// 注入技能来自当前同步包（dev / walkthrough）的全局技能目录；缺失的技能告警后降级跳过，不阻断派单。
+		devSkillsRoot := filepath.Join(source, "skills")
 		for _, name := range loadout.InjectSkills {
 			if seen[name] {
 				continue

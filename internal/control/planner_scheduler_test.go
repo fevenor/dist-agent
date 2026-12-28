@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +18,7 @@ import (
 	"dist-agent/internal/protocol"
 )
 
-func setupV2PeerControl(t *testing.T, harnesses []protocol.HarnessCapability, onDispatch func(protocol.TaskDispatch) (any, string)) (*Control, *[]protocol.TaskDispatch, *sync.Mutex) {
+func setupPeerControl(t *testing.T, harnesses []protocol.HarnessCapability, onDispatch func(protocol.TaskDispatch) (any, string)) (*Control, *[]protocol.TaskDispatch, *sync.Mutex) {
 	t.Helper()
 	s := testControl(t)
 	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
@@ -71,7 +72,7 @@ func setupV2PeerControl(t *testing.T, harnesses []protocol.HarnessCapability, on
 	return s, &dispatched, &mu
 }
 
-func standardV2Harnesses() []protocol.HarnessCapability {
+func standardHarnesses() []protocol.HarnessCapability {
 	return []protocol.HarnessCapability{
 		{
 			Name: "agy-cli", Driver: "acp", Surface: "cli", Available: true,
@@ -121,8 +122,8 @@ func standardV2Harnesses() []protocol.HarnessCapability {
 }
 
 func TestActivePresetPersistenceCatalogAndCapabilitiesRefresh(t *testing.T) {
-	probed := standardV2Harnesses()
-	s, _, _ := setupV2PeerControl(t, nil, nil)
+	probed := standardHarnesses()
+	s, _, _ := setupPeerControl(t, nil, nil)
 
 	// 清空初始 harnesses，验证 POST /local/capabilities/refresh 主动探测并更新内存清单。
 	s.mu.Lock()
@@ -131,9 +132,9 @@ func TestActivePresetPersistenceCatalogAndCapabilitiesRefresh(t *testing.T) {
 	s.hosts["remote"] = hv
 	s.mu.Unlock()
 
-	// 重新注册一个会返回标准 probed 清单的 peer（setupV2PeerControl 已注册 capabilities.probe）。
+	// 重新注册一个会返回标准探测清单的 peer（setupPeerControl 已注册 capabilities.probe）。
 	_ = probed
-	s2, _, _ := setupV2PeerControl(t, probed, nil)
+	s2, _, _ := setupPeerControl(t, probed, nil)
 	s2.mu.Lock()
 	hv2 := s2.hosts["remote"]
 	hv2.Harnesses = nil
@@ -152,7 +153,7 @@ func TestActivePresetPersistenceCatalogAndCapabilitiesRefresh(t *testing.T) {
 	if cat["active_preset"] != "balanced-mix" {
 		t.Fatalf("expected default active_preset=balanced-mix, got %v", cat["active_preset"])
 	}
-	for _, key := range []string{"presets", "model_routing", "harnesses", "roles_v2", "heavy_mcps", "workflow_templates"} {
+	for _, key := range []string{"presets", "model_routing", "harnesses", "roles", "mcps", "workflow_templates"} {
 		if _, ok := cat[key]; !ok {
 			t.Fatalf("catalog missing %q", key)
 		}
@@ -221,7 +222,7 @@ workflows:
 }
 
 func TestPlannerOverridesAlignmentDesktopWarningAndEscalate(t *testing.T) {
-	s, _, _ := setupV2PeerControl(t, standardV2Harnesses(), nil)
+	s, _, _ := setupPeerControl(t, standardHarnesses(), nil)
 
 	// 注册一个 control-local 普通非 Git 目录，确保不会更改目录权限。
 	localDir := filepath.Join(s.Config.ProjectsRoot, "local-doc")
@@ -229,7 +230,7 @@ func TestPlannerOverridesAlignmentDesktopWarningAndEscalate(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.projects["local-doc"] = defaults.Project{ID: "local-doc", RelPath: "local-doc", PrimaryHost: "control-local"}
-	s.hosts["control-local"] = HostView{State: protocol.HostOnline, HostHello: protocol.HostHello{HostID: "control-local", Harnesses: standardV2Harnesses()}}
+	s.hosts["control-local"] = HostView{State: protocol.HostOnline, HostHello: protocol.HostHello{HostID: "control-local", Harnesses: standardHarnesses()}}
 
 	// 1. 测试三级覆盖（preset < verbal_overrides < node_overrides）、思考档位智能对齐、以及桌面工具缺失 warning 不阻断。
 	planResp := apiStatus(t, s, "POST", "/local/workflow/plan", map[string]any{
@@ -263,8 +264,8 @@ func TestPlannerOverridesAlignmentDesktopWarningAndEscalate(t *testing.T) {
 		t.Fatal(err)
 	}
 	wf := planned.Workflow
-	if wf.Status != "plan_draft" || wf.PlanVersion != 2 {
-		t.Fatalf("expected plan_draft v2, got status=%s plan_version=%d", wf.Status, wf.PlanVersion)
+	if wf.Status != "plan_draft" || wf.Template == "" || wf.ActivePreset == "" {
+		t.Fatalf("expected a plan_draft bound to a template and preset, got %+v", wf)
 	}
 	info, err := os.Stat(localDir)
 	if err != nil || info.Mode().Perm() != 0755 {
@@ -356,7 +357,7 @@ func TestPlannerOverridesAlignmentDesktopWarningAndEscalate(t *testing.T) {
 		Workflow Workflow `json:"workflow"`
 	}
 	_ = json.Unmarshal(l2Resp.Body.Bytes(), &esc)
-	if esc.Workflow.EscalatedFrom != "wf-l1" || esc.Workflow.Input.Scope.BaselineCommit != "abc111" || len(esc.Workflow.LevelHistory) != 1 {
+	if esc.Workflow.EscalatedFrom != "wf-l1" || esc.Workflow.Input.Scope.BaselineCommit != "abc111" || len(esc.Workflow.Escalations) != 1 {
 		t.Fatalf("escalation inheritance broken: %+v", esc.Workflow)
 	}
 	if !strings.Contains(esc.Workflow.Input.Prompt, "src/foo.go") || !strings.Contains(esc.Workflow.Input.Prompt, "发现涉及多个模块接口变更") {
@@ -378,7 +379,7 @@ func emitTaskEvent(s *Control, host string, ev protocol.TaskEvent) {
 }
 
 func TestSchedulerParallelGroupAndCircuitBreaker(t *testing.T) {
-	s, dispatched, dmu := setupV2PeerControl(t, standardV2Harnesses(), nil)
+	s, dispatched, dmu := setupPeerControl(t, standardHarnesses(), nil)
 
 	// 编写一个包含 execute -> parallel(review, walkthrough) -> accept 的紧凑流程进行端到端测试。
 	put(t, filepath.Join(s.Home, "workflows.yaml"), `
@@ -557,7 +558,7 @@ workflows:
 }
 
 func TestSchedulerSmokeCheckDisputeTakeoverAndArchiveCleanup(t *testing.T) {
-	s, dispatched, dmu := setupV2PeerControl(t, standardV2Harnesses(), nil)
+	s, dispatched, dmu := setupPeerControl(t, standardHarnesses(), nil)
 
 	planResp := apiStatus(t, s, "POST", "/local/workflow/plan", map[string]any{
 		"workflow_id":     "wf-l2",
@@ -726,8 +727,22 @@ func TestSchedulerSmokeCheckDisputeTakeoverAndArchiveCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != defaults.ArchiveMaxCount {
-		t.Fatalf("expected archive trimmed to %d, got %d", defaults.ArchiveMaxCount, len(entries))
+	jsonCount := 0
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".json" {
+			jsonCount++
+		}
+	}
+	if jsonCount != defaults.ArchiveMaxCount {
+		t.Fatalf("expected archive trimmed to %d, got %d", defaults.ArchiveMaxCount, jsonCount)
+	}
+	// 阶段完整报告随流程归档到 archive/<workflow_id>/artifacts/，与台账同寿命。
+	report := filepath.Join(archDir, "wf-l2", "artifacts")
+	if _, err := os.Stat(report); err != nil {
+		t.Fatalf("closed workflow must carry its stage reports into the archive: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Home, "workflows", "wf-l2", "artifacts")); !os.IsNotExist(err) {
+		t.Fatal("active artifact dir must be moved, not copied", err)
 	}
 	if _, err := os.Stat(expired); !os.IsNotExist(err) {
 		t.Fatal("expired >7d archive file was not removed")
@@ -737,14 +752,14 @@ func TestSchedulerSmokeCheckDisputeTakeoverAndArchiveCleanup(t *testing.T) {
 	}
 }
 
-func TestCatalogV2CleanAndCompatFieldsAndDirectV2Resolve(t *testing.T) {
+func TestCatalogCleanAndDirectResolve(t *testing.T) {
 	s := testControl(t)
 	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "worker"}
-	// 写入新版 V2 agents.yaml 与 workflows.yaml，验证 /local/catalog 无旧版 syntax_error / workflows_error。
+	// 写入 agents.yaml 与 workflows.yaml，验证 /local/catalog 正确合并用户配置且无配置错误。
 	put(t, filepath.Join(s.Home, "agents.yaml"), `
 model_routing:
   glm: { cli: zcode-cli }
-heavy_mcps:
+mcps:
   playwright:
     transport: stdio
     cmd: ["npx", "-y", "@playwright/mcp"]
@@ -756,7 +771,7 @@ roles:
   implementer:
     label: 执行者
     archetype: execute
-    enable_heavy_mcps: [playwright]
+    enable_mcps: [playwright]
 `)
 	put(t, filepath.Join(s.Home, "workflows.yaml"), `
 workflows:
@@ -794,11 +809,11 @@ workflows:
 		t.Fatalf("catalog failed: %d %s", catResp.Code, catResp.Body.String())
 	}
 	body := catResp.Body.String()
-	if strings.Contains(body, `"syntax_error"`) || strings.Contains(body, `"workflows_error"`) || strings.Contains(body, `"agents_v2_error"`) {
-		t.Fatalf("expected clean V2 catalog without legacy errors, got: %s", body)
+	if strings.Contains(body, `"syntax_error"`) || strings.Contains(body, `"workflows_error"`) || strings.Contains(body, `"agents_error"`) {
+		t.Fatalf("expected clean  catalog without legacy errors, got: %s", body)
 	}
 
-	// 验证 direct resolveExecution 兼容 V2 agents.yaml 并透传 HeavyMCPSpecs。
+	// 验证 direct resolveExecution 兼容  agents.yaml 并透传 MCPSpecs。
 	dispatch := protocol.TaskDispatch{
 		ProjectID:  "demo",
 		TargetHost: "worker",
@@ -806,13 +821,13 @@ workflows:
 		Selection:  protocol.Selection{Preset: "glm-only"},
 	}
 	if err := s.resolveExecution(&dispatch); err != nil {
-		t.Fatalf("resolveExecution V2 failed: %v", err)
+		t.Fatalf("resolveExecution  failed: %v", err)
 	}
-	if dispatch.AgentName != "zcode-cli" || dispatch.Execution == nil || dispatch.Execution.ModelID != "glm-5.4" || dispatch.Execution.Provider != "axonhub" {
-		t.Fatalf("unexpected V2 resolved dispatch: agent=%q exec=%+v", dispatch.AgentName, dispatch.Execution)
+	if dispatch.Harness != "zcode-cli" || dispatch.Execution == nil || dispatch.Execution.ModelID != "glm-5.4" || dispatch.Execution.Provider != "axonhub" {
+		t.Fatalf("unexpected  resolved dispatch: harness=%q exec=%+v", dispatch.Harness, dispatch.Execution)
 	}
-	if dispatch.Execution.Loadout == nil || len(dispatch.Execution.Loadout.HeavyMCPSpecs) != 1 {
-		t.Fatalf("expected HeavyMCPSpecs populated in direct V2 dispatch: %+v", dispatch.Execution.Loadout)
+	if dispatch.Execution.Loadout == nil || len(dispatch.Execution.Loadout.MCPSpecs) != 1 {
+		t.Fatalf("expected MCPSpecs populated in direct  dispatch: %+v", dispatch.Execution.Loadout)
 	}
 
 	// 验证 plan vcs_and_scope、update-node reasoning_level 兼容字段。
@@ -837,7 +852,7 @@ workflows:
 		t.Fatalf("update-node reasoning_level compat failed: %d %s", updResp.Code, updResp.Body.String())
 	}
 
-	// 验证 V2 配置下直派 mode=desktop 携带 model/reasoning/executor 可正确解析桌面目标，且 walkthrough 主机 task_target.zero_spoiler=true。
+	// 验证  配置下直派 mode=desktop 携带 model/reasoning/executor 可正确解析桌面目标，且 walkthrough 主机 task_target.zero_spoiler=true。
 	s.mu.Lock()
 	s.hosts["macos"] = HostView{
 		HostHello: protocol.HostHello{
@@ -864,16 +879,16 @@ workflows:
 		TargetHost: "macos",
 		Mode:       "desktop",
 		Role:       "walkthrough_verifier",
-		Selection:  protocol.Selection{Model: "glm-5.4", Reasoning: "max", Executor: "zcode-desktop"},
+		Selection:  protocol.Selection{Model: "glm-5.4", Reasoning: "max", Harness: "zcode-desktop"},
 	}
 	if err := s.resolveExecution(&deskDispatch); err != nil {
-		t.Fatalf("resolveExecution V2 desktop failed: %v", err)
+		t.Fatalf("resolveExecution  desktop failed: %v", err)
 	}
-	if deskDispatch.AgentName != "" || deskDispatch.Execution == nil || deskDispatch.Execution.Harness != "zcode-desktop" || deskDispatch.Execution.ModelID != "glm-5.4" || deskDispatch.Execution.Reasoning != "max" {
-		t.Fatalf("unexpected V2 desktop dispatch: agent=%q exec=%+v", deskDispatch.AgentName, deskDispatch.Execution)
+	if deskDispatch.Harness != "zcode-desktop" || deskDispatch.Execution == nil || deskDispatch.Execution.Harness != "zcode-desktop" || deskDispatch.Execution.ModelID != "glm-5.4" || deskDispatch.Execution.Reasoning != "max" {
+		t.Fatalf("unexpected  desktop dispatch: harness=%q exec=%+v", deskDispatch.Harness, deskDispatch.Execution)
 	}
 
-	// 验证 POST /local/config/save 校验并保存新版 V2 agents.yaml，且被 /local/catalog 立即读出。
+	// 验证 POST /local/config/save 校验并保存agents.yaml，且被 /local/catalog 立即读出。
 	saveBad := apiStatus(t, s, "POST", "/local/config/save", map[string]any{
 		"kind": "agents",
 		"data": map[string]any{
@@ -883,7 +898,7 @@ workflows:
 		},
 	})
 	if saveBad.Code != 422 {
-		t.Fatalf("expected 422 for invalid V2 zero_spoiler role with skills, got %d %s", saveBad.Code, saveBad.Body.String())
+		t.Fatalf("expected 422 for invalid  zero_spoiler role with skills, got %d %s", saveBad.Code, saveBad.Body.String())
 	}
 	saveOK := apiStatus(t, s, "POST", "/local/config/save", map[string]any{
 		"kind": "agents",
@@ -900,20 +915,20 @@ workflows:
 		},
 	})
 	if saveOK.Code != 200 {
-		t.Fatalf("expected 200 saving V2 agents.yaml, got %d %s", saveOK.Code, saveOK.Body.String())
+		t.Fatalf("expected 200 saving  agents.yaml, got %d %s", saveOK.Code, saveOK.Body.String())
 	}
 	catAfter := apiStatus(t, s, "GET", "/local/catalog", nil)
 	if !strings.Contains(catAfter.Body.String(), `"ui-saved"`) || !strings.Contains(catAfter.Body.String(), `"cli":"dsh"`) {
-		t.Fatalf("catalog did not reflect saved V2 agents.yaml: %s", catAfter.Body.String())
+		t.Fatalf("catalog did not reflect saved  agents.yaml: %s", catAfter.Body.String())
 	}
 
 	// 侧边栏「设置」依据 GET /local/config/agents 的 builtin_presets 禁用内置预设的删除：
 	// 内置预设与用户配置按 ID 合并，删掉后会由内置默认补回；用户自建预设则可真正删除。
 	getResp := apiStatus(t, s, "GET", "/local/config/agents", nil)
 	var got struct {
-		Revision       string            `json:"revision"`
-		BuiltinPresets []string          `json:"builtin_presets"`
-		Data           defaults.AgentsV2 `json:"data"`
+		Revision       string                `json:"revision"`
+		BuiltinPresets []string              `json:"builtin_presets"`
+		Data           defaults.AgentsConfig `json:"data"`
 	}
 	if err := json.Unmarshal(getResp.Body.Bytes(), &got); err != nil || getResp.Code != 200 {
 		t.Fatalf("config/get agents failed: %d %v %s", getResp.Code, err, getResp.Body.String())
@@ -930,7 +945,7 @@ workflows:
 	if rt.Code != 200 {
 		t.Fatalf("expected 200 saving merged data round-trip, got %d %s", rt.Code, rt.Body.String())
 	}
-	merged, _, err := defaults.LoadAgentsV2(s.Home)
+	merged, _, err := defaults.LoadAgentsConfig(s.Home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +1009,7 @@ presets:
 		{"家族推断以模型 ID 为准而非工具默认载体", "", "codebuddy", "glm-5.4", "codebuddy", "glm-5.4", "glm"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dispatch := protocol.TaskDispatch{ProjectID: "demo", TargetHost: "worker", Selection: protocol.Selection{Preset: tc.preset, Executor: tc.executor, Model: tc.model}}
+			dispatch := protocol.TaskDispatch{ProjectID: "demo", TargetHost: "worker", Selection: protocol.Selection{Preset: tc.preset, Harness: tc.executor, Model: tc.model}}
 			if err := s.resolveExecution(&dispatch); err != nil {
 				t.Fatalf("resolveExecution failed: %v", err)
 			}
@@ -1006,7 +1021,7 @@ presets:
 	}
 
 	// 岗位显式指定的工具没有该模型：保留指定工具并给出告警，而不是悄悄换工具。
-	agents, err := s.loadAgentsV2OrDefault()
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		t.Fatalf("load agents: %v", err)
 	}
@@ -1061,8 +1076,8 @@ func TestPanelStateReturnsRecentWorkflows(t *testing.T) {
 		}
 	}
 	fresh := recent[0]
-	if fresh.Input != nil || fresh.Plan != nil || fresh.CatalogHash != "" || fresh.Stages[0].Prompt != "" || fresh.Stages[0].Candidates != nil {
-		t.Fatalf("recent workflow must drop prompt, input, plan snapshot and candidates: %+v", fresh)
+	if fresh.Input != nil || fresh.Stages[0].Prompt != "" || fresh.Stages[0].Candidates != nil || fresh.Stages[0].NodeOverrides != nil {
+		t.Fatalf("recent workflow must drop prompt, input and node binding details: %+v", fresh)
 	}
 	if len(fresh.Stages[0].Result) > 1100 || fresh.Stages[0].Verdict != "pass" || fresh.Stages[0].ModelID != "glm-5.4" || fresh.Title != "流程 wf-fresh" {
 		t.Fatalf("recent workflow must keep truncated stage results: %+v", fresh.Stages[0])
@@ -1287,5 +1302,376 @@ func TestCrossHostRoutingAndWorkflowPreview(t *testing.T) {
 	}
 	if !foundMacWalk {
 		t.Fatalf("panel workflow_previews did not route walkthrough to macos: %+v", pL3)
+	}
+}
+
+func TestClusterPoolLendsDesktopModelsToPureDesktopHosts(t *testing.T) {
+	s := routeControl(t)
+	apps := func(models ...protocol.ModelCapability) []protocol.HarnessCapability {
+		list := []protocol.HarnessCapability{}
+		for _, name := range []string{"antigravity-app", "chatgpt-desktop", "zcode-desktop"} {
+			h := protocol.HarnessCapability{Name: name, Driver: "cua-desktop", Surface: "desktop", Available: true, Status: "available"}
+			if name == "chatgpt-desktop" && len(models) > 0 {
+				h.Models = models
+			}
+			list = append(list, h)
+		}
+		return list
+	}
+	s.hosts["macos"] = HostView{State: protocol.HostOnline, HostHello: protocol.HostHello{HostID: "macos", Harnesses: apps()}}
+	s.hosts["win-pc"] = HostView{State: protocol.HostOnline, HostHello: protocol.HostHello{HostID: "win-pc", Harnesses: apps(protocol.ModelCapability{ID: "explicit-model", Label: "Explicit"})}}
+	s.hosts["offline"] = HostView{State: protocol.HostOffline, HostHello: protocol.HostHello{HostID: "offline", Harnesses: apps()}}
+	s.mu.Lock()
+	pool := s.harnessesMapLocked()
+	raw := s.rawHarnessesMapLocked()
+	s.mu.Unlock()
+	modelIDs := func(list []protocol.HarnessCapability, name string) []string {
+		for _, h := range list {
+			if h.Name == name {
+				ids := []string{}
+				for _, m := range h.Models {
+					ids = append(ids, m.ID)
+				}
+				return ids
+			}
+		}
+		return []string{"<missing>"}
+	}
+	// 纯桌面机零手抄：三款桌面应用按家族借用集群内 CLI 的最新探测结果。
+	for app, cli := range map[string]string{"antigravity-app": "gemini-helium", "chatgpt-desktop": "gpt-6.3-astra", "zcode-desktop": "glm-5.4"} {
+		if got := modelIDs(pool["macos"], app); !slices.Equal(got, []string{cli}) {
+			t.Fatalf("macos %s must borrow %s models, got %v", app, cli, got)
+		}
+	}
+	// 显式配置的模型绝不覆盖；离线主机不参与借用；原始上报数据不被改写。
+	if got := modelIDs(pool["win-pc"], "chatgpt-desktop"); !slices.Equal(got, []string{"explicit-model"}) {
+		t.Fatalf("explicit desktop models must never be overridden, got %v", got)
+	}
+	if got := modelIDs(pool["win-pc"], "antigravity-app"); !slices.Equal(got, []string{"gemini-helium"}) {
+		t.Fatalf("other apps on the same host still borrow, got %v", got)
+	}
+	if got := modelIDs(pool["offline"], "zcode-desktop"); len(got) != 0 {
+		t.Fatalf("offline hosts must not borrow, got %v", got)
+	}
+	if got := modelIDs(raw["macos"], "antigravity-app"); len(got) != 0 {
+		t.Fatalf("raw pool must stay untouched, got %v", got)
+	}
+	// 目录、预览与计划合成共用同一套借用后的能力池。
+	catResp := apiStatus(t, s, "GET", "/local/catalog", nil)
+	if catResp.Code != 200 || !strings.Contains(catResp.Body.String(), `"gemini-helium"`) {
+		t.Fatalf("catalog must expose borrowed desktop models: %d %s", catResp.Code, catResp.Body.String())
+	}
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "macos"}
+	preview, err := s.PreviewWorkflow(WorkflowPreviewRequest{ProjectID: "demo", Template: "l3-full"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stage WorkflowPreviewStage
+	for _, cand := range preview.Templates["l3-full"].Stages {
+		if cand.ID == "ui_design" {
+			stage = cand
+		}
+	}
+	if stage.ID != "ui_design" || stage.HostID != "macos" || stage.Harness != "antigravity-app" || stage.ModelID != "gemini-helium" || stage.Warning != "" {
+		t.Fatalf("desktop stage must resolve against borrowed models without warning: %+v", stage)
+	}
+	// 面板状态里的主机清单同样走借用后的能力池，纯桌面机的桌面应用不在主机卡里显示成「未就绪」。
+	stateResp := apiStatus(t, s, "GET", "/local/state?view=panel", nil)
+	var state struct {
+		Hosts map[string]HostView `json:"hosts"`
+	}
+	if err := json.Unmarshal(stateResp.Body.Bytes(), &state); err != nil || stateResp.Code != 200 {
+		t.Fatalf("panel state must be valid JSON: %d %v", stateResp.Code, err)
+	}
+	macos, ok := state.Hosts["macos"]
+	if !ok {
+		t.Fatalf("panel state must list macos: %+v", state.Hosts)
+	}
+	if got := modelIDs(macos.Harnesses, "zcode-desktop"); !slices.Equal(got, []string{"glm-5.4"}) {
+		t.Fatalf("panel host card must show borrowed desktop models, got %v", got)
+	}
+	if got := modelIDs(state.Hosts["offline"].Harnesses, "zcode-desktop"); len(got) != 0 {
+		t.Fatalf("offline host must keep its raw models in panel state, got %v", got)
+	}
+	s.mu.Lock()
+	stored := modelIDs(s.hosts["macos"].Harnesses, "zcode-desktop")
+	s.mu.Unlock()
+	if len(stored) != 0 {
+		t.Fatalf("serving panel state must not rewrite the stored hello payload, got %v", stored)
+	}
+}
+
+// bindRole 按默认预设解析单个岗位阶段的执行选型（可在显式主机下调用），返回绑定后的阶段。
+func bindRole(t *testing.T, s *Control, roleID, explicitHost string) WorkflowStage {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	agents, _, err := defaults.LoadAgentsConfig(s.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := agents.Roles[roleID]
+	st := WorkflowStage{ID: "stage", Role: roleID, Surface: role.Surface}
+	if err := s.resolveStageBindingLocked(agents, "balanced-mix", nil, &st, role, s.defaultPlanHostLocked("demo", explicitHost), explicitHost != "", false); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestPreferredHostResolvesBeforeAutoPolicy(t *testing.T) {
+	s := routeControl(t)
+	second := s.hosts["remote"]
+	second.HostID = "another"
+	s.hosts["another"] = second
+	third := s.hosts["remote"]
+	third.HostID = "third"
+	s.hosts["third"] = third
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	put(t, filepath.Join(s.Home, "agents.yaml"), `
+roles:
+  analyst:
+    label: 需求分析者
+    archetype: plan
+    surface: cli
+    read_only: true
+    preferred_host: another
+`)
+	// 1. 偏好主机在线且具备目标工具/模型：直接使用，优先于项目主工作机与自动策略。
+	if st := bindRole(t, s, "analyst", ""); st.HostID != "another" || st.Harness != "agy-cli" || st.ModelID != "gemini-helium" || st.Warning != "" {
+		t.Fatalf("preferred host must win over auto policy: %+v", st)
+	}
+	// 2. 偏好主机离线：告警说明原因并回退自动选机（项目主工作机 remote）。
+	offline := second
+	offline.State = protocol.HostOffline
+	s.hosts["another"] = offline
+	st := bindRole(t, s, "analyst", "")
+	if st.HostID != "remote" || !strings.Contains(st.Warning, "岗位偏好主机 another 当前离线") || st.WarningLevel != "warn" {
+		t.Fatalf("offline preferred host must fall back with an explicit warning: %+v", st)
+	}
+	if len(st.Candidates) == 0 || st.Candidates[0].HostID != "remote" {
+		t.Fatalf("fallback must list hosts that satisfy the target: %+v", st.Candidates)
+	}
+	// 3. 偏好主机在线但缺少目标工具：告警指出缺少的能力，并回退到具备能力的在线主机。
+	online := second
+	online.State = protocol.HostOnline
+	online.Harnesses = []protocol.HarnessCapability{{Name: "codex-cli", Driver: "codex", Surface: "cli", Available: true, Models: []protocol.ModelCapability{{ID: "gpt-6.3-astra"}}}}
+	s.hosts["another"] = online
+	st = bindRole(t, s, "analyst", "")
+	if st.HostID != "remote" || !strings.Contains(st.Warning, "岗位偏好主机 another 缺少 cli 运行面所需的 agy-cli / gemini-helium") {
+		t.Fatalf("incapable preferred host must explain what is missing: %+v", st)
+	}
+	// 4. 单步显式主机覆写优先于岗位偏好。
+	s.hosts["another"] = second
+	if st := bindRole(t, s, "analyst", "third"); st.HostID != "third" || st.Warning != "" {
+		t.Fatalf("explicit host must override preferred_host: %+v", st)
+	}
+	// 5. 未配置 preferred_host 的岗位走自动策略：项目主工作机优先。
+	if st := bindRole(t, s, "implementer", ""); st.HostID != "remote" {
+		t.Fatalf("roles without preference must start from the project primary host: %+v", st)
+	}
+	// 预览与计划合成对偏好主机给出同一结论。
+	preview, err := s.PreviewWorkflow(WorkflowPreviewRequest{ProjectID: "demo", Template: "l2-standard"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stage := preview.Templates["l2-standard"].Stages[0]; stage.Role != "analyst" || stage.HostID != "another" || stage.Warning != "" {
+		t.Fatalf("preview must reflect preferred_host: %+v", stage)
+	}
+	f, err := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{ProjectID: "demo", Title: "t", Prompt: "p", Template: "l2-standard"})
+	if err != nil || f.Stages[0].HostID != "another" {
+		t.Fatalf("plan must reflect preferred_host: %+v %v", f.Stages[0], err)
+	}
+}
+
+func desktopHost(id, bundle string, apps ...protocol.HarnessCapability) HostView {
+	return HostView{State: protocol.HostOnline, SyncBundle: bundle, HostHello: protocol.HostHello{HostID: id, Harnesses: apps}}
+}
+
+func TestDesktopHostPolicyFollowsIsolationDiscipline(t *testing.T) {
+	s := routeControl(t)
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	apps := func() []protocol.HarnessCapability {
+		return []protocol.HarnessCapability{
+			{Name: "antigravity-app", Driver: "cua-desktop", Surface: "desktop", Available: true, Models: []protocol.ModelCapability{{ID: "gemini-helium"}}},
+			{Name: "chatgpt-desktop", Driver: "cua-desktop", Surface: "desktop", Available: true, Models: []protocol.ModelCapability{{ID: "gpt-6.3-astra"}}},
+		}
+	}
+	s.hosts["macos"] = desktopHost("macos", "walkthrough", apps()...)
+	s.hosts["win-pc"] = desktopHost("win-pc", "dev", apps()...)
+	s.hosts["control-local"] = desktopHost("control-local", "dev", apps()...)
+	// 非零剧透桌面岗（ui_designer）：主控本机优先；零剧透盲测（walkthrough_verifier）：walkthrough 同步包主机优先。
+	if st := bindRole(t, s, "ui_designer", ""); st.HostID != "control-local" || st.Harness != "antigravity-app" || st.Warning != "" {
+		t.Fatalf("ui_designer must default to control-local: %+v", st)
+	}
+	if st := bindRole(t, s, "walkthrough_verifier", ""); st.HostID != "macos" || st.Harness != "chatgpt-desktop" || st.Warning != "" {
+		t.Fatalf("zero_spoiler desktop stage must default to the walkthrough host: %+v", st)
+	}
+	// 主控本机不在线：非零剧透桌面岗退到其他非 walkthrough 桌面主机，而不是占用盲测机。
+	local := s.hosts["control-local"]
+	local.State = protocol.HostOffline
+	s.hosts["control-local"] = local
+	if st := bindRole(t, s, "ui_designer", ""); st.HostID != "win-pc" {
+		t.Fatalf("ui_designer must prefer non-walkthrough desktop hosts: %+v", st)
+	}
+	// 只剩盲测机在线时才回退到它。
+	pc := s.hosts["win-pc"]
+	pc.State = protocol.HostOffline
+	s.hosts["win-pc"] = pc
+	if st := bindRole(t, s, "ui_designer", ""); st.HostID != "macos" {
+		t.Fatalf("ui_designer must fall back to the walkthrough host only when nothing else is online: %+v", st)
+	}
+	// 岗位 preferred_host 对桌面岗同样生效（优先于 control-local 默认）。
+	put(t, filepath.Join(s.Home, "agents.yaml"), "roles:\n  ui_designer:\n    preferred_host: win-pc\n")
+	s.hosts["win-pc"] = desktopHost("win-pc", "dev", apps()...)
+	s.hosts["control-local"] = desktopHost("control-local", "dev", apps()...)
+	if st := bindRole(t, s, "ui_designer", ""); st.HostID != "win-pc" || st.Warning != "" {
+		t.Fatalf("preferred_host must win for desktop roles too: %+v", st)
+	}
+}
+
+func TestPreferredHostEdgeCases(t *testing.T) {
+	// 1. 偏好主机离线且回退桌面主机也触发缺失桌面工具/模型告警（早退分支）：仍须保留偏好主机离线原因。
+	s := routeControl(t)
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	s.hosts["win-pc"] = HostView{State: protocol.HostOffline, SyncBundle: "dev", HostHello: protocol.HostHello{HostID: "win-pc"}}
+	s.hosts["macos"] = desktopHost("macos", "walkthrough",
+		protocol.HarnessCapability{Name: "antigravity-app", Driver: "cua-desktop", Surface: "desktop", Available: true, Models: []protocol.ModelCapability{{ID: "other-model"}}},
+	)
+	put(t, filepath.Join(s.Home, "agents.yaml"), "roles:\n  ui_designer:\n    preferred_host: win-pc\n")
+	st := bindRole(t, s, "ui_designer", "")
+	if st.WarningLevel != "warn" || !strings.Contains(st.Warning, "岗位偏好主机 win-pc 当前离线") || !strings.Contains(st.Warning, "未探测到模型") {
+		t.Fatalf("early-return desktop warning must preserve preferred host offline reason: %+v", st)
+	}
+
+	// 2. 未锁死工具时，偏好主机没有默认路由工具（agy-cli），但同运行面替代工具提供目标模型（gemini-helium）：仍命中偏好主机。
+	s2 := routeControl(t)
+	s2.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	alt := HostView{State: protocol.HostOnline, HostHello: protocol.HostHello{HostID: "alt", Harnesses: []protocol.HarnessCapability{
+		{Name: "dsh", Driver: "acp", Surface: "cli", Available: true, Models: []protocol.ModelCapability{{ID: "gemini-helium", Label: "Gemini Helium", ReasoningLevels: []string{"low", "medium", "high"}}}},
+	}}}
+	s2.hosts["alt"] = alt
+	put(t, filepath.Join(s2.Home, "agents.yaml"), "roles:\n  analyst:\n    preferred_host: alt\n")
+	st2 := bindRole(t, s2, "analyst", "")
+	if st2.HostID != "alt" || st2.Harness != "dsh" || st2.ModelID != "gemini-helium" || st2.Warning != "" {
+		t.Fatalf("preferred host with alternative same-surface harness providing the model must be selected: %+v", st2)
+	}
+}
+
+func TestModelOverrideInfersFamilyForRouting(t *testing.T) {
+	s := routeControl(t)
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	agents, _, err := defaults.LoadAgentsConfig(s.Home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1. 仅传 role=reviewer（不覆盖 model）：保持 balanced-mix 的 deepseek + codebuddy。
+	qDefault := protocol.TaskDispatch{ProjectID: "demo", TargetHost: "remote", Role: "reviewer", Mode: "background"}
+	if err := s.routeLocked(agents, &qDefault); err != nil {
+		t.Fatal(err)
+	}
+	if qDefault.Execution.Harness != "codebuddy" || qDefault.Execution.Model != "deepseek" || qDefault.Execution.ModelID != "deepseek-v4.1-flash" {
+		t.Fatalf("default reviewer route mismatch: %+v", qDefault.Execution)
+	}
+	// 2. role=reviewer + model=glm-5.4（未传 harness）：重推模型族为 glm 并按路由派往 zcode-cli，不误派 codebuddy。
+	qOverride := protocol.TaskDispatch{
+		ProjectID: "demo", TargetHost: "remote", Role: "reviewer", Mode: "background",
+		Selection: protocol.Selection{Model: "glm-5.4"},
+	}
+	if err := s.routeLocked(agents, &qOverride); err != nil {
+		t.Fatal(err)
+	}
+	if qOverride.Execution.Harness != "zcode-cli" || qOverride.Execution.Model != "glm" || qOverride.Execution.ModelID != "glm-5.4" {
+		t.Fatalf("model override must infer glm family and route to zcode-cli: %+v", qOverride.Execution)
+	}
+	// 3. role=reviewer + model=glm-5.4 + harness=codebuddy：尊重显式 harness，但 Model 仍为 glm。
+	h := s.hosts["remote"]
+	for i := range h.Harnesses {
+		if h.Harnesses[i].Name == "codebuddy" {
+			h.Harnesses[i].Models = append(h.Harnesses[i].Models, protocol.ModelCapability{ID: "glm-5.4", Label: "GLM-5.4", ReasoningLevels: []string{"low", "high", "max"}})
+		}
+	}
+	s.hosts["remote"] = h
+	qPinned := protocol.TaskDispatch{
+		ProjectID: "demo", TargetHost: "remote", Role: "reviewer", Mode: "background",
+		Selection: protocol.Selection{Model: "glm-5.4", Harness: "codebuddy"},
+	}
+	if err := s.routeLocked(agents, &qPinned); err != nil {
+		t.Fatal(err)
+	}
+	if qPinned.Execution.Harness != "codebuddy" || qPinned.Execution.Model != "glm" || qPinned.Execution.ModelID != "glm-5.4" {
+		t.Fatalf("explicit harness must be honored with inferred glm family: %+v", qPinned.Execution)
+	}
+}
+
+func TestAutoExtendActiveTasksAndSkipStalled(t *testing.T) {
+	now := time.Now().UTC()
+	var extendCalls []protocol.ExtendRequest
+	var emu sync.Mutex
+	s := testControl(t)
+	s.projects["demo"] = defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
+	scriptedPeer(t, s, "remote", func(m protocol.Envelope) (any, string, bool) {
+		if m.Type == "task.extend" {
+			var req protocol.ExtendRequest
+			if err := json.Unmarshal(m.Payload, &req); err != nil {
+				return nil, err.Error(), false
+			}
+			emu.Lock()
+			extendCalls = append(extendCalls, req)
+			emu.Unlock()
+			return protocol.ExtendResponse{
+				OK:               true,
+				DispatchID:       req.DispatchID,
+				OperationID:      req.OperationID,
+				DeadlineAt:       now.Add(time.Duration(req.AddSec) * time.Second),
+				DeadlineRevision: req.ExpectedRevision + 1,
+			}, "", false
+		}
+		return map[string]any{"ok": true}, "", false
+	})
+	s.mu.Lock()
+	s.Config.NoProgressMin = 10
+	h := s.hosts["remote"]
+	h.Capabilities = []string{"acp", "task_extend"}
+	s.hosts["remote"] = h
+	s.tasks["dsp-active"] = TaskView{
+		State: protocol.StateRunning,
+		Request: protocol.TaskDispatch{
+			DispatchID: "dsp-active", ProjectID: "demo", TargetHost: "remote", Mode: "background",
+		},
+		DeadlineAt:       now.Add(90 * time.Second),
+		DeadlineRevision: 1,
+		LastProgressAt:   now.Add(-30 * time.Second),
+	}
+	s.tasks["dsp-stalled"] = TaskView{
+		State: protocol.StateRunning,
+		Request: protocol.TaskDispatch{
+			DispatchID: "dsp-stalled", ProjectID: "demo", TargetHost: "remote", Mode: "background",
+		},
+		DeadlineAt:       now.Add(90 * time.Second),
+		DeadlineRevision: 1,
+		LastProgressAt:   now.Add(-15 * time.Minute),
+	}
+	s.mu.Unlock()
+
+	// 连续调用 3 次（每次模拟临近截止）：活跃任务最多续期 2 次，停滞任务一次都不续期。
+	for i := 0; i < 3; i++ {
+		s.mu.Lock()
+		tv := s.tasks["dsp-active"]
+		tv.DeadlineAt = now.Add(60 * time.Second)
+		s.tasks["dsp-active"] = tv
+		s.mu.Unlock()
+		s.checkAutoExtend(context.Background(), now)
+	}
+	emu.Lock()
+	defer emu.Unlock()
+	if len(extendCalls) != autoExtendMaxCount {
+		t.Fatalf("expected exactly %d auto-extend calls, got %d: %+v", autoExtendMaxCount, len(extendCalls), extendCalls)
+	}
+	for _, call := range extendCalls {
+		if call.DispatchID != "dsp-active" || call.AddSec != autoExtendStepSec {
+			t.Fatalf("unexpected auto-extend call: %+v", call)
+		}
 	}
 }

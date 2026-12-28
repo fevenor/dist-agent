@@ -58,77 +58,34 @@ type UpdateNodeRequest struct {
 	HostID         string `json:"host_id,omitempty"`
 }
 
-type rawWorkflowStageYAML struct {
-	ID            string `yaml:"id"`
-	Label         string `yaml:"label,omitempty"`
-	Role          string `yaml:"role,omitempty"`
-	HumanGate     string `yaml:"human_gate,omitempty"`
-	OptionalWhen  string `yaml:"optional_when,omitempty"`
-	ParallelGroup string `yaml:"parallel_group,omitempty"`
-	FreezeTree    bool   `yaml:"freeze_tree,omitempty"`
-	SmokeCheck    bool   `yaml:"smoke_check,omitempty"`
-	TimeoutSec    int    `yaml:"timeout_sec,omitempty"`
-	Prompt        string `yaml:"prompt,omitempty"`
-	Decision      string `yaml:"decision,omitempty"`
-	Independent   bool   `yaml:"independent,omitempty"`
-	ReadOnly      bool   `yaml:"read_only,omitempty"`
-	Freeze        bool   `yaml:"freeze,omitempty"`
-}
-
-type rawWorkflowYAML struct {
-	Label        string                 `yaml:"label,omitempty"`
-	MaxFixRounds int                    `yaml:"max_fix_rounds,omitempty"`
-	Mode         string                 `yaml:"mode,omitempty"`
-	Stages       []rawWorkflowStageYAML `yaml:"stages"`
-}
-
-// workflowTemplatesV2 合并内置 DefaultWorkflowTemplates 与用户 workflows.yaml（若存在）。
-func (s *Control) workflowTemplatesV2() (map[string]defaults.WorkflowTemplate, error) {
+// workflowTemplates 合并内置 DefaultWorkflowTemplates 与用户 workflows.yaml（若存在），并交叉校验阶段引用的岗位已定义。
+func (s *Control) workflowTemplates() (map[string]defaults.WorkflowTemplate, error) {
 	merged := defaults.DefaultWorkflowTemplates()
 	var file struct {
-		Workflows map[string]rawWorkflowYAML `yaml:"workflows"`
+		Workflows map[string]defaults.WorkflowTemplate `yaml:"workflows"`
 	}
 	if err := defaults.ReadOptional(s.Home, "workflows.yaml", &file); err != nil {
 		return merged, err
 	}
-	for name, raw := range file.Workflows {
-		if !defaults.ValidID(name) || len(raw.Stages) == 0 || len(raw.Stages) > 32 {
-			return merged, fmt.Errorf("流程模板 %q 名称或阶段数无效", name)
+	agents, _, _ := defaults.LoadAgentsConfig(s.Home)
+	for name, tpl := range file.Workflows {
+		if err := defaults.ValidateWorkflowTemplate(name, tpl); err != nil {
+			return merged, err
 		}
-		tpl := defaults.WorkflowTemplate{
-			Label:        raw.Label,
-			MaxFixRounds: raw.MaxFixRounds,
-			Stages:       make([]defaults.WorkflowStageTemplate, 0, len(raw.Stages)),
+		for _, stage := range tpl.Stages {
+			if stage.Role != "" {
+				if _, ok := lookupRole(agents, stage.Role); !ok {
+					return merged, fmt.Errorf("workflows.%s 阶段 %s 引用了未定义岗位角色 %q", name, stage.ID, stage.Role)
+				}
+			}
 		}
 		if tpl.Label == "" {
 			tpl.Label = name
 		}
-		seen := map[string]bool{}
-		for _, st := range raw.Stages {
-			if !defaults.ValidID(st.ID) || seen[st.ID] || len(st.Prompt) > 8192 || st.TimeoutSec < 0 {
-				return merged, fmt.Errorf("流程模板 %s 的阶段 %q 配置无效", name, st.ID)
+		for i := range tpl.Stages {
+			if tpl.Stages[i].Label == "" {
+				tpl.Stages[i].Label = tpl.Stages[i].ID
 			}
-			seen[st.ID] = true
-			label := st.Label
-			if label == "" {
-				label = st.ID
-			}
-			humanGate := st.HumanGate
-			if humanGate == "" && st.Decision == "user" && st.Role == "" {
-				humanGate = "accept"
-			}
-			tpl.Stages = append(tpl.Stages, defaults.WorkflowStageTemplate{
-				ID:            st.ID,
-				Label:         label,
-				Role:          st.Role,
-				HumanGate:     humanGate,
-				OptionalWhen:  st.OptionalWhen,
-				ParallelGroup: st.ParallelGroup,
-				FreezeTree:    st.FreezeTree || st.Freeze,
-				SmokeCheck:    st.SmokeCheck,
-				TimeoutSec:    st.TimeoutSec,
-				Prompt:        st.Prompt,
-			})
 		}
 		merged[name] = tpl
 	}
@@ -210,6 +167,16 @@ func alignReasoning(requested string, supported []string, defaultLevel string) (
 	return best, fmt.Sprintf("思考档位 %s 已自动对齐为 %s（模型支持：%s）", req, best, strings.Join(supported, "/"))
 }
 
+func mergeSlotTargetWithRouting(base, ov defaults.SlotTarget, routing map[string]defaults.ModelCarrier) defaults.SlotTarget {
+	// 仅覆盖具体模型而未指定模型族时，按模型名重推家族，防止沿用旧槽位的家族路由把模型派错工具。
+	if ov.Model != "" && ov.ModelFamily == "" {
+		if inferred := inferModelFamily(routing, "", ov.Model, ""); inferred != "" {
+			ov.ModelFamily = inferred
+		}
+	}
+	return mergeSlotTarget(base, ov)
+}
+
 func mergeSlotTarget(base, ov defaults.SlotTarget) defaults.SlotTarget {
 	if ov.ModelFamily != "" {
 		if base.ModelFamily != "" && !strings.EqualFold(ov.ModelFamily, base.ModelFamily) {
@@ -234,21 +201,11 @@ func mergeSlotTarget(base, ov defaults.SlotTarget) defaults.SlotTarget {
 	return base
 }
 
-func lookupRoleV2(agents defaults.AgentsV2, roleName string) (defaults.RoleV2, bool) {
+func lookupRole(agents defaults.AgentsConfig, roleName string) (defaults.RoleConfig, bool) {
 	if r, ok := agents.Roles[roleName]; ok {
 		return r, true
 	}
-	if roleName == "executor" {
-		if r, ok := agents.Roles["implementer"]; ok {
-			return r, true
-		}
-	}
-	if roleName == "implementer" {
-		if r, ok := agents.Roles["executor"]; ok {
-			return r, true
-		}
-	}
-	return defaults.RoleV2{}, false
+	return defaults.RoleConfig{}, false
 }
 
 func deriveDriverFromHarness(harness, surface string) string {
@@ -593,25 +550,104 @@ func findCLIHost(onlineHosts []string, harnessesByHost map[string][]protocol.Har
 	return "", ""
 }
 
+// hostSatisfiesTarget 判定主机能力池是否具备阶段所需的运行面与工具/模型：模型清单为空视为未知（交由探测后补齐）。
+// 未锁死工具且指定了具体模型时，同运行面其他可用工具提供该模型也视为满足。
+func hostSatisfiesTarget(pool []protocol.HarnessCapability, surface string, target defaults.SlotTarget, harnessPinned bool) bool {
+	for _, hc := range pool {
+		if !hc.Available || (hc.Surface != "" && hc.Surface != surface) {
+			continue
+		}
+		if target.Harness != "" && defaults.CanonicalHarnessName(hc.Name) != defaults.CanonicalHarnessName(target.Harness) {
+			continue
+		}
+		if target.Model != "" && len(hc.Models) > 0 {
+			if _, ok := matchModelInHarness(hc, target.Model, target.ModelFamily); !ok {
+				continue
+			}
+		}
+		return true
+	}
+	if !harnessPinned && target.Model != "" {
+		if _, _, ok := harnessWithModel(pool, target.Harness, target.Model, surface); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func describeSlotTarget(target defaults.SlotTarget) string {
+	switch {
+	case target.Harness != "" && target.Model != "":
+		return target.Harness + " / " + target.Model
+	case target.Harness != "":
+		return target.Harness
+	case target.Model != "":
+		return firstString(target.ModelFamily, "任意工具") + " / " + target.Model
+	case target.ModelFamily != "":
+		return target.ModelFamily + " 家族"
+	}
+	return "任意可用工具"
+}
+
+// desktopHostOrderLocked 按桌面阶段的隔离纪律排列在线桌面主机的尝试顺序：
+//   - zero_spoiler：walkthrough 同步包的盲测机（如 macos）优先，其次其余在线桌面主机；
+//   - 其他桌面阶段：主控本机 control-local 优先，其次非 walkthrough 的桌面主机，最后才回退到盲测机。
+func (s *Control) desktopHostOrderLocked(onlineHosts []string, isolation string) []string {
+	walkthrough := func(id string) bool { return s.hosts[id].SyncBundle == "walkthrough" }
+	first, second, last := []string{}, []string{}, []string{}
+	for _, id := range onlineHosts {
+		switch {
+		case isolation == "zero_spoiler" && walkthrough(id):
+			first = append(first, id)
+		case isolation != "zero_spoiler" && id == "control-local":
+			first = append(first, id)
+		case walkthrough(id):
+			last = append(last, id)
+		default:
+			second = append(second, id)
+		}
+	}
+	return append(append(first, second...), last...)
+}
+
 // resolveStageBindingLocked 按 preset < verbal_overrides < node_overrides 解析单阶段执行选型、跨主机路由与思考档位对齐。
-func (s *Control) resolveStageBindingLocked(agents defaults.AgentsV2, activePreset string, verbal *VerbalOverrides, st *WorkflowStage, roleV2 defaults.RoleV2, defaultHost string, hostPinned bool, strictModelCheck bool) error {
+// 阶段主机按「单步显式覆写 > 岗位 preferred_host > 自动策略」解析：偏好主机在线且具备目标运行面的工具/模型时直接使用，
+// 否则保留告警与可用候选并回退自动选机，绝不静默吞掉原因。
+func (s *Control) resolveStageBindingLocked(agents defaults.AgentsConfig, activePreset string, verbal *VerbalOverrides, st *WorkflowStage, role defaults.RoleConfig, defaultHost string, hostPinned bool, strictModelCheck bool) (retErr error) {
 	if st.Role == "" {
 		return nil
 	}
-	archetype := defaults.NormalizeArchetype(roleV2.Archetype)
+	var preferredWarning string
+	var preferredCandidates []StageCandidate
+	// 偏好主机回退的原因始终可见（含各类早退分支）；更具体的工具/模型告警并列展示，没有更具体候选时列出满足目标的可用主机。
+	defer func() {
+		if retErr != nil || preferredWarning == "" {
+			return
+		}
+		if st.Warning == "" || st.WarningLevel != "warn" {
+			st.Warning, st.WarningLevel = preferredWarning, "warn"
+		} else {
+			st.Warning = preferredWarning + "；" + st.Warning
+		}
+		if len(st.Candidates) == 0 {
+			st.Candidates = preferredCandidates
+		}
+	}()
+	archetype := defaults.NormalizeArchetype(role.Archetype)
 	if archetype == "" {
 		archetype = st.Archetype
 	}
 	if archetype == "" {
 		archetype = "execute"
 	}
-	surface := roleV2.Surface
+	surface := role.Surface
 	if surface == "" {
 		surface = st.Surface
 	}
 	if surface == "" {
 		surface = "cli"
 	}
+	isolation := defaults.NormalizeIsolation(role.Isolation)
 	hostID := firstString(st.HostID, defaultHost)
 
 	var target defaults.SlotTarget
@@ -624,21 +660,21 @@ func (s *Control) resolveStageBindingLocked(agents defaults.AgentsV2, activePres
 	}
 	if verbal != nil {
 		if verbal.All != nil {
-			target = mergeSlotTarget(target, *verbal.All)
+			target = mergeSlotTargetWithRouting(target, *verbal.All, agents.ModelRouting)
 		}
 		if len(verbal.ByArchetype) > 0 {
 			for k, ov := range verbal.ByArchetype {
 				if defaults.NormalizeArchetype(k) == archetype {
-					target = mergeSlotTarget(target, ov)
+					target = mergeSlotTargetWithRouting(target, ov, agents.ModelRouting)
 				}
 			}
 		}
 		if ov, ok := verbal.ByStage[st.ID]; ok {
-			target = mergeSlotTarget(target, ov)
+			target = mergeSlotTargetWithRouting(target, ov, agents.ModelRouting)
 		}
 	}
 	if st.NodeOverrides != nil {
-		target = mergeSlotTarget(target, *st.NodeOverrides)
+		target = mergeSlotTargetWithRouting(target, *st.NodeOverrides, agents.ModelRouting)
 	}
 
 	// 若未显式指定 harness：先通过模型族路由定位默认工具载体。
@@ -660,16 +696,38 @@ func (s *Control) resolveStageBindingLocked(agents defaults.AgentsV2, activePres
 		}
 	}
 
+	// 岗位 preferred_host：仅在阶段没有单步显式主机时生效。
+	preferredPinned := false
+	if !hostPinned && st.HostID == "" && role.PreferredHost != "" {
+		pref := role.PreferredHost
+		h, known := s.hosts[pref]
+		switch {
+		case !known || (h.State != protocol.HostOnline && h.State != protocol.HostBusy):
+			preferredWarning = fmt.Sprintf("岗位偏好主机 %s 当前离线，已回退自动选机", pref)
+		case !hostSatisfiesTarget(harnessesByHost[pref], surface, target, harnessPinned):
+			preferredWarning = fmt.Sprintf("岗位偏好主机 %s 缺少 %s 运行面所需的 %s，已回退自动选机", pref, surface, describeSlotTarget(target))
+		default:
+			hostID, preferredPinned = pref, true
+		}
+		if preferredWarning != "" {
+			for _, hid := range onlineHosts {
+				if hostSatisfiesTarget(harnessesByHost[hid], surface, target, harnessPinned) {
+					preferredCandidates = append(preferredCandidates, StageCandidate{HostID: hid, Harness: target.Harness, Surface: surface, ModelID: target.Model})
+				}
+			}
+		}
+	}
+
 	var hostPool []protocol.HarnessCapability
 	var lookupPool []protocol.HarnessCapability
 	poolFromTarget := false
 
-	if hostPinned || !anyOnlinePool {
+	if hostPinned || preferredPinned || !anyOnlinePool {
 		hostPool = harnessesByHost[hostID]
 		lookupPool = hostPool
 		poolFromTarget = len(hostPool) > 0
 	} else if surface == "desktop" {
-		if matchedHost, matchedHarness := findDesktopHost(onlineHosts, harnessesByHost, target, harnessPinned); matchedHost != "" {
+		if matchedHost, matchedHarness := findDesktopHost(s.desktopHostOrderLocked(onlineHosts, isolation), harnessesByHost, target, harnessPinned); matchedHost != "" {
 			hostID = matchedHost
 			if target.Harness == "" || !harnessPinned {
 				target.Harness = matchedHarness
@@ -815,9 +873,16 @@ func (s *Control) resolveStageBindingLocked(agents defaults.AgentsV2, activePres
 				if st.ModelFamily == "" {
 					st.ModelFamily = inferModelFamily(agents.ModelRouting, hc.Name, m.ID, m.Provider)
 				}
-				aligned, note := alignReasoning(target.Reasoning, m.ReasoningLevels, m.DefaultReasoning)
-				st.Reasoning = aligned
-				st.ReasoningNote = note
+				if len(m.ReasoningLevels) == 0 {
+					st.Reasoning = ""
+					if strings.TrimSpace(target.Reasoning) != "" {
+						st.ReasoningNote = "该模型使用内置固定推理策略，无需指定思考档位"
+					}
+				} else {
+					aligned, note := alignReasoning(target.Reasoning, m.ReasoningLevels, m.DefaultReasoning)
+					st.Reasoning = aligned
+					st.ReasoningNote = note
+				}
 			}
 		}
 	}
@@ -834,6 +899,21 @@ func (s *Control) resolveStageBindingLocked(agents defaults.AgentsV2, activePres
 		}
 	}
 	return nil
+}
+
+// knownHostLocked 判定主机标识是否已登记（连过一次或写在 control.yaml 的 hosts 里）；主控本机 control-local 恒为已知。
+func (s *Control) knownHostLocked(hostID string) bool {
+	if hostID == "" {
+		return false
+	}
+	if hostID == "control-local" {
+		return true
+	}
+	if _, ok := s.hosts[hostID]; ok {
+		return true
+	}
+	_, ok := s.Config.Hosts[hostID]
+	return ok
 }
 
 func (s *Control) defaultPlanHostLocked(projectID, explicitHost string) string {
@@ -862,7 +942,7 @@ func (s *Control) defaultPlanHostLocked(projectID, explicitHost string) string {
 
 func buildEscalationPriorSummary(s *Control, old Workflow) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "由流程 %s（%s）升级。", old.WorkflowID, firstString(old.Template, old.Level))
+	fmt.Fprintf(&b, "由流程 %s（%s）升级。", old.WorkflowID, old.Template)
 	if old.PriorSummary != "" {
 		b.WriteString("\n" + old.PriorSummary)
 	}
@@ -920,11 +1000,11 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 		}
 	}
 
-	agentsV2, err := s.loadAgentsV2OrDefault()
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return Workflow{}, err
 	}
-	tpls, err := s.workflowTemplatesV2()
+	tpls, err := s.workflowTemplates()
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -940,7 +1020,7 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 	}
 
 	var escalatedOld *Workflow
-	var levelHistory []LevelChange
+	var escalations []EscalationRecord
 	priorSummary := ""
 	now := time.Now().UTC()
 
@@ -984,8 +1064,8 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 			req.Reason = fmt.Sprintf("由 %s 升级至 %s", old.WorkflowID, req.Template)
 		}
 		priorSummary = buildEscalationPriorSummary(s, old)
-		levelHistory = append(slices.Clone(old.LevelHistory), LevelChange{
-			From:   firstString(old.Template, old.Level),
+		escalations = append(slices.Clone(old.Escalations), EscalationRecord{
+			From:   old.Template,
 			To:     req.Template,
 			Reason: req.Reason,
 			At:     now,
@@ -997,6 +1077,11 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 	if !defaults.ValidID(req.ProjectID) {
 		s.mu.Unlock()
 		return Workflow{}, errors.New("需要合法 project_id")
+	}
+	// 只为已登记（面板挂载或工作机自动发现）的项目合成计划，避免把派单发到未解析的主机与目录。
+	if _, registered := s.projects[req.ProjectID]; !registered {
+		s.mu.Unlock()
+		return Workflow{}, fmt.Errorf("项目 %q 尚未登记，请先在面板挂载工作区", req.ProjectID)
 	}
 	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Prompt) == "" {
 		s.mu.Unlock()
@@ -1017,10 +1102,10 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 		return Workflow{}, fmt.Errorf("未知流程模板 %q", tplName)
 	}
 
-	activePreset := s.effectiveActivePresetLocked(agentsV2)
+	activePreset := s.effectiveActivePresetLocked(agents)
 	defaultHost := s.defaultPlanHostLocked(req.ProjectID, req.HostID)
 
-	sessionIDs := []string{}
+	var sessionIDs []string
 	if escalatedOld != nil {
 		for _, id := range escalatedOld.SessionIDs {
 			sessionIDs = appendSessionID(sessionIDs, id)
@@ -1041,23 +1126,19 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 	stages := make([]WorkflowStage, 0, len(tpl.Stages))
 	firstStage := ""
 	for _, stTpl := range tpl.Stages {
-		roleV2, hasRole := lookupRoleV2(agentsV2, stTpl.Role)
+		role, hasRole := lookupRole(agents, stTpl.Role)
 		if stTpl.Role != "" && !hasRole {
 			s.mu.Unlock()
 			return Workflow{}, fmt.Errorf("未定义岗位角色 %q", stTpl.Role)
 		}
-		decision := "auto"
-		if stTpl.HumanGate != "" && stTpl.Role == "" {
-			decision = "user"
-		}
-		isolation := defaults.NormalizeIsolation(roleV2.Isolation)
+		isolation := defaults.NormalizeIsolation(role.Isolation)
 		st := WorkflowStage{
 			ID:            stTpl.ID,
 			Label:         firstString(stTpl.Label, stTpl.ID),
 			Role:          stTpl.Role,
-			Archetype:     defaults.NormalizeArchetype(roleV2.Archetype),
-			Surface:       firstString(roleV2.Surface, "cli"),
-			ReadOnly:      roleV2.ReadOnly,
+			Archetype:     defaults.NormalizeArchetype(role.Archetype),
+			Surface:       firstString(role.Surface, "cli"),
+			ReadOnly:      role.ReadOnly,
 			Independent:   isolation == "independent_ro" || isolation == "zero_spoiler",
 			FreezeTree:    stTpl.FreezeTree,
 			SmokeCheck:    stTpl.SmokeCheck,
@@ -1066,7 +1147,6 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 			OptionalWhen:  stTpl.OptionalWhen,
 			TimeoutSec:    stTpl.TimeoutSec,
 			Prompt:        stTpl.Prompt,
-			Decision:      decision,
 			Status:        "pending",
 		}
 		if stTpl.OptionalWhen != "" {
@@ -1093,7 +1173,7 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 			if req.HostID != "" {
 				st.HostID = req.HostID
 			}
-			if err := s.resolveStageBindingLocked(agentsV2, activePreset, req.VerbalOverrides, &st, roleV2, defaultHost, req.HostID != "", false); err != nil {
+			if err := s.resolveStageBindingLocked(agents, activePreset, req.VerbalOverrides, &st, role, defaultHost, req.HostID != "", false); err != nil {
 				s.mu.Unlock()
 				return Workflow{}, err
 			}
@@ -1105,23 +1185,26 @@ func (s *Control) PlanWorkflow(ctx context.Context, req WorkflowPlanRequest) (Wo
 	}
 
 	wf := Workflow{
-		PlanVersion:   2,
 		Revision:      1,
 		Template:      tplName,
-		Mode:          "automatic",
+		TemplateLabel: firstString(tpl.Label, tplName),
 		ActivePreset:  activePreset,
 		MaxFixRounds:  maxFix,
 		EscalatedFrom: req.EscalateFrom,
 		PriorSummary:  priorSummary,
+		Reason:        req.Reason,
+		Escalations:   escalations,
 		WorkflowID:    req.WorkflowID,
 		ProjectID:     req.ProjectID,
-		SessionID:     firstString(req.SessionID, func() string { if len(sessionIDs) > 0 { return sessionIDs[0] }; return "" }()),
+		SessionID: firstString(req.SessionID, func() string {
+			if len(sessionIDs) > 0 {
+				return sessionIDs[0]
+			}
+			return ""
+		}()),
 		SessionIDs:    sessionIDs,
 		DecisionOwner: req.SessionID,
 		Title:         req.Title,
-		Level:         firstString(tpl.Label, tplName),
-		LevelReason:   req.Reason,
-		LevelHistory:  levelHistory,
 		CurrentStage:  firstStage,
 		Status:        "plan_draft",
 		Stages:        stages,
@@ -1171,7 +1254,7 @@ func (s *Control) UpdateWorkflowNode(req UpdateNodeRequest) (Workflow, error) {
 	if req.HostID != "" && !defaults.ValidID(req.HostID) {
 		return Workflow{}, errors.New("非法 host_id")
 	}
-	agentsV2, err := s.loadAgentsV2OrDefault()
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return Workflow{}, err
 	}
@@ -1197,7 +1280,7 @@ func (s *Control) UpdateWorkflowNode(req UpdateNodeRequest) (Workflow, error) {
 		return Workflow{}, fmt.Errorf("未找到阶段 %q", req.StageID)
 	}
 	st := &f.Stages[idx]
-	allowedFlowStatus := f.Status == "plan_draft" || f.Status == "waiting_user" || f.Status == "waiting_triage" || f.Status == "blocked" || f.Status == "active"
+	allowedFlowStatus := f.Status == "plan_draft" || f.Status == "waiting_user" || f.Status == "waiting_triage" || f.Status == "blocked"
 	allowedStageStatus := st.Status == "pending" || st.Status == "blocked" || st.Status == "waiting_user" || st.Status == "waiting_triage" || st.Status == "needs_ignition"
 	if !allowedFlowStatus && !allowedStageStatus {
 		return Workflow{}, fmt.Errorf("当前流程状态 %s / 阶段状态 %s 不允许修改节点", f.Status, st.Status)
@@ -1210,9 +1293,7 @@ func (s *Control) UpdateWorkflowNode(req UpdateNodeRequest) (Workflow, error) {
 	}
 
 	if req.HostID != "" {
-		_, inHosts := s.hosts[req.HostID]
-		_, inCfg := s.Config.Hosts[req.HostID]
-		if req.HostID != "control-local" && !inHosts && !inCfg {
+		if !s.knownHostLocked(req.HostID) {
 			return Workflow{}, fmt.Errorf("未知主机 %q", req.HostID)
 		}
 		st.HostID = req.HostID
@@ -1233,10 +1314,10 @@ func (s *Control) UpdateWorkflowNode(req UpdateNodeRequest) (Workflow, error) {
 	})
 	st.NodeOverrides = &ov
 
-	roleV2, _ := lookupRoleV2(agentsV2, st.Role)
-	activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agentsV2))
+	role, _ := lookupRole(agents, st.Role)
+	activePreset := firstString(f.ActivePreset, s.effectiveActivePresetLocked(agents))
 	defaultHost := s.defaultPlanHostLocked(f.ProjectID, st.HostID)
-	if err := s.resolveStageBindingLocked(agentsV2, activePreset, nil, st, roleV2, defaultHost, req.HostID != "", true); err != nil {
+	if err := s.resolveStageBindingLocked(agents, activePreset, nil, st, role, defaultHost, req.HostID != "", true); err != nil {
 		return Workflow{}, err
 	}
 
@@ -1256,7 +1337,7 @@ type WorkflowPreviewRequest struct {
 	Preset         string                           `json:"preset,omitempty"`
 	PresetOverride *defaults.LineupPreset           `json:"preset_override,omitempty"`
 	ModelRouting   map[string]defaults.ModelCarrier `json:"model_routing,omitempty"`
-	Roles          map[string]defaults.RoleV2       `json:"roles,omitempty"`
+	Roles          map[string]defaults.RoleConfig   `json:"roles,omitempty"`
 	ProjectID      string                           `json:"project_id,omitempty"`
 	HostID         string                           `json:"host_id,omitempty"`
 }
@@ -1302,12 +1383,12 @@ type WorkflowPreviewResponse struct {
 	Templates    map[string]WorkflowPreviewTemplate `json:"templates"`
 }
 
-func cloneAgentsV2ForPreview(src defaults.AgentsV2) defaults.AgentsV2 {
-	out := defaults.AgentsV2{
+func cloneAgentsForPreview(src defaults.AgentsConfig) defaults.AgentsConfig {
+	out := defaults.AgentsConfig{
 		ModelRouting: make(map[string]defaults.ModelCarrier, len(src.ModelRouting)),
 		Presets:      make(map[string]defaults.LineupPreset, len(src.Presets)),
-		HeavyMCPs:    src.HeavyMCPs,
-		Roles:        make(map[string]defaults.RoleV2, len(src.Roles)),
+		MCPs:         src.MCPs,
+		Roles:        make(map[string]defaults.RoleConfig, len(src.Roles)),
 	}
 	for k, v := range src.ModelRouting {
 		out.ModelRouting[k] = v
@@ -1344,16 +1425,16 @@ func (s *Control) PreviewWorkflow(req WorkflowPreviewRequest) (WorkflowPreviewRe
 		return WorkflowPreviewResponse{}, errors.New("非法 host_id")
 	}
 
-	loadedAgents, err := s.loadAgentsV2OrDefault()
+	loadedAgents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return WorkflowPreviewResponse{}, err
 	}
-	tpls, err := s.workflowTemplatesV2()
+	tpls, err := s.workflowTemplates()
 	if err != nil {
 		return WorkflowPreviewResponse{}, err
 	}
 
-	agents := cloneAgentsV2ForPreview(loadedAgents)
+	agents := cloneAgentsForPreview(loadedAgents)
 	for fam, carrier := range req.ModelRouting {
 		if !defaults.ValidID(fam) {
 			return WorkflowPreviewResponse{}, fmt.Errorf("model_routing 非法家族名 %q", fam)
@@ -1460,7 +1541,7 @@ func (s *Control) PreviewWorkflow(req WorkflowPreviewRequest) (WorkflowPreviewRe
 				})
 				continue
 			}
-			roleV2, hasRole := lookupRoleV2(agents, stTpl.Role)
+			role, hasRole := lookupRole(agents, stTpl.Role)
 			if !hasRole {
 				stages = append(stages, WorkflowPreviewStage{
 					ID:            stTpl.ID,
@@ -1480,8 +1561,8 @@ func (s *Control) PreviewWorkflow(req WorkflowPreviewRequest) (WorkflowPreviewRe
 				ID:            stTpl.ID,
 				Label:         firstString(stTpl.Label, stTpl.ID),
 				Role:          stTpl.Role,
-				Archetype:     defaults.NormalizeArchetype(roleV2.Archetype),
-				Surface:       firstString(roleV2.Surface, "cli"),
+				Archetype:     defaults.NormalizeArchetype(role.Archetype),
+				Surface:       firstString(role.Surface, "cli"),
 				HostID:        req.HostID,
 				FreezeTree:    stTpl.FreezeTree,
 				SmokeCheck:    stTpl.SmokeCheck,
@@ -1489,7 +1570,7 @@ func (s *Control) PreviewWorkflow(req WorkflowPreviewRequest) (WorkflowPreviewRe
 				HumanGate:     stTpl.HumanGate,
 				OptionalWhen:  stTpl.OptionalWhen,
 			}
-			_ = s.resolveStageBindingLocked(agents, activePreset, nil, &st, roleV2, defaultHost, hostPinned, false)
+			_ = s.resolveStageBindingLocked(agents, activePreset, nil, &st, role, defaultHost, hostPinned, false)
 			hostName := firstString(s.hosts[st.HostID].DisplayName, firstString(s.Config.Hosts[st.HostID].DisplayName, st.HostID))
 			stages = append(stages, WorkflowPreviewStage{
 				ID:            st.ID,

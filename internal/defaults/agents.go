@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"unicode"
 
@@ -20,72 +18,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// 控制端只存模型映射和资源名。启动命令由 Worker 本地模板提供。
-type Agents struct {
-	Harnesses map[string]Harness            `yaml:"harnesses" json:"harnesses"`
-	Executors map[string]Executor           `yaml:"executors" json:"executors"`
-	Presets   map[string]protocol.Selection `yaml:"presets" json:"presets"`
-	Roles     map[string]Role               `yaml:"roles" json:"roles"`
-}
-
-type Harness struct {
-	Runtime       string   `yaml:"runtime" json:"runtime"`
-	Agent         string   `yaml:"agent" json:"agent,omitempty"`
-	Skills        []string `yaml:"skills" json:"skills,omitempty"`
-	MCP           []string `yaml:"mcp" json:"mcp,omitempty"`
-	ProjectSkills bool     `yaml:"project_skills" json:"project_skills,omitempty"`
-}
-
-type Executor struct {
-	Host    string           `yaml:"host" json:"host"`
-	Harness string           `yaml:"harness" json:"harness"`
-	Agent   string           `yaml:"agent" json:"agent,omitempty"`
-	Models  map[string]Model `yaml:"models" json:"models"`
-	Limit   int              `yaml:"concurrency" json:"concurrency,omitempty"`
-}
-
-type Model struct {
-	ID        string   `yaml:"id" json:"id"`
-	Provider  string   `yaml:"provider" json:"provider,omitempty"`
-	Agent     string   `yaml:"agent" json:"agent,omitempty"`
-	Reasoning []string `yaml:"reasoning" json:"reasoning,omitempty"`
-}
-
-type Role struct {
-	protocol.Selection `yaml:",inline"`
-	Label              string   `yaml:"label" json:"label,omitempty"`
-	Instructions       string   `yaml:"instructions" json:"-"`
-	Prefer             []string `yaml:"prefer" json:"prefer,omitempty"`
-	ReadOnly           bool     `yaml:"read_only" json:"read_only,omitempty"`
-	Isolation          string   `yaml:"isolation" json:"isolation,omitempty"`
-	TimeoutSec         int      `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
-	Skills             []string `yaml:"skills" json:"skills,omitempty"`
-	MCP                []string `yaml:"mcp" json:"mcp,omitempty"`
-	ProjectSkills      *bool    `yaml:"project_skills" json:"project_skills,omitempty"`
-}
-
-// AgentsDiagnostic 描述单条配置或语法诊断，按条目隔离错误。
+// AgentsDiagnostic 描述单条配置诊断（agents.yaml 或 workflows.yaml），按条目隔离错误。
 type AgentsDiagnostic struct {
-	Scope   string `json:"scope"` // file | harness | executor | model | preset | role
+	Scope   string `json:"scope"` // file | model_routing | preset | role | mcp | workflow
 	ID      string `json:"id,omitempty"`
 	Field   string `json:"field,omitempty"`
 	Message string `json:"message"`
 	Fatal   bool   `json:"fatal,omitempty"`
 }
-
-// AgentsReport 保留原始视图、有效子集、坏角色映射与修订摘要，避免坏条目拖累全局。
-type AgentsReport struct {
-	Exists        bool               `json:"exists"`
-	Revision      string             `json:"revision"`
-	EffectiveHash string             `json:"effective_hash"`
-	SyntaxError   string             `json:"syntax_error,omitempty"`
-	Agents        Agents             `json:"agents"`
-	ValidAgents   Agents             `json:"valid_agents"`
-	BrokenRoles   map[string]string  `json:"broken_roles,omitempty"`
-	Diagnostics   []AgentsDiagnostic `json:"diagnostics,omitempty"`
-}
-
-var validRuntimes = []string{"codex", "dsh", "agy", "acp", "custom"}
 
 // FileRevision 返回原始字节的 SHA-256 修订号（空文件返回空串 SHA-256）。
 func FileRevision(data []byte) string {
@@ -186,17 +126,6 @@ func ReadOptional(home, file string, target any) error {
 	return err
 }
 
-func (a Agents) Harness(id string) Harness {
-	h := a.Harnesses[id]
-	if h.Runtime == "" {
-		h.Runtime = id
-	}
-	if h.Agent == "" {
-		h.Agent = map[string]string{"codex": "codex-cli", "dsh": "dsh", "agy": "antigravity-cli"}[h.Runtime]
-	}
-	return h
-}
-
 func validNames(names []string) bool {
 	for _, id := range names {
 		if !ValidID(id) {
@@ -211,379 +140,8 @@ func isPlaceholderModelID(id string) bool {
 	return strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")
 }
 
-func sortedUnique(in []string) []string {
-	if in == nil {
-		return nil
-	}
-	out := make([]string, 0, len(in))
-	seen := make(map[string]bool, len(in))
-	for _, s := range in {
-		if !seen[s] {
-			seen[s] = true
-			out = append(out, s)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-// ComputeAgentsEffectiveHash 仅对实际执行字段计算摘要，包含 instructions、显式空列表与 timeout_sec，排除注释与 label。
-func ComputeAgentsEffectiveHash(a Agents) string {
-	type normRole struct {
-		Selection     protocol.Selection `json:"selection"`
-		Instructions  string             `json:"instructions,omitempty"`
-		Prefer        []string           `json:"prefer,omitempty"`
-		ReadOnly      bool               `json:"read_only,omitempty"`
-		Isolation     string             `json:"isolation,omitempty"`
-		TimeoutSec    int                `json:"timeout_sec,omitempty"`
-		Skills        []string           `json:"skills"`
-		MCP           []string           `json:"mcp"`
-		ProjectSkills *bool              `json:"project_skills,omitempty"`
-	}
-	type normHarness struct {
-		Runtime       string   `json:"runtime"`
-		Agent         string   `json:"agent,omitempty"`
-		Skills        []string `json:"skills"`
-		MCP           []string `json:"mcp"`
-		ProjectSkills bool     `json:"project_skills,omitempty"`
-	}
-	type normModel struct {
-		ID        string   `json:"id"`
-		Provider  string   `json:"provider,omitempty"`
-		Agent     string   `json:"agent,omitempty"`
-		Reasoning []string `json:"reasoning,omitempty"`
-	}
-	type normExecutor struct {
-		Host    string               `json:"host"`
-		Harness string               `json:"harness"`
-		Agent   string               `json:"agent,omitempty"`
-		Models  map[string]normModel `json:"models"`
-		Limit   int                  `json:"concurrency,omitempty"`
-	}
-	nh := make(map[string]normHarness, len(a.Harnesses))
-	for k, v := range a.Harnesses {
-		nh[k] = normHarness{
-			Runtime:       a.Harness(k).Runtime,
-			Agent:         a.Harness(k).Agent,
-			Skills:        sortedUnique(v.Skills),
-			MCP:           sortedUnique(v.MCP),
-			ProjectSkills: v.ProjectSkills,
-		}
-	}
-	nx := make(map[string]normExecutor, len(a.Executors))
-	for k, v := range a.Executors {
-		nm := make(map[string]normModel, len(v.Models))
-		for mk, mv := range v.Models {
-			nm[mk] = normModel{
-				ID:        mv.ID,
-				Provider:  mv.Provider,
-				Agent:     mv.Agent,
-				Reasoning: sortedUnique(mv.Reasoning),
-			}
-		}
-		nx[k] = normExecutor{
-			Host:    v.Host,
-			Harness: v.Harness,
-			Agent:   v.Agent,
-			Models:  nm,
-			Limit:   v.Limit,
-		}
-	}
-	nr := make(map[string]normRole, len(a.Roles))
-	for k, v := range a.Roles {
-		nr[k] = normRole{
-			Selection:     v.Selection,
-			Instructions:  v.Instructions,
-			Prefer:        slices.Clone(v.Prefer), // 保留 prefer 顺序。
-			ReadOnly:      v.ReadOnly,
-			Isolation:     v.Isolation,
-			TimeoutSec:    v.TimeoutSec,
-			Skills:        sortedUnique(v.Skills),
-			MCP:           sortedUnique(v.MCP),
-			ProjectSkills: v.ProjectSkills,
-		}
-	}
-	canon := map[string]any{
-		"harnesses": nh,
-		"executors": nx,
-		"presets":   a.Presets,
-		"roles":     nr,
-	}
-	b, _ := json.Marshal(canon)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-// ValidateAgentsReport 对已解析的 Agents 执行条目级语义校验，隔离坏条目而不影响独立条目。
-func ValidateAgentsReport(a Agents) AgentsReport {
-	report := AgentsReport{
-		Agents: a,
-		ValidAgents: Agents{
-			Harnesses: map[string]Harness{},
-			Executors: map[string]Executor{},
-			Presets:   map[string]protocol.Selection{},
-			Roles:     map[string]Role{},
-		},
-		BrokenRoles: map[string]string{},
-	}
-	badHarnesses := map[string]string{}
-	badExecutors := map[string]string{}
-	badPresets := map[string]string{}
-
-	addDiag := func(scope, id, field, msg string) {
-		report.Diagnostics = append(report.Diagnostics, AgentsDiagnostic{
-			Scope: scope, ID: id, Field: field, Message: msg,
-		})
-	}
-
-	for name, raw := range a.Harnesses {
-		h := a.Harness(name)
-		if !ValidID(name) || !slices.Contains(validRuntimes, h.Runtime) || !validNames(h.Skills) || !validNames(h.MCP) || (h.Agent != "" && !ValidID(h.Agent)) {
-			msg := fmt.Sprintf("非法 harness 配置 %q", name)
-			badHarnesses[name] = msg
-			addDiag("harness", name, "", msg)
-			continue
-		}
-		report.ValidAgents.Harnesses[name] = raw
-	}
-
-	for name, x := range a.Executors {
-		if reason, bad := badHarnesses[x.Harness]; bad {
-			msg := fmt.Sprintf("executor %q 依赖的 harness %q 无效: %s", name, x.Harness, reason)
-			badExecutors[name] = msg
-			addDiag("executor", name, "harness", msg)
-			continue
-		}
-		h := a.Harness(x.Harness)
-		if !ValidID(name) || !ValidID(x.Host) || !ValidID(x.Harness) || x.Limit < 0 || len(x.Models) == 0 || !slices.Contains(validRuntimes, h.Runtime) {
-			msg := fmt.Sprintf("非法 executor 配置 %q", name)
-			badExecutors[name] = msg
-			addDiag("executor", name, "", msg)
-			continue
-		}
-		validModels := map[string]Model{}
-		modelErr := ""
-		for alias, m := range x.Models {
-			entry := m.Agent
-			if entry == "" {
-				entry = x.Agent
-			}
-			if entry == "" {
-				entry = h.Agent
-			}
-			if h.Runtime == "acp" && entry == "" {
-				msg := fmt.Sprintf("ACP 模型 %s/%s 须绑定本机模板 agent", name, alias)
-				modelErr = msg
-				addDiag("model", name+"/"+alias, "agent", msg)
-				continue
-			}
-			if !ValidID(alias) || (entry != "" && !ValidID(entry)) || entry == "" || m.ID == "" || len(m.ID) > 192 || strings.ContainsAny(m.ID, "\n\r\t{}\x00") || strings.HasPrefix(m.ID, "-") || isPlaceholderModelID(m.ID) || !validNames(m.Reasoning) || (m.Provider != "" && !ValidID(m.Provider)) {
-				msg := fmt.Sprintf("非法模型绑定 %s/%s", name, alias)
-				modelErr = msg
-				addDiag("model", name+"/"+alias, "", msg)
-				continue
-			}
-			if h.Runtime == "dsh" && m.Provider == "" && m.Agent == "" {
-				msg := fmt.Sprintf("DSH 模型 %s/%s 须配置 provider 或绑定固定 agent", name, alias)
-				modelErr = msg
-				addDiag("model", name+"/"+alias, "provider", msg)
-				continue
-			}
-			if (h.Runtime == "custom" || h.Runtime == "dsh" && m.Provider == "") && len(m.Reasoning) > 1 {
-				msg := fmt.Sprintf("固定入口 %s/%s 只能声明一种推理档位", name, alias)
-				modelErr = msg
-				addDiag("model", name+"/"+alias, "reasoning", msg)
-				continue
-			}
-			validModels[alias] = m
-		}
-		if modelErr != "" && len(validModels) == 0 {
-			badExecutors[name] = modelErr
-			continue
-		}
-		if modelErr != "" {
-			// 保留有效模型但标记该入口存在部分损坏模型，供严格 LoadAgents 与 UI 诊断使用。
-			copied := x
-			copied.Models = validModels
-			report.ValidAgents.Executors[name] = copied
-			continue
-		}
-		report.ValidAgents.Executors[name] = x
-	}
-
-	for name, p := range a.Presets {
-		if !ValidID(name) || p.Preset != "" {
-			msg := fmt.Sprintf("执行预设 %q 无效", name)
-			badPresets[name] = msg
-			addDiag("preset", name, "", msg)
-			continue
-		}
-		if p.Executor != "" {
-			if reason, bad := badExecutors[p.Executor]; bad {
-				msg := fmt.Sprintf("执行预设 %q 依赖的入口 %q 无效: %s", name, p.Executor, reason)
-				badPresets[name] = msg
-				addDiag("preset", name, "executor", msg)
-				continue
-			}
-		}
-		if !report.ValidAgents.Supports(p) {
-			msg := fmt.Sprintf("执行预设 %q 无兼容入口", name)
-			badPresets[name] = msg
-			addDiag("preset", name, "", msg)
-			continue
-		}
-		report.ValidAgents.Presets[name] = p
-	}
-
-	for name, r := range a.Roles {
-		if len(r.Label) > 64 {
-			msg := fmt.Sprintf("角色 %q 的显示名称过长（最多 64 字节）", name)
-			report.BrokenRoles[name] = msg
-			addDiag("role", name, "label", msg)
-			continue
-		}
-		if !ValidID(name) || !validNames(r.Skills) || !validNames(r.MCP) || len(r.Instructions) > 8192 || (r.Isolation != "" && r.Isolation != "clean") || r.TimeoutSec < 0 {
-			msg := fmt.Sprintf("非法角色配置 %q", name)
-			report.BrokenRoles[name] = msg
-			addDiag("role", name, "", msg)
-			continue
-		}
-		if r.Isolation == "clean" && (len(r.Skills)+len(r.MCP) > 0 || r.ProjectSkills != nil && *r.ProjectSkills) {
-			msg := fmt.Sprintf("独立角色 %q 禁止加载开发资源", name)
-			report.BrokenRoles[name] = msg
-			addDiag("role", name, "isolation", msg)
-			continue
-		}
-		if r.Preset != "" {
-			if reason, bad := badPresets[r.Preset]; bad {
-				msg := fmt.Sprintf("角色 %q: %s", name, reason)
-				report.BrokenRoles[name] = msg
-				addDiag("role", name, "preset", msg)
-				continue
-			}
-		}
-		badPrefer := ""
-		for _, id := range r.Prefer {
-			if reason, bad := badExecutors[id]; bad {
-				badPrefer = fmt.Sprintf("角色 %q 偏好的入口 %s 无效: %s", name, id, reason)
-				break
-			}
-			if _, ok := report.ValidAgents.Executors[id]; !ok {
-				badPrefer = fmt.Sprintf("角色 %q 引用了未知入口 %s", name, id)
-				break
-			}
-		}
-		if badPrefer != "" {
-			report.BrokenRoles[name] = badPrefer
-			addDiag("role", name, "prefer", badPrefer)
-			continue
-		}
-		if _, err := report.ValidAgents.Choose(r.Selection); err != nil {
-			msg := fmt.Sprintf("角色 %q: %v", name, err)
-			report.BrokenRoles[name] = msg
-			addDiag("role", name, "selection", msg)
-			continue
-		}
-		report.ValidAgents.Roles[name] = r
-	}
-
-	sort.Slice(report.Diagnostics, func(i, j int) bool {
-		a, b := report.Diagnostics[i], report.Diagnostics[j]
-		if a.Scope != b.Scope {
-			return a.Scope < b.Scope
-		}
-		if a.ID != b.ID {
-			return a.ID < b.ID
-		}
-		return a.Message < b.Message
-	})
-	report.EffectiveHash = ComputeAgentsEffectiveHash(a)
-	return report
-}
-
-// LoadAgentsReport 读取并按条目隔离验证 agents.yaml；语法错误返回 SyntaxError，真实 I/O 错误返回 err。
-func LoadAgentsReport(home string) (AgentsReport, error) {
-	path := filepath.Join(home, "agents.yaml")
-	b, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		r := ValidateAgentsReport(Agents{})
-		r.Revision = FileRevision(nil)
-		return r, nil
-	}
-	if err != nil {
-		return AgentsReport{}, err
-	}
-	rev := FileRevision(b)
-	if len(bytes.TrimSpace(b)) == 0 {
-		r := ValidateAgentsReport(Agents{})
-		r.Exists = true
-		r.Revision = rev
-		return r, nil
-	}
-	var a Agents
-	if _, err = ParseYAMLDocument(b, "agents.yaml", &a); err != nil {
-		return AgentsReport{
-			Exists:      true,
-			Revision:    rev,
-			SyntaxError: err.Error(),
-			Diagnostics: []AgentsDiagnostic{{Scope: "file", Message: err.Error(), Fatal: true}},
-		}, nil
-	}
-	report := ValidateAgentsReport(a)
-	report.Exists = true
-	report.Revision = rev
-	return report, nil
-}
-
-func LoadAgents(home string) (Agents, error) {
-	report, err := LoadAgentsReport(home)
-	if err != nil {
-		return Agents{}, err
-	}
-	if report.SyntaxError != "" {
-		return Agents{}, errors.New(report.SyntaxError)
-	}
-	if len(report.Diagnostics) > 0 {
-		return report.Agents, errors.New(report.Diagnostics[0].Message)
-	}
-	return report.Agents, nil
-}
-
-func (a Agents) Supports(p protocol.Selection) bool {
-	for name, x := range a.Executors {
-		if p.Executor != "" && p.Executor != name {
-			continue
-		}
-		m, ok := x.Models[p.Model]
-		if ok && ((p.Reasoning == "" && len(m.Reasoning) <= 1) || slices.Contains(m.Reasoning, p.Reasoning)) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a Agents) Choose(sel protocol.Selection) (protocol.Selection, error) {
-	if sel.Preset != "" {
-		p, ok := a.Presets[sel.Preset]
-		if !ok {
-			return sel, fmt.Errorf("未知预设 %q", sel.Preset)
-		}
-		if sel.Model != "" || sel.Reasoning != "" || (p.Executor != "" && sel.Executor != "" && sel.Executor != p.Executor) {
-			return sel, errors.New("预设与显式执行参数冲突")
-		}
-		if sel.Executor == "" {
-			sel.Executor = p.Executor
-		}
-		sel.Model, sel.Reasoning = p.Model, p.Reasoning
-	}
-	if !a.Supports(sel) {
-		return sel, fmt.Errorf("无兼容入口，检查 executor=%s、model=%s 和 reasoning=%s", sel.Executor, sel.Model, sel.Reasoning)
-	}
-	return sel, nil
-}
-
 // ACPMode 让主控快照和直接派单使用同一模式。DSH 由每次启动的权限补丁约束。
-func ACPMode(agentName, runtime string, readOnly bool) string {
+func ACPMode(harness, runtime string, readOnly bool) string {
 	switch {
 	case runtime == "dsh":
 		return ""
@@ -591,14 +149,14 @@ func ACPMode(agentName, runtime string, readOnly bool) string {
 		return "plan"
 	case runtime == "agy":
 		return "accept-edits"
-	case strings.EqualFold(agentName, "z-cli") || strings.EqualFold(agentName, "zcode-cli"):
+	case strings.EqualFold(harness, "zcode-cli"):
 		return "guarded"
 	default:
 		return ""
 	}
 }
 
-// ---------- 新版正交简洁 agents.yaml（ModelRouting + LineupPreset + HeavyMCP + RoleV2） ----------
+// ---------- agents.yaml：模型家族路由 + 排班预设 + 按需 MCP + 岗位角色 ----------
 
 // ModelCarrier 描述模型家族在 CLI 与桌面两个运行面下的默认工具载体（只按模型族配置，不按具体模型细分；
 // 个别岗位需要换工具时，在该岗位的排班槽位里用 SlotTarget.Harness 覆盖）。
@@ -651,27 +209,31 @@ type LineupPreset struct {
 	Slots   map[string]SlotTarget `yaml:"slots,omitempty" json:"slots,omitempty"`
 }
 
-// RoleV2 描述岗位角色的通用类型、运行面、权限边界与装备包（不写死具体模型或主机）。
-type RoleV2 struct {
-	Label           string   `yaml:"label,omitempty" json:"label,omitempty"`
-	Archetype       string   `yaml:"archetype,omitempty" json:"archetype,omitempty"`
-	Surface         string   `yaml:"surface,omitempty" json:"surface,omitempty"`
-	ReadOnly        bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"`
-	Isolation       string   `yaml:"isolation,omitempty" json:"isolation,omitempty"`
-	TimeoutSec      int      `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
-	Persona         string   `yaml:"persona,omitempty" json:"persona,omitempty"`
-	Instructions    string   `yaml:"instructions,omitempty" json:"instructions,omitempty"`
-	InjectSkills    []string `yaml:"inject_skills,omitempty" json:"inject_skills,omitempty"`
-	EnableHeavyMCPs []string `yaml:"enable_heavy_mcps,omitempty" json:"enable_heavy_mcps,omitempty"`
-	BlockNative     []string `yaml:"block_native,omitempty" json:"block_native,omitempty"`
+// RoleConfig 描述岗位角色的通用类型、运行面、权限边界、偏好主机与装备包（不写死具体模型）。
+// preferred_host 把执行主机归属到岗位层（在线且具备目标运行面能力时优先使用）；
+// allowed_write_paths 是受限写入白名单：角色非只读时只能改动这些项目内相对路径 / glob（留空不限制）。
+type RoleConfig struct {
+	Label             string   `yaml:"label,omitempty" json:"label,omitempty"`
+	Archetype         string   `yaml:"archetype,omitempty" json:"archetype,omitempty"`
+	Surface           string   `yaml:"surface,omitempty" json:"surface,omitempty"`
+	ReadOnly          bool     `yaml:"read_only,omitempty" json:"read_only,omitempty"`
+	Isolation         string   `yaml:"isolation,omitempty" json:"isolation,omitempty"`
+	TimeoutSec        int      `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+	Persona           string   `yaml:"persona,omitempty" json:"persona,omitempty"`
+	Instructions      string   `yaml:"instructions,omitempty" json:"instructions,omitempty"`
+	InjectSkills      []string `yaml:"inject_skills,omitempty" json:"inject_skills,omitempty"`
+	EnableMCPs        []string `yaml:"enable_mcps,omitempty" json:"enable_mcps,omitempty"`
+	BlockNative       []string `yaml:"block_native,omitempty" json:"block_native,omitempty"`
+	PreferredHost     string   `yaml:"preferred_host,omitempty" json:"preferred_host,omitempty"`
+	AllowedWritePaths []string `yaml:"allowed_write_paths,omitempty" json:"allowed_write_paths,omitempty"`
 }
 
-// AgentsV2 描述新版正交简洁版 agents.yaml。
-type AgentsV2 struct {
-	ModelRouting map[string]ModelCarrier          `yaml:"model_routing,omitempty" json:"model_routing,omitempty"`
-	Presets      map[string]LineupPreset          `yaml:"presets,omitempty" json:"presets,omitempty"`
-	HeavyMCPs    map[string]protocol.HeavyMCPSpec `yaml:"heavy_mcps,omitempty" json:"heavy_mcps,omitempty"`
-	Roles        map[string]RoleV2                `yaml:"roles,omitempty" json:"roles,omitempty"`
+// AgentsConfig 描述 agents.yaml：模型家族首选载体配对、排班预设、按需挂载的 MCP 定义与岗位角色。
+type AgentsConfig struct {
+	ModelRouting map[string]ModelCarrier     `yaml:"model_routing,omitempty" json:"model_routing,omitempty"`
+	Presets      map[string]LineupPreset     `yaml:"presets,omitempty" json:"presets,omitempty"`
+	MCPs         map[string]protocol.MCPSpec `yaml:"mcps,omitempty" json:"mcps,omitempty"`
+	Roles        map[string]RoleConfig       `yaml:"roles,omitempty" json:"roles,omitempty"`
 }
 
 // WorkflowStageTemplate 描述流程模板中的单个阶段定义（不绑定具体模型或主机）。
@@ -698,33 +260,19 @@ type WorkflowTemplate struct {
 var validArchetypes = []string{"plan", "interactive", "execute", "review", "walkthrough"}
 var validIsolations = []string{"standard", "independent_ro", "zero_spoiler"}
 
-// NormalizeArchetype 将历史或别名岗位类型归一化为标准 5 类岗位类型（plan | interactive | execute | review | walkthrough）。
+// NormalizeArchetype 归一岗位类型名称（plan | interactive | execute | review | walkthrough）。
 func NormalizeArchetype(s string) string {
-	norm := strings.ToLower(strings.TrimSpace(s))
-	switch norm {
-	case "design":
-		return "plan"
-	case "ui_interactive":
-		return "interactive"
-	case "implement":
-		return "execute"
-	default:
-		return norm
-	}
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// NormalizeIsolation 将旧隔离等级名称（如 clean）归一化为标准隔离级别。
+// NormalizeIsolation 归一隔离级别名称。
 func NormalizeIsolation(s string) string {
-	norm := strings.ToLower(strings.TrimSpace(s))
-	if norm == "clean" {
-		return "zero_spoiler"
-	}
-	return norm
+	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// DefaultAgentsV2 返回开箱即用的内置默认配置（即使没有 agents.yaml 也可直接运行）。
-func DefaultAgentsV2() AgentsV2 {
-	return AgentsV2{
+// DefaultAgentsConfig 返回开箱即用的内置默认配置（即使没有 agents.yaml 也可直接运行）。
+func DefaultAgentsConfig() AgentsConfig {
+	return AgentsConfig{
 		ModelRouting: map[string]ModelCarrier{
 			"gpt":      {CLI: "codex-cli", Desktop: "chatgpt-desktop"},
 			"gemini":   {CLI: "agy-cli", Desktop: "antigravity-app"},
@@ -752,27 +300,26 @@ func DefaultAgentsV2() AgentsV2 {
 				Default: &SlotTarget{ModelFamily: "gemini", Model: "gemini-helium", Reasoning: "high"},
 			},
 		},
-		HeavyMCPs: map[string]protocol.HeavyMCPSpec{},
-		Roles: map[string]RoleV2{
+		MCPs: map[string]protocol.MCPSpec{},
+		Roles: map[string]RoleConfig{
 			"analyst": {
-				Label:        "需求分析者",
-				Archetype:    "plan",
-				Surface:      "cli",
-				ReadOnly:     true,
-				Isolation:    "standard",
-				TimeoutSec:   1200,
-				Persona:      "analyst",
-				InjectSkills: []string{"clear-expression"},
+				Label:      "需求分析者",
+				Archetype:  "plan",
+				Surface:    "cli",
+				ReadOnly:   true,
+				Isolation:  "standard",
+				TimeoutSec: 1200,
+				Persona:    "analyst",
 			},
+			// designer 受限可写：允许撰写完整设计文档与提案（docs/**、openspec/**、tmp/**），禁止改动业务源码。
 			"designer": {
-				Label:        "方案设计者",
-				Archetype:    "plan",
-				Surface:      "cli",
-				ReadOnly:     true,
-				Isolation:    "standard",
-				TimeoutSec:   1800,
-				Persona:      "designer",
-				InjectSkills: []string{"clear-expression"},
+				Label:             "方案设计者",
+				Archetype:         "plan",
+				Surface:           "cli",
+				Isolation:         "standard",
+				TimeoutSec:        1800,
+				Persona:           "designer",
+				AllowedWritePaths: []string{"docs/**", "openspec/**", "tmp/**"},
 			},
 			"ui_designer": {
 				Label:      "界面与交互者",
@@ -793,14 +340,13 @@ func DefaultAgentsV2() AgentsV2 {
 				Persona:    "implementer",
 			},
 			"reviewer": {
-				Label:        "独立检查者",
-				Archetype:    "review",
-				Surface:      "cli",
-				ReadOnly:     true,
-				Isolation:    "independent_ro",
-				TimeoutSec:   1800,
-				Persona:      "reviewer",
-				InjectSkills: []string{"clear-expression"},
+				Label:      "独立检查者",
+				Archetype:  "review",
+				Surface:    "cli",
+				ReadOnly:   true,
+				Isolation:  "independent_ro",
+				TimeoutSec: 1800,
+				Persona:    "reviewer",
 			},
 			"walkthrough_verifier": {
 				Label:       "独立试用 / 读者盲测者",
@@ -813,14 +359,13 @@ func DefaultAgentsV2() AgentsV2 {
 				Persona:     "walkthrough",
 			},
 			"dispute_reviewer": {
-				Label:        "争议仲裁复核者",
-				Archetype:    "plan",
-				Surface:      "cli",
-				ReadOnly:     true,
-				Isolation:    "independent_ro",
-				TimeoutSec:   1800,
-				Persona:      "dispute-reviewer",
-				InjectSkills: []string{"clear-expression"},
+				Label:      "争议仲裁复核者",
+				Archetype:  "plan",
+				Surface:    "cli",
+				ReadOnly:   true,
+				Isolation:  "independent_ro",
+				TimeoutSec: 1800,
+				Persona:    "dispute-reviewer",
 			},
 		},
 	}
@@ -864,23 +409,19 @@ func DefaultWorkflowTemplates() map[string]WorkflowTemplate {
 	}
 }
 
-func hasLegacyTopLevelKeys(doc *yaml.Node) bool {
-	if doc == nil || len(doc.Content) == 0 {
-		return false
+// ValidateWorkflowTemplate 校验单个流程模板的名称、阶段数、阶段标识与提示词长度。
+func ValidateWorkflowTemplate(name string, tpl WorkflowTemplate) error {
+	if !ValidID(name) || len(tpl.Stages) == 0 || len(tpl.Stages) > 32 {
+		return fmt.Errorf("流程模板 %q 名称或阶段数无效", name)
 	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return false
-	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Kind == yaml.ScalarNode {
-			switch root.Content[i].Value {
-			case "harnesses", "executors":
-				return true
-			}
+	seen := map[string]bool{}
+	for _, st := range tpl.Stages {
+		if !ValidID(st.ID) || seen[st.ID] || len(st.Prompt) > 8192 || st.TimeoutSec < 0 {
+			return fmt.Errorf("流程模板 %s 的阶段 %q 配置无效", name, st.ID)
 		}
+		seen[st.ID] = true
 	}
-	return false
+	return nil
 }
 
 // validateCarrier 校验并归一单个载体：CLI 名归一、桌面名合法，且至少配置其一。
@@ -929,21 +470,25 @@ func validateSlotTarget(presetName, slotLabel string, t SlotTarget, routing map[
 	return t, nil
 }
 
-// HasLegacyAgentsKeys 判断 YAML 文档是否包含旧版 harnesses / executors 顶层键。
-func HasLegacyAgentsKeys(doc *yaml.Node) bool {
-	return hasLegacyTopLevelKeys(doc)
+// ParseAgentsConfig 严格解析 agents.yaml 原文（不合并默认值、不做语义校验）。
+func ParseAgentsConfig(raw []byte) (AgentsConfig, error) {
+	var user AgentsConfig
+	if _, err := ParseYAMLDocument(raw, "agents.yaml", &user); err != nil {
+		return AgentsConfig{}, fmt.Errorf("%w（agents.yaml 仅支持 model_routing / presets / mcps / roles 四个顶层键）", err)
+	}
+	return user, nil
 }
 
-// ValidateAgentsV2 校验新版正交简洁版 AgentsV2 结构并与内置默认配置合并。
-func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
-	merged := DefaultAgentsV2()
+// ValidateAgentsConfig 校验 AgentsConfig 结构并与内置默认配置合并。
+func ValidateAgentsConfig(user AgentsConfig) (AgentsConfig, error) {
+	merged := DefaultAgentsConfig()
 	for family, carrier := range user.ModelRouting {
 		if !ValidID(family) {
-			return AgentsV2{}, fmt.Errorf("model_routing 非法家族名 %q", family)
+			return AgentsConfig{}, fmt.Errorf("model_routing 非法家族名 %q", family)
 		}
 		validated, err := validateCarrier("model_routing."+family, carrier)
 		if err != nil {
-			return AgentsV2{}, err
+			return AgentsConfig{}, err
 		}
 		if existing, ok := merged.ModelRouting[family]; ok {
 			if validated.CLI != "" {
@@ -958,9 +503,9 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 		}
 	}
 
-	for name, spec := range user.HeavyMCPs {
+	for name, spec := range user.MCPs {
 		if !ValidID(name) {
-			return AgentsV2{}, fmt.Errorf("heavy_mcps 非法名称 %q", name)
+			return AgentsConfig{}, fmt.Errorf("mcps 非法名称 %q", name)
 		}
 		if spec.Name == "" {
 			spec.Name = name
@@ -968,24 +513,24 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 		switch spec.Transport {
 		case "stdio":
 			if len(spec.Cmd) == 0 {
-				return AgentsV2{}, fmt.Errorf("heavy_mcps.%s (stdio) 缺少 cmd", name)
+				return AgentsConfig{}, fmt.Errorf("mcps.%s (stdio) 缺少 cmd", name)
 			}
 		case "streamable-http", "sse":
 			if strings.TrimSpace(spec.URL) == "" {
-				return AgentsV2{}, fmt.Errorf("heavy_mcps.%s (%s) 缺少 url", name, spec.Transport)
+				return AgentsConfig{}, fmt.Errorf("mcps.%s (%s) 缺少 url", name, spec.Transport)
 			}
 		default:
-			return AgentsV2{}, fmt.Errorf("heavy_mcps.%s 不支持的传输方式 %q", name, spec.Transport)
+			return AgentsConfig{}, fmt.Errorf("mcps.%s 不支持的传输方式 %q", name, spec.Transport)
 		}
-		merged.HeavyMCPs[name] = spec
+		merged.MCPs[name] = spec
 	}
 
 	for name, preset := range user.Presets {
 		if !ValidID(name) {
-			return AgentsV2{}, fmt.Errorf("presets 非法名称 %q", name)
+			return AgentsConfig{}, fmt.Errorf("presets 非法名称 %q", name)
 		}
 		if preset.Default == nil && len(preset.Slots) == 0 {
-			return AgentsV2{}, fmt.Errorf("presets.%s 至少需配置 default 或 slots", name)
+			return AgentsConfig{}, fmt.Errorf("presets.%s 至少需配置 default 或 slots", name)
 		}
 		normalized := LineupPreset{
 			Label: preset.Label,
@@ -994,18 +539,18 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 		if preset.Default != nil {
 			target, err := validateSlotTarget(name, "default", *preset.Default, merged.ModelRouting)
 			if err != nil {
-				return AgentsV2{}, err
+				return AgentsConfig{}, err
 			}
 			normalized.Default = &target
 		}
 		for rawSlot, target := range preset.Slots {
 			slot := NormalizeArchetype(rawSlot)
 			if !slices.Contains(validArchetypes, slot) {
-				return AgentsV2{}, fmt.Errorf("presets.%s 包含无效岗位类型槽位 %q", name, rawSlot)
+				return AgentsConfig{}, fmt.Errorf("presets.%s 包含无效岗位类型槽位 %q", name, rawSlot)
 			}
 			validated, err := validateSlotTarget(name, rawSlot, target, merged.ModelRouting)
 			if err != nil {
-				return AgentsV2{}, err
+				return AgentsConfig{}, err
 			}
 			normalized.Slots[slot] = validated
 		}
@@ -1014,19 +559,27 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 
 	for name, role := range user.Roles {
 		if !ValidID(name) {
-			return AgentsV2{}, fmt.Errorf("roles 非法名称 %q", name)
+			return AgentsConfig{}, fmt.Errorf("roles 非法名称 %q", name)
 		}
 		if len(role.Label) > 64 {
-			return AgentsV2{}, fmt.Errorf("roles.%s label 过长（最多 64 字节）", name)
+			return AgentsConfig{}, fmt.Errorf("roles.%s label 过长（最多 64 字节）", name)
 		}
 		if len(role.Instructions) > 8192 {
-			return AgentsV2{}, fmt.Errorf("roles.%s instructions 过长（最多 8192 字节）", name)
+			return AgentsConfig{}, fmt.Errorf("roles.%s instructions 过长（最多 8192 字节）", name)
 		}
 		if role.TimeoutSec < 0 {
-			return AgentsV2{}, fmt.Errorf("roles.%s timeout_sec 不可为负", name)
+			return AgentsConfig{}, fmt.Errorf("roles.%s timeout_sec 不可为负", name)
 		}
-		if !validNames(role.InjectSkills) || !validNames(role.EnableHeavyMCPs) || !validNames(role.BlockNative) {
-			return AgentsV2{}, fmt.Errorf("roles.%s 包含非法技能/MCP/屏蔽项标识", name)
+		if !validNames(role.InjectSkills) || !validNames(role.EnableMCPs) || !validNames(role.BlockNative) {
+			return AgentsConfig{}, fmt.Errorf("roles.%s 包含非法技能/MCP/屏蔽项标识", name)
+		}
+		if role.PreferredHost != "" && !ValidID(role.PreferredHost) {
+			return AgentsConfig{}, fmt.Errorf("roles.%s preferred_host %q 非法", name, role.PreferredHost)
+		}
+		for _, pattern := range role.AllowedWritePaths {
+			if e := ValidRelative(pattern); e != nil {
+				return AgentsConfig{}, fmt.Errorf("roles.%s allowed_write_paths %q 非法（须为项目内相对路径或 glob）", name, pattern)
+			}
 		}
 		role.Archetype = NormalizeArchetype(role.Archetype)
 		role.Isolation = NormalizeIsolation(role.Isolation)
@@ -1036,6 +589,12 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 				role.Archetype = base.Archetype
 				if !role.ReadOnly {
 					role.ReadOnly = base.ReadOnly
+				}
+				if role.PreferredHost == "" {
+					role.PreferredHost = base.PreferredHost
+				}
+				if role.AllowedWritePaths == nil {
+					role.AllowedWritePaths = base.AllowedWritePaths
 				}
 			}
 			if role.Label == "" {
@@ -1054,24 +613,35 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 				role.TimeoutSec = base.TimeoutSec
 			}
 		}
+		// 只读角色的写入白名单没有意义：以只读为准，避免「只读却带写入范围」的自相矛盾配置。
+		if role.ReadOnly {
+			role.AllowedWritePaths = nil
+		}
 
+		// 自定义岗位约定优于配置：未写岗位类型按 execute 处理（排班预设按岗位类型选槽位），未写展示名用标识。
+		if role.Archetype == "" {
+			role.Archetype = "execute"
+		}
+		if role.Label == "" {
+			role.Label = name
+		}
 		if !slices.Contains(validArchetypes, role.Archetype) {
-			return AgentsV2{}, fmt.Errorf("roles.%s archetype %q 无效（有效值：plan | interactive | execute | review | walkthrough）", name, role.Archetype)
+			return AgentsConfig{}, fmt.Errorf("roles.%s archetype %q 无效（有效值：plan | interactive | execute | review | walkthrough）", name, role.Archetype)
 		}
 		if role.Surface == "" {
 			role.Surface = "cli"
 		}
 		if role.Surface != "cli" && role.Surface != "desktop" {
-			return AgentsV2{}, fmt.Errorf("roles.%s surface %q 无效（仅支持 cli 或 desktop）", name, role.Surface)
+			return AgentsConfig{}, fmt.Errorf("roles.%s surface %q 无效（仅支持 cli 或 desktop）", name, role.Surface)
 		}
 		if role.Isolation == "" {
 			role.Isolation = "standard"
 		}
 		if !slices.Contains(validIsolations, role.Isolation) {
-			return AgentsV2{}, fmt.Errorf("roles.%s isolation %q 无效（有效值：standard | independent_ro | zero_spoiler）", name, role.Isolation)
+			return AgentsConfig{}, fmt.Errorf("roles.%s isolation %q 无效（有效值：standard | independent_ro | zero_spoiler）", name, role.Isolation)
 		}
-		if role.Isolation == "zero_spoiler" && (len(role.InjectSkills) > 0 || len(role.EnableHeavyMCPs) > 0) {
-			return AgentsV2{}, fmt.Errorf("roles.%s 为 zero_spoiler 零剧透角色，禁止注入内部技能或重型 MCP", name)
+		if role.Isolation == "zero_spoiler" && (len(role.InjectSkills) > 0 || len(role.EnableMCPs) > 0) {
+			return AgentsConfig{}, fmt.Errorf("roles.%s 为 zero_spoiler 零剧透角色，禁止注入内部技能或按需 MCP", name)
 		}
 		merged.Roles[name] = role
 	}
@@ -1079,36 +649,27 @@ func ValidateAgentsV2(user AgentsV2) (AgentsV2, error) {
 	return merged, nil
 }
 
-// LoadAgentsV2 读取新版正交简洁版 agents.yaml，并与内置默认配置合并；
+// LoadAgentsConfig 读取 agents.yaml，并与内置默认配置合并；
 // 若文件不存在或为空则返回内置默认配置（exists=false）。
-func LoadAgentsV2(home string) (AgentsV2, bool, error) {
+func LoadAgentsConfig(home string) (AgentsConfig, bool, error) {
 	path := filepath.Join(home, "agents.yaml")
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return DefaultAgentsV2(), false, nil
+		return DefaultAgentsConfig(), false, nil
 	}
 	if err != nil {
-		return AgentsV2{}, false, err
+		return AgentsConfig{}, false, err
 	}
 	if len(bytes.TrimSpace(b)) == 0 {
-		return DefaultAgentsV2(), false, nil
+		return DefaultAgentsConfig(), false, nil
 	}
-
-	doc, err := ParseYAMLDocument(b, "agents.yaml", nil)
+	user, err := ParseAgentsConfig(b)
 	if err != nil {
-		return AgentsV2{}, true, err
+		return AgentsConfig{}, true, err
 	}
-	if hasLegacyTopLevelKeys(doc) {
-		return AgentsV2{}, true, errors.New("agents.yaml 使用了旧版 harnesses/executors 结构，请迁移为新版 model_routing / presets / heavy_mcps / roles（或删除旧文件以使用内置默认配置）")
-	}
-
-	var user AgentsV2
-	if _, err := ParseYAMLDocument(b, "agents.yaml", &user); err != nil {
-		return AgentsV2{}, true, err
-	}
-	merged, err := ValidateAgentsV2(user)
+	merged, err := ValidateAgentsConfig(user)
 	if err != nil {
-		return AgentsV2{}, true, err
+		return AgentsConfig{}, true, err
 	}
 	return merged, true, nil
 }

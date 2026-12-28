@@ -32,14 +32,12 @@ type MCPUpstream struct {
 	ReadTools      []string `yaml:"read_tools,omitempty"`
 }
 
-// CanonicalHarnessName 将历史别名或简写工具标识归一化为标准工具名。
+// CanonicalHarnessName 将简写工具标识归一化为标准工具名。
 func CanonicalHarnessName(name string) string {
 	trimmed := strings.TrimSpace(name)
 	switch strings.ToLower(trimmed) {
-	case "antigravity-cli", "agy":
+	case "agy":
 		return "agy-cli"
-	case "z-cli":
-		return "zcode-cli"
 	case "codex":
 		return "codex-cli"
 	default:
@@ -49,21 +47,6 @@ func CanonicalHarnessName(name string) string {
 
 // DefaultAgentTemplates 返回随程序内置的默认后台智能体启动模板。
 func DefaultAgentTemplates() map[string]AgentTemplate {
-	agyTemplate := AgentTemplate{
-		Cmd:       []string{"agy", "acp", "--sandbox"},
-		Driver:    "acp",
-		Surface:   "cli",
-		Runtime:   "agy",
-		Transport: "acp",
-	}
-	zcodeTemplate := AgentTemplate{
-		// 实测 Linux /usr/bin/zcode 为桌面 GUI，CLI ACP 必须调用 z-cli acp。
-		Cmd:       []string{"z-cli", "acp"},
-		Driver:    "acp",
-		Surface:   "cli",
-		Runtime:   "acp",
-		Transport: "acp",
-	}
 	return map[string]AgentTemplate{
 		"codex-cli": {
 			Cmd:       []string{"codex", "exec", "--json", "--cd", "{{project_dir}}", "--sandbox", "workspace-write", "-"},
@@ -73,10 +56,21 @@ func DefaultAgentTemplates() map[string]AgentTemplate {
 			Surface:   "cli",
 			Runtime:   "codex",
 		},
-		"agy-cli":         agyTemplate,
-		"antigravity-cli": agyTemplate,
-		"zcode-cli":       zcodeTemplate,
-		"z-cli":           zcodeTemplate,
+		"agy-cli": {
+			Cmd:       []string{"agy", "acp", "--sandbox"},
+			Driver:    "acp",
+			Surface:   "cli",
+			Runtime:   "agy",
+			Transport: "acp",
+		},
+		"zcode-cli": {
+			// 实测 Linux /usr/bin/zcode 为桌面 GUI，CLI ACP 必须调用 z-cli acp。
+			Cmd:       []string{"z-cli", "acp"},
+			Driver:    "acp",
+			Surface:   "cli",
+			Runtime:   "acp",
+			Transport: "acp",
+		},
 		"codebuddy": {
 			Cmd:       []string{"codebuddy", "--acp"},
 			Driver:    "acp",

@@ -90,16 +90,16 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].StartedAt.Before(tasks[j].StartedAt) })
 	hosts := map[string]HostView{}
+	// 面板主机卡与目录 / 预览 / 计划合成共用同一份集群能力池：在线桌面机的桌面应用借用同家族 CLI 的模型，不在面板里显示成「未就绪」。
+	harnesses := s.harnessesMapLocked()
 	for id, h := range s.hosts {
 		// hello 内的 recent_runs/active_runs 已被纳入 tasks，不能嵌套返回第二份。
 		h.ActiveRuns = nil
 		h.RecentRuns = nil
+		h.Harnesses = harnesses[id]
 		if view != "" || exact != "" {
 			h.Projects = nil
 			h.MCPEndpoints = protocol.MCPEndpoints{}
-		}
-		if view == "summary" || view == "registry" {
-			h.Entries = nil
 		}
 		hosts[id] = h
 	}
@@ -129,8 +129,6 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 			v.Source = "disk"
 		case s.discoveredProjects[id]:
 			v.Source = "discovered"
-		case s.sessionProjects[id]:
-			v.Source = "session"
 		}
 		views[id] = v
 	}
@@ -188,26 +186,6 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 		protocol.JSON(w, 200, data)
 		return
 	}
-	grants := map[string][]string{}
-	writes := map[string][]string{}
-	if session := query.Get("session_id"); session != "" {
-		for k, g := range s.writes {
-			if k.Owner == session && g.valid(s.projectLocked(k.Project)) {
-				writes[k.Source] = append(writes[k.Source], k.Project)
-			}
-		}
-		for _, ids := range writes {
-			sort.Strings(ids)
-		}
-		for k, until := range s.grants {
-			if k.Owner == session && until.After(time.Now()) {
-				grants[k.Source] = append(grants[k.Source], k.Project)
-			}
-		}
-		for _, ids := range grants {
-			sort.Strings(ids)
-		}
-	}
 	bundles := map[string]any{}
 	for id, b := range s.bundles {
 		bundles[id] = map[string]any{"hash": b.Hash, "files": b.Files}
@@ -230,10 +208,6 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 	for k, v := range s.corruptedWorkflows {
 		corrupted[k] = v
 	}
-	probes := map[string]protocol.EntryProbeResult{}
-	for k, v := range s.entryProbes {
-		probes[k] = v
-	}
 	s.mu.Unlock()
 	catalog, _ := s.catalogSnapshot()
 	// 已归档流程不在内存台账里，按需只读加载（可选字段：旧插件忽略，无归档时为空数组）。
@@ -241,8 +215,6 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{
 		"version":             s.Version,
 		"control_binary_hash": hash,
-		"reference_grants":    grants,
-		"write_grants":        writes,
 		"hosts":               hosts,
 		"tasks":               tasks,
 		"candidates":          candidates,
@@ -250,7 +222,6 @@ func (s *Control) state(w http.ResponseWriter, r *http.Request) {
 		"workflows":           workflows,
 		"recent_workflows":    recentWorkflows,
 		"corrupted_workflows": corrupted,
-		"entry_probes":        probes,
 		"release":             s.releaseState(),
 		"sync":                syncState,
 		"settings":            settings,

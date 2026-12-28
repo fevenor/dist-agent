@@ -26,3 +26,5 @@
         toolName: "cua_ignite"
         agentPreset: "dist-cua-igniter"
         maxDepth: 1
+        agentOptions:
+          reasoningEffort: "low"

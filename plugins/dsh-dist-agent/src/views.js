@@ -21,6 +21,7 @@ import {
   groupModelOptions,
   harnessOptionsForTarget,
   injectableSkills,
+  isFixedReasoningModel,
   ISOLATIONS,
   modelOptionsForStage,
   nextCronRun,
@@ -57,12 +58,11 @@ export function toneForHost(state) {
   }
 }
 
-export function toneForLevel(level) {
-  switch (level) {
-    case 'L3': return 'warn';
-    case 'L2': return 'brand';
-    default: return 'default';
-  }
+export function toneForTemplate(template) {
+  const id = String(template || '').toLowerCase();
+  if (id.startsWith('l3')) return 'warn';
+  if (id.startsWith('l2')) return 'brand';
+  return 'default';
 }
 
 export function workflowStageLabel(stage, t) {
@@ -86,8 +86,8 @@ export function resolveTaskTitle(task, workflowTitle = '') {
   if (explicit) return explicit;
 
   const wfTitle = typeof workflowTitle === 'string' ? workflowTitle.trim() : '';
-  const rolePart = req.phase
-    ? `${req.phase}${req.role ? ` (${req.role})` : ''}`
+  const rolePart = req.stage_id
+    ? `${req.stage_id}${req.role ? ` (${req.role})` : ''}`
     : (req.role || '');
   if (wfTitle) {
     return rolePart ? `${wfTitle} · ${rolePart}` : wfTitle;
@@ -297,8 +297,8 @@ export function WorkspaceContextBar({
 function pickCurrentStage(wf, stages) {
   if (!stages.length) return undefined;
   const byId = wf?.current_stage ? stages.find(stage => stage.id === wf.current_stage) : undefined;
-  if (byId && (wf.mode === 'automatic' || ['in_progress', 'waiting_user'].includes(byId.status))) return byId;
-  return stages.find(stage => stage.status === 'in_progress')
+  if (byId) return byId;
+  return stages.find(stage => ['running', 'dispatching', 'needs_ignition'].includes(stage.status))
     || stages.find(stage => stage.status === 'waiting_user')
     || stages.find(stage => stage.status === 'pending')
     || stages[stages.length - 1];
@@ -309,11 +309,11 @@ function stageShortName(stage, t) {
     ? t(`workflow.short.${stage.id}`) : workflowStageLabel(stage, t);
 }
 
-export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }) {
+export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, onOpenArtifact, t }) {
   const [showHistory, setShowHistory] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [selectedStageID, setSelectedStageID] = useState('');
-  const history = wf.level_history ?? [];
+  const history = wf.escalations ?? [];
   const lastChange = history[history.length - 1];
   const stages = Array.isArray(wf.stages) ? wf.stages : [];
   const currentStage = pickCurrentStage(wf, stages);
@@ -341,7 +341,7 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
       h('div', { className: 'da-meta-row' },
         h('span', { className: 'da-mono' }, wf.project_id),
         wf.active_preset && h('span', { className: 'da-chip' }, wf.active_preset),
-        wf.level_reason && h('span', null, wf.level_reason))),
+        wf.reason && h('span', null, wf.reason))),
     h('div', { className: 'da-dir-tags' },
       circuitBroken && h('span', { className: 'da-badge da-circuit-badge', 'data-tone': 'error' },
         t('workflow.circuitBroken', { round: wf.fix_rounds ?? wf.fix_round ?? wf.max_fix_rounds ?? 2, max: wf.max_fix_rounds ?? 2 })),
@@ -351,10 +351,10 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
         'aria-expanded': showHistory,
         onClick: () => setShowHistory(v => !v),
       }, `${lastChange.from} → ${lastChange.to}`, showHistory ? Icons.chevronDown(11) : Icons.chevronRight(11)),
-      h(Badge, { tone: toneForLevel(wf.level) }, wf.template ? wf.level || wf.template : `${wf.level || 'L1'} · ${t(`level.${wf.level || 'L1'}`)}`)));
+      h(Badge, { tone: toneForTemplate(wf.template) }, wf.template_label || state?.workflow_templates?.[wf.template]?.label || wf.template || '')));
 
   const historyBlock = showHistory && history.length > 0 && h('div', { className: 'da-level-box' },
-    h('strong', null, t('workflow.levelHistoryTitle', { level: wf.level || 'L1', count: stages.length })),
+    h('strong', null, t('workflow.escalationTitle', { template: wf.template_label || wf.template || '', count: stages.length })),
     history.map((item, idx) => h('div', { key: idx, style: { fontSize: 11.5 } },
       `${item.from} → ${item.to}: ${item.reason || '—'}`)));
 
@@ -384,9 +384,10 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
         || options.find(o => o.model === currentModel && (!currentHarness || o.harness === currentHarness))
         || options.find(o => o.model === currentModel);
       const modelValue = matchedOpt ? matchedOpt.key : currentModel;
-      const baseReasoningLevels = matchedOpt?.reasoning_levels?.length
-        ? matchedOpt.reasoning_levels
-        : ['low', 'medium', 'high'];
+      const fixedReasoning = Boolean(matchedOpt && (!Array.isArray(matchedOpt.reasoning_levels) || matchedOpt.reasoning_levels.length === 0));
+      const baseReasoningLevels = fixedReasoning
+        ? []
+        : (matchedOpt?.reasoning_levels?.length ? matchedOpt.reasoning_levels : ['low', 'medium', 'high']);
       const reasoningLevels = currentReasoning && !baseReasoningLevels.includes(currentReasoning)
         ? [currentReasoning, ...baseReasoningLevels]
         : baseReasoningLevels;
@@ -407,7 +408,15 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
             h('strong', null, stageLabel),
             stage.role && h('span', { className: 'da-chip da-mono' }, stage.role)),
           h(Badge, { tone: stage.status === 'done' ? 'success' : ['waiting_user', 'waiting_triage', 'blocked'].includes(stage.status) ? 'warn' : stage.status === 'in_progress' || stage.status === 'running' ? 'brand' : 'default' },
-            t(`workflow.status.${stage.status || 'pending'}`))),
+            t(`workflow.status.${stage.status || 'pending'}`)),
+          // 阶段收齐后主控把完整产出落盘为报告：摘要被截断时从这里读全文。
+          stage.artifact_path && onOpenArtifact && h('button', {
+            type: 'button',
+            className: 'da-btn da-btn-ghost da-btn-sm da-report-btn',
+            'aria-label': t('workflow.viewReport', { stage: stageLabel }),
+            title: stage.artifact_path,
+            onClick: () => onOpenArtifact(wf, stage),
+          }, Icons.file(12), t('workflow.viewReportLabel'))),
         stageEditable
           ? h('div', { className: 'da-plan-controls' },
             h('select', {
@@ -418,7 +427,9 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
               onChange: e => {
                 const picked = options.find(o => o.key === e.target.value);
                 if (!picked) return;
-                const nextReasoning = alignReasoningLevel(currentReasoning, picked.reasoning_levels, picked.default_reasoning);
+                const nextReasoning = (!Array.isArray(picked.reasoning_levels) || picked.reasoning_levels.length === 0)
+                  ? ''
+                  : alignReasoningLevel(currentReasoning, picked.reasoning_levels, picked.default_reasoning);
                 onUpdateNode(wf, stage, {
                   model: picked.model,
                   reasoning: nextReasoning,
@@ -437,7 +448,7 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
             h('select', {
               className: 'da-select da-plan-reasoning',
               'aria-label': t('workflow.nodeReasoning', { stage: stageLabel }),
-              disabled: busy,
+              disabled: busy || (fixedReasoning && !currentReasoning),
               value: currentReasoning || '',
               onChange: e => onUpdateNode(wf, stage, {
                 model: currentModel,
@@ -446,7 +457,7 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
                 host_id: currentHost,
               }),
             },
-            !currentReasoning && h('option', { value: '' }, t('workflow.selectReasoning')),
+            !currentReasoning && h('option', { value: '' }, fixedReasoning ? t('settings.reasoningFixed') : t('workflow.selectReasoning')),
             reasoningLevels.map(lvl => h('option', { key: lvl, value: lvl }, lvl))),
             (harnessChoices.length > 0 || hostChoices.length > 0) && h('details', { className: 'da-plan-extra' },
               h('summary', null, t('workflow.tweakToolHost')),
@@ -493,11 +504,9 @@ export function WorkflowCard({ wf, state = null, busy = false, onUpdateNode, t }
       h('div', { className: 'da-stage-now-copy' },
         h('strong', null, wfStatus === 'plan_draft'
           ? t('workflow.planDraftTitle')
-          : wf.mode === 'automatic'
-            ? (wf.current_stage ? [currentStage?.label || wf.current_stage, t('workflow.status.' + currentStage.status)].join(' · ') : t('workflow.finished'))
-            : currentStage?.status === 'waiting_user'
-              ? t('workflow.waitingAt', { stage: workflowStageLabel(currentStage, t) })
-              : t('workflow.currentAt', { stage: workflowStageLabel(currentStage, t) })),
+          : wf.current_stage
+            ? [currentStage?.label || wf.current_stage, stageStatusLabel(currentStage?.status || 'pending', t)].join(' · ')
+            : t('workflow.finished')),
         h('span', null, ` · ${doneCount}/${stages.length}`)),
       h('button', {
         type: 'button',
@@ -580,7 +589,7 @@ export function TaskCard({ task, index, hostName, sessionTitle, workflowTitle, b
         h('div', { className: 'da-meta-row' },
           !nested && sessionTitle && h('span', null, `${t('tasks.session')}: ${sessionTitle}`),
           hostName && h('span', null, hostName),
-          req.agent_name && h('span', { className: 'da-mono' }, req.agent_name),
+          (req.execution?.harness || req.harness) && h('span', { className: 'da-mono' }, req.execution?.harness || req.harness),
           req.role && h('span', null, req.role),
           time.label && h('span', { title: time.full }, time.label))),
       h(Badge, { tone: toneForTask(task.state), pulse: task.state === 'running' }, t(`status.${task.state || 'unknown'}`))),
@@ -627,10 +636,12 @@ export function TaskCard({ task, index, hostName, sessionTitle, workflowTitle, b
 
 export function LogDrawer({ log, logFile, busy, copiedKey, logRef, onSwitchFile, onCopy, onClose, t }) {
   if (!log) return null;
-  return h('section', { ref: logRef, className: 'da-log-box', 'aria-label': t('logTitle') },
+  // 阶段完整报告复用日志抽屉：标题换成流程 · 阶段，不提供日志文件切换。
+  const artifact = log.file === 'artifact';
+  return h('section', { ref: logRef, className: 'da-log-box', 'aria-label': artifact ? log.title : t('logTitle') },
     h('div', { className: 'da-log-head' },
       h('div', { className: 'da-log-head-top' },
-        h('div', { className: 'da-log-title' }, Icons.terminal(14), h('span', null, t('logTitle'))),
+        h('div', { className: 'da-log-title' }, artifact ? Icons.file(14) : Icons.terminal(14), h('span', null, artifact ? log.title : t('logTitle'))),
         h('button', {
           type: 'button',
           className: 'da-btn da-btn-ghost da-icon-btn da-btn-sm',
@@ -639,8 +650,8 @@ export function LogDrawer({ log, logFile, busy, copiedKey, logRef, onSwitchFile,
         }, Icons.close(13))),
       log.timeMeta && h('div', { className: 'da-log-time' }, log.timeMeta),
       h('div', { className: 'da-log-actions' },
-        h('span', { className: 'da-mono da-muted da-log-id', title: log.id, style: { marginRight: 'auto' } }, log.id),
-        ['output.log', 'runner.log'].map(fname => h('button', {
+        h('span', { className: 'da-mono da-muted da-log-id', title: artifact ? log.path : log.id, style: { marginRight: 'auto' } }, artifact ? log.path : log.id),
+        !artifact && ['output.log', 'runner.log'].map(fname => h('button', {
           key: fname,
           type: 'button',
           className: `da-btn da-btn-sm ${logFile === fname ? 'da-btn-primary' : ''}`,
@@ -654,7 +665,7 @@ export function LogDrawer({ log, logFile, busy, copiedKey, logRef, onSwitchFile,
         }, Icons.copy(12), copiedKey === 'log' ? t('common.copied') : t('common.copy')))),
     log.error
       ? h('div', { className: 'da-banner da-banner-warn', role: 'status', style: { marginTop: 8 } }, Icons.warning(13), log.error)
-      : h('pre', { className: 'da-log-pre' }, log.text || t('noLogs')));
+      : h('pre', { className: 'da-log-pre' }, log.text || (artifact ? t('log.reportEmpty') : t('noLogs'))));
 }
 
 function recentTime(ms, t) {
@@ -709,7 +720,7 @@ export function AgentSessionCard({ group, compact, ...props }) {
       h('span', { className: 'da-card-title' }, label),
       h(Badge, { tone: toneForTask(state), pulse: state === 'running' }, t(`status.${state}`))),
     h('div', { className: 'da-meta-row' },
-      [hostName, req.agent_name, req.role].filter(Boolean).join(' · '),
+      [hostName, req.execution?.harness || req.harness, req.role].filter(Boolean).join(' · '),
       h(SessionLabel, { task: latest, t }),
       h('span', null, count), h('time', null, recentTime(updated, t)),
       h(ErrorBadge, { category: latest.event?.error_category, t })),
@@ -736,7 +747,7 @@ function WorkflowBranch({ wf, tasks = [], templates = {}, ...props }) {
   const hasActiveTask = groups.some(g => g.active);
   const [manual, setManual] = useState(null);
   const expanded = manual ?? (isWfActive || hasActiveTask);
-  const templateLabel = wf.template ? (templates[wf.template]?.label || wf.template) : (wf.level || '');
+  const templateLabel = wf.template_label || templates[wf.template]?.label || wf.template || '';
   const updated = formatStamp(wf.updated_at || wf.created_at);
 
   return h('div', { className: 'da-tree-wf' },
@@ -1050,8 +1061,7 @@ export function OverviewHostsSection({
               h('span', null, `${t('disk')} ${host.state === 'offline' ? t('unavailable') : `${(host.disk_free_gb ?? 0).toFixed(1)} GB`}`),
               host.sync_bundle && h('span', null, `${t('infra.syncGroup')}: ${host.sync_bundle}`),
               host.sync_hash && h('span', { className: 'da-mono' }, `#${shortHash(host.sync_hash)}`)),
-            discoveredHarnesses.length > 0
-              ? h('div', { className: 'da-harness-list' },
+            discoveredHarnesses.length > 0 && h('div', { className: 'da-harness-list' },
                 // 每个就绪工具一行紧凑折叠：summary 只放工具名、运行面、模型数与默认模型，展开才看去重后的模型标签。
                 // 未就绪的工具（未安装或没探测到模型）合并成一行灰字摘要，不再各占一行拉长主机卡。
                 (() => {
@@ -1094,18 +1104,7 @@ export function OverviewHostsSection({
                         }, label);
                       })));
                 }));
-                })())
-              : (() => {
-                const list = host.agents || [];
-                if (!list.length) return null;
-                const harnesses = list.filter(a => host.entries?.[a]?.kind !== 'alias');
-                const aliases = list.filter(a => host.entries?.[a]?.kind === 'alias');
-                return h(React.Fragment, null,
-                  harnesses.length > 0 && h('div', { className: 'da-chips' },
-                    harnesses.map(a => h('span', { key: a, className: 'da-chip da-mono' }, a))),
-                  aliases.length > 0 && h('div', { className: 'da-meta-row da-muted' },
-                    t('hosts.compatAliasesCount', { count: aliases.length })));
-              })(),
+                })()),
             host.desktop_paused && h('div', { className: 'da-banner da-banner-warn', style: { marginTop: 8 } }, Icons.shield(13), t('desktopPaused')),
             host.notice && h('div', { className: 'da-banner da-banner-warn', style: { marginTop: 8 } }, Icons.warning(13), host.notice),
             host.host_id !== 'control-local' && online && h('div', { className: 'da-actions' },
@@ -1164,8 +1163,8 @@ export function OverviewAssetsSection({ assets, syncBundles, busy, onRefreshAll,
 
 // ---------- 工作流可见性：模板 × 预设 预览、最近（已归档）工作流、跨项目工作流 ----------
 
-const FLOW_STATUS_KEYS = ['active', 'plan_draft', 'running', 'waiting_user', 'waiting_triage', 'blocked', 'paused', 'completed', 'failed', 'closed', 'escalated'];
-const STAGE_STATUS_KEYS = ['pending', 'in_progress', 'waiting_user', 'done', 'skipped', 'queued', 'dispatching', 'running', 'plan_draft', 'waiting_triage', 'blocked', 'waiting_orchestrator'];
+const FLOW_STATUS_KEYS = ['plan_draft', 'running', 'waiting_user', 'waiting_triage', 'blocked', 'paused', 'completed', 'failed', 'closed', 'escalated'];
+const STAGE_STATUS_KEYS = ['pending', 'waiting_user', 'done', 'skipped', 'queued', 'dispatching', 'running', 'needs_ignition', 'paused', 'waiting_triage', 'blocked'];
 
 // 状态文案只查已知键：主控新增的未知状态原样显示，不让文案表缺键把整块渲染打断。
 const flowStatusLabel = (status, t) => (FLOW_STATUS_KEYS.includes(status) ? t(`workflow.flowStatus.${status}`) : (status || '—'));
@@ -1173,10 +1172,10 @@ const stageStatusLabel = (status, t) => (STAGE_STATUS_KEYS.includes(status) ? t(
 const flowTone = status => (status === 'completed' ? 'success'
   : ['failed', 'blocked'].includes(status) ? 'error'
     : ['plan_draft', 'waiting_user', 'waiting_triage', 'paused'].includes(status) ? 'warn'
-      : ['active', 'running'].includes(status) ? 'brand' : 'muted');
+      : status === 'running' ? 'brand' : 'muted');
 const stageTone = status => (status === 'done' ? 'success'
   : ['failed', 'blocked'].includes(status) ? 'error'
-    : ['in_progress', 'running', 'dispatching'].includes(status) ? 'brand' : 'muted');
+    : ['running', 'dispatching', 'needs_ignition'].includes(status) ? 'brand' : 'muted');
 
 function formatStamp(iso) {
   const ms = Date.parse(iso || '');
@@ -1187,9 +1186,9 @@ function formatStamp(iso) {
 }
 
 // 已归档流程的条目：标题、项目、模板、终态徽标、时间与各阶段状态芯片；展开看每个阶段的结论摘要。
-function RecentWorkflowItem({ wf, templates = {}, projectMap, t }) {
+function RecentWorkflowItem({ wf, templates = {}, projectMap, onOpenArtifact, t }) {
   const stages = Array.isArray(wf.stages) ? wf.stages : [];
-  const template = wf.template ? (templates[wf.template]?.label || wf.template) : (wf.level || '');
+  const template = wf.template_label || templates[wf.template]?.label || wf.template || '';
   return h('details', { className: 'da-recent-item', 'data-status': wf.status || '' },
     h('summary', null,
       h('span', { className: 'da-recent-title' }, wf.title || wf.workflow_id),
@@ -1207,17 +1206,24 @@ function RecentWorkflowItem({ wf, templates = {}, projectMap, t }) {
     stages.length > 0 && h('ol', { className: 'da-recent-results' }, stages.map(stage => h('li', { key: stage.id },
       h('span', { className: 'da-mono da-muted' }, stage.id),
       stage.verdict && h('span', { className: 'da-badge', 'data-tone': stage.verdict === 'pass' ? 'success' : 'warn' }, stage.verdict),
-      h('span', { className: 'da-recent-result' }, formatSummaryPreview(stage.result || stage.note || '', t))))));
+      h('span', { className: 'da-recent-result' }, formatSummaryPreview(stage.result || stage.note || '', t)),
+      // 归档流程的阶段报告随台账保留（同受 30 条 / 7 天清理约束），仍可打开全文。
+      stage.artifact_path && onOpenArtifact && h('button', {
+        type: 'button',
+        className: 'da-btn da-btn-ghost da-btn-sm da-report-btn',
+        'aria-label': t('workflow.viewReport', { stage: stage.label || stage.id }),
+        onClick: () => onOpenArtifact(wf, stage),
+      }, Icons.file(12), t('workflow.viewReportLabel'))))));
 }
 
 // 当前会话或当前工作区的历史工作流，默认折叠。
-export function RecentWorkflowsSection({ workflows = [], templates = {}, projectMap, scope = 'session', t }) {
+export function RecentWorkflowsSection({ workflows = [], templates = {}, projectMap, scope = 'session', onOpenArtifact, t }) {
   if (!workflows.length) return null;
   const headingKey = scope === 'workspace' ? 'current.workspaceRecentWorkflows' : 'current.sessionRecentWorkflows';
   return h('details', { className: 'da-section da-recent-workflows' },
     h('summary', { className: 'da-recent-head' }, Icons.clock(13), t(headingKey, { count: workflows.length })),
     h('div', { className: 'da-recent-list' },
-      workflows.map(wf => h(RecentWorkflowItem, { key: wf.workflow_id, wf, templates, projectMap, t }))));
+      workflows.map(wf => h(RecentWorkflowItem, { key: wf.workflow_id, wf, templates, projectMap, onOpenArtifact, t }))));
 }
 
 // 「工作流模板与当前阵容」：直接消费主控下发的 workflow_previews（单真相源），
@@ -1319,10 +1325,10 @@ function RouteTag({ route, t }) {
 function SlotRow({ label, archetype, target = {}, families, routing = {}, roles = {}, previews = {}, disabled, onChange, t }) {
   const { family, model } = familyModelByKey(families, target);
   const harnesses = harnessOptionsForTarget(families, target);
+  const fixedReasoning = isFixedReasoningModel(families, target);
   const reasoningLevels = reasoningOptionsForTarget(families, target);
   const [overrideOpen, setOverrideOpen] = useState(Boolean(target.harness));
   const route = resolveSlotRoute(archetype, target, routing, roles, previews);
-  const legacy = Boolean(target.model_family && !target.model);
   const encode = (familyName, key) => `${familyName}::${key ?? ''}`;
   const groups = families.map(item => {
     const entries = distinctFamilyModels(item).map(entry => ({
@@ -1330,21 +1336,13 @@ function SlotRow({ label, archetype, target = {}, families, routing = {}, roles 
       label: entry.label,
       title: entry.harnesses.length ? [...entry.harnesses].sort().join(', ') : t('settings.familyNoModels'),
     }));
-    // 旧配置只写了模型族：保留为该族的首个选中项，并提示建议选定具体模型。
-    if (legacy && target.model_family === item.family) {
-      entries.unshift({
-        value: encode(item.family, ''),
-        label: t('settings.specificModelLegacy', { family: item.family }),
-        title: t('settings.specificModelLegacyHint', { family: item.family }),
-      });
-    }
     // 配置里写了、但探测池里没有的型号仍作为可选项保留，避免下拉丢值。
     if (model?.unprobed && target.model_family === item.family && !entries.some(entry => entry.value === encode(item.family, model.key))) {
       entries.push({ value: encode(item.family, model.key), label: `${model.label} · ${t('settings.familyNoModels')}`, title: model.label });
     }
     return { family: item.family, label: item.models.length ? item.family : `${item.family} · ${t('settings.familyNoModels')}`, entries };
   });
-  const currentValue = model ? encode(family?.family ?? target.model_family ?? '', model.key) : (legacy ? encode(target.model_family, '') : '');
+  const currentValue = model ? encode(family?.family ?? target.model_family ?? '', model.key) : '';
   if (currentValue && !groups.some(group => group.entries.some(entry => entry.value === currentValue))) {
     groups.push({ family: '', label: t('settings.familyNoModels'), entries: [{ value: currentValue, label: model?.label ?? currentValue, title: model?.label ?? '' }] });
   }
@@ -1359,10 +1357,14 @@ function SlotRow({ label, archetype, target = {}, families, routing = {}, roles 
     // 已显式覆盖的工具不提供新选的模型时回到跟随家族路由，否则保留覆盖。
     if (target.harness && (!picked || picked.harnesses.includes(canonicalHarness(target.harness)))) next.harness = target.harness;
     else setOverrideOpen(false);
-    // 切换模型时按档位高低就近对齐思考档位；型号未探测到时保留原值。
-    next.reasoning = !picked?.levels?.length || picked.levels.includes(target.reasoning)
-      ? target.reasoning
-      : (alignReasoningLevel(target.reasoning, picked.levels, picked.defaults[0]) || target.reasoning);
+    // 切换模型时：固定推理模型自动清空思考档位；其余模型按档位高低就近对齐；型号未探测到时保留原值。
+    if (picked && !picked.levels?.length && isFixedReasoningModel(families, next)) {
+      next.reasoning = '';
+    } else {
+      next.reasoning = !picked?.levels?.length || picked.levels.includes(target.reasoning)
+        ? target.reasoning
+        : (alignReasoningLevel(target.reasoning, picked.levels, picked.defaults[0]) || target.reasoning);
+    }
     onChange(next);
   };
   return h('div', { className: 'da-slot-card', 'data-archetype': archetype },
@@ -1397,7 +1399,7 @@ function SlotRow({ label, archetype, target = {}, families, routing = {}, roles 
       h('select', {
         className: 'da-select',
         'aria-label': `${label} · ${t('settings.specificModel')}`,
-        title: legacy ? t('settings.specificModelLegacyHint', { family: target.model_family }) : (model?.label ?? ''),
+        title: model?.label ?? '',
         disabled,
         value: currentValue,
         onChange: e => onPick(e.target.value),
@@ -1406,13 +1408,12 @@ function SlotRow({ label, archetype, target = {}, families, routing = {}, roles 
       h('select', {
         className: 'da-select',
         'aria-label': t('workflow.nodeReasoning', { stage: label }),
-        disabled,
+        disabled: disabled || (fixedReasoning && !target.reasoning),
         value: target.reasoning || '',
         onChange: e => onChange({ ...target, reasoning: e.target.value }),
       },
-      h('option', { value: '' }, t('settings.reasoningUnspecified')),
+      h('option', { value: '' }, fixedReasoning ? t('settings.reasoningFixed') : t('settings.reasoningUnspecified')),
       reasoningLevels.map(lvl => h('option', { key: lvl, value: lvl }, lvl)))),
-    legacy && h('div', { className: 'da-slot-hint', role: 'status' }, t('settings.specificModelLegacyHint', { family: target.model_family })),
     model?.unprobed && h('div', { className: 'da-slot-hint', role: 'status' }, t('settings.modelUnprobedHint', { model: target.model })));
 }
 
@@ -1648,7 +1649,7 @@ function PresetsSection({ draft, onAgentsChange, builtinPresets = [], families, 
     h('div', { className: 'da-wf-preview-block' },
       h('div', { className: 'da-wf-preview-title' }, t('settings.workflowPreviewTitle')),
       h('p', { className: 'da-field-hint' }, t('settings.workflowPreviewHint')),
-      h(WorkflowPreview, { previews: effectivePreviews, templates: workflowTemplates, roles: { ...(state.roles_v2 ?? {}), ...(draft.roles ?? {}) }, state, t }))));
+      h(WorkflowPreview, { previews: effectivePreviews, templates: workflowTemplates, roles: { ...(state.roles ?? {}), ...(draft.roles ?? {}) }, state, t }))));
 }
 
 // 模型载体路由：只按模型族配置 CLI / 桌面端首选，下拉只列出实际探测到该家族模型的工具。
@@ -1751,9 +1752,11 @@ function MultiSelect({ legend, options, selected = [], disabled, hint, emptyText
     setOpen(value => !value);
   };
   const toggle = value => onChange(chosen.includes(value) ? chosen.filter(item => item !== value) : [...chosen, value]);
-  const summary = items.length
+  // 选项来源为空却仍勾着配置里的值：这些值只是「未找到」的残留，收起态要点明，避免误以为该 Skill / MCP 实际可用。
+  const missingOnly = options.length === 0 && chosen.length > 0;
+  const summary = options.length
     ? (chosen.length ? chosen.map(labelOf).join('、') : t('settings.multiSelectNone'))
-    : emptyText;
+    : (missingOnly ? chosen.map(value => `${labelOf(value)}（${t('settings.valueMissing')}）`).join('、') : emptyText);
 
   return h('div', { className: 'da-ms-field' },
     h('span', { className: 'da-kv-label' }, legend),
@@ -1764,7 +1767,7 @@ function MultiSelect({ legend, options, selected = [], disabled, hint, emptyText
         'aria-haspopup': 'listbox',
         'aria-expanded': shown,
         'aria-label': `${legend}：${summary}`,
-        title: chosen.length ? chosen.map(labelOf).join('、') : undefined,
+        title: chosen.length ? summary : undefined,
         disabled: locked,
         onClick: toggleOpen,
       },
@@ -1792,39 +1795,81 @@ function MultiSelect({ legend, options, selected = [], disabled, hint, emptyText
         h('span', { className: 'da-ms-option-label' }, item.label),
         item.missing && h('span', { className: 'da-ms-missing' }, t('settings.valueMissing')));
       }))),
-    h('div', { className: 'da-field-hint' }, items.length ? hint : (emptyHint || hint)));
+    h('div', { className: 'da-field-hint' }, options.length ? hint : (emptyHint || hint)));
 }
 
-const ROLE_LIST_FIELDS = ['inject_skills', 'enable_heavy_mcps', 'block_native'];
+const ROLE_LIST_FIELDS = ['inject_skills', 'enable_mcps', 'block_native', 'allowed_write_paths'];
 
-function RolesSection({ draft, onAgentsChange, skills = [], disabled, t }) {
+const parseWritePaths = raw => String(raw ?? '').split(/[,\n]/).map(item => item.trim()).filter(Boolean);
+
+// 受控写入白名单输入框：保留用户键入中的尾部逗号/空格，仅在失焦或外部草稿变化时规整展示文本。
+function WritePathsInput({ ariaLabel, paths, disabled, onChange }) {
+  const normalized = paths.join(', ');
+  const [text, setText] = useState(normalized);
+  const lastSubmittedRef = useRef(normalized);
+  if (normalized !== lastSubmittedRef.current) {
+    lastSubmittedRef.current = normalized;
+    if (text !== normalized) setText(normalized);
+  }
+  return h('input', {
+    className: 'da-input da-mono',
+    'aria-label': ariaLabel,
+    disabled,
+    value: text,
+    placeholder: 'docs/**, openspec/**',
+    spellCheck: false,
+    onChange: e => {
+      const raw = e.target.value;
+      setText(raw);
+      const parsed = parseWritePaths(raw);
+      lastSubmittedRef.current = parsed.join(', ');
+      onChange(parsed);
+    },
+    onBlur: () => {
+      const formatted = parseWritePaths(text).join(', ');
+      lastSubmittedRef.current = formatted;
+      if (text !== formatted) setText(formatted);
+    },
+  });
+}
+
+function RolesSection({ draft, onAgentsChange, skills = [], hosts = {}, disabled, t }) {
   const roles = draft.roles ?? {};
-  const heavyMCPs = Object.keys(draft.heavy_mcps ?? {}).sort().map(value => ({ value, label: value }));
+  const mcps = Object.keys(draft.mcps ?? {}).sort().map(value => ({ value, label: value }));
   const skillOptions = skills.map(value => ({ value, label: value }));
   const blockOptions = BLOCK_NATIVE_OPTIONS.map(value => ({
     value, label: t(`settings.blockNativeItem.${value}`), title: t(`settings.blockNativeItemHint.${value}`),
   }));
+  const hostOptions = Object.values(hosts ?? {}).sort((a, b) => String(a.host_id).localeCompare(String(b.host_id)));
   const sorted = Object.entries(roles).sort((a, b) =>
     ARCHETYPES.indexOf(a[1].archetype) - ARCHETYPES.indexOf(b[1].archetype) || a[0].localeCompare(b[0]));
   const setRole = (id, patch) => {
     const next = { ...roles[id] };
     for (const [key, value] of Object.entries(patch)) {
-      // 清单字段清空后直接删键，保持 agents.yaml 简洁。
+      // 清单字段清空后直接删键，保持 agents.yaml 简洁；偏好主机留空同样删键（等同「自动」）。
       if (ROLE_LIST_FIELDS.includes(key) && Array.isArray(value) && !value.length) delete next[key];
+      else if (key === 'preferred_host' && !value) delete next[key];
       else next[key] = value;
     }
     onAgentsChange({ ...draft, roles: { ...roles, [id]: next } });
   };
+  const stackedRow = (label, control, hint, key) => h('div', { key, className: 'da-kv-row da-kv-row-stacked' },
+    h('span', { className: 'da-kv-label' }, label),
+    h('div', { className: 'da-kv-control' }, control, hint && h('div', { className: 'da-field-hint' }, hint)));
   return h('div', { className: 'da-settings-card' },
     sorted.map(([id, role]) => {
       const name = role.label || id;
       const zeroSpoiler = role.isolation === 'zero_spoiler';
       const isolation = role.isolation || 'standard';
-      // 摘要行：角色名 · ID · 岗位类型 · 运行面 · 隔离级别 · 只读 · 注入 X / 屏蔽 Y；点开才显示完整装备编辑。
+      const writePaths = splitList(role.allowed_write_paths);
+      // 摘要行：角色名 · ID · 岗位类型 · 运行面 · 隔离级别 · 只读 · 偏好主机 · 注入 X / 挂载 Y / 屏蔽 Z / 可写 N 项；点开才显示完整装备编辑。
       const counts = [
         splitList(role.inject_skills).length ? t('settings.roleSummaryInject', { count: splitList(role.inject_skills).length }) : '',
+        splitList(role.enable_mcps).length ? t('settings.roleSummaryMcp', { count: splitList(role.enable_mcps).length }) : '',
         splitList(role.block_native).length ? t('settings.roleSummaryBlock', { count: splitList(role.block_native).length }) : '',
+        !role.read_only && writePaths.length ? t('settings.roleSummaryWrite', { count: writePaths.length }) : '',
       ].filter(Boolean);
+      const preferredKnown = hostOptions.some(host => host.host_id === role.preferred_host);
       return h('details', { key: id, className: 'da-role-card', 'data-isolation': isolation },
         h('summary', { className: 'da-role-summary' },
           h('strong', null, name),
@@ -1833,72 +1878,218 @@ function RolesSection({ draft, onAgentsChange, skills = [], disabled, t }) {
           role.surface && h('span', { className: 'da-muted' }, role.surface),
           h('span', { className: 'da-badge', 'data-tone': isolation === 'standard' ? 'muted' : 'brand' }, t(`settings.isolation.${isolation}`)),
           role.read_only && h('span', { className: 'da-badge', 'data-tone': 'muted' }, t('settings.readOnly')),
+          role.preferred_host && h('span', { className: 'da-chip', 'data-tone': preferredKnown ? '' : 'warn', title: preferredKnown ? role.preferred_host : t('settings.preferredHostUnknown') },
+            t('settings.roleSummaryHost', { host: (preferredKnown ? hostOptions.find(host => host.host_id === role.preferred_host)?.display_name : null) || role.preferred_host })),
           counts.length > 0 && h('span', { className: 'da-muted da-role-summary-counts' }, counts.join(' · '))),
         h('div', { className: 'da-role-body' },
-        h('label', { className: 'da-switch-row' },
-          h('input', {
-            type: 'checkbox',
-            'aria-label': `${name} · ${t('settings.readOnly')}`,
-            checked: Boolean(role.read_only),
-            disabled,
-            onChange: e => setRole(id, { read_only: e.target.checked }),
-          }),
-          h('span', { className: 'da-switch-label' }, t('settings.readOnly')),
-          h('span', { className: 'da-field-hint' }, t('settings.readOnlyHint'))),
-        h('div', { className: 'da-kv-row da-kv-row-stack' },
-          h('span', { className: 'da-kv-label' }, t('settings.isolation')),
-          h('div', { className: 'da-choice-cards', role: 'radiogroup', 'aria-label': `${name} · ${t('settings.isolation')}` },
-            ISOLATIONS.map(level => h('button', {
-              key: level,
-              type: 'button',
-              role: 'radio',
-              className: 'da-choice-card',
-              'aria-checked': isolation === level,
+          h('label', { className: 'da-switch-row' },
+            h('input', {
+              type: 'checkbox',
+              'aria-label': `${name} · ${t('settings.readOnly')}`,
+              checked: Boolean(role.read_only),
               disabled,
-              onClick: () => {
-                // 零剧透角色禁止注入内部技能与重型 MCP：切换时自动清空；独立只读按名称约定同时开启只读运行。
-                if (level === 'zero_spoiler') setRole(id, { isolation: level, inject_skills: [], enable_heavy_mcps: [] });
-                else setRole(id, level === 'independent_ro' && !role.read_only ? { isolation: level, read_only: true } : { isolation: level });
+              onChange: e => setRole(id, { read_only: e.target.checked }),
+            }),
+            h('span', { className: 'da-switch-label' }, t('settings.readOnly')),
+            h('span', { className: 'da-field-hint' }, t('settings.readOnlyHint'))),
+          h('div', { className: 'da-kv-row da-kv-row-stacked' },
+            h('span', { className: 'da-kv-label' }, t('settings.isolation')),
+            h('div', { className: 'da-choice-cards', role: 'radiogroup', 'aria-label': `${name} · ${t('settings.isolation')}` },
+              ISOLATIONS.map(level => h('button', {
+                key: level,
+                type: 'button',
+                role: 'radio',
+                className: 'da-choice-card',
+                'aria-checked': isolation === level,
+                disabled,
+                onClick: () => {
+                  // 零剧透角色禁止注入内部技能与按需 MCP：切换时自动清空；独立只读按名称约定同时开启只读运行。
+                  if (level === 'zero_spoiler') setRole(id, { isolation: level, inject_skills: [], enable_mcps: [] });
+                  else setRole(id, level === 'independent_ro' && !role.read_only ? { isolation: level, read_only: true } : { isolation: level });
+                },
               },
-            },
-            h('span', { className: 'da-choice-title' }, t(`settings.isolation.${level}`)),
-            h('span', { className: 'da-choice-hint' }, t(`settings.isolationHint.${level}`))))),
-          zeroSpoiler && h('div', { className: 'da-banner da-banner-warn', role: 'status' }, Icons.shield(12), t('settings.zeroSpoilerCleared'))),
-        h('div', { className: 'da-role-fields' },
-          h(MultiSelect, {
-            legend: t('settings.injectSkills'),
-            options: skillOptions,
-            selected: role.inject_skills,
-            disabled: disabled || zeroSpoiler,
-            hint: t('settings.injectSkillsHint'),
-            emptyText: t('settings.injectSkillsNone'),
-            emptyHint: t('settings.injectSkillsEmptyHint'),
-            onChange: value => setRole(id, { inject_skills: value }),
-            t,
-          }),
-          h(MultiSelect, {
-            legend: t('settings.heavyMCPs'),
-            options: heavyMCPs,
-            selected: role.enable_heavy_mcps,
-            disabled: disabled || zeroSpoiler,
-            hint: t('settings.heavyMcpHint'),
-            emptyText: t('settings.heavyMcpNone'),
-            emptyHint: t('settings.heavyMcpEmptyHint'),
-            onChange: value => setRole(id, { enable_heavy_mcps: value }),
-            t,
-          }),
-          h(MultiSelect, {
-            legend: t('settings.blockNative'),
-            options: blockOptions,
-            selected: role.block_native,
-            disabled,
-            hint: t('settings.blockNativeHint'),
-            emptyText: t('settings.blockNativeNone'),
-            onChange: value => setRole(id, { block_native: value }),
-            t,
-          }))),
+              h('span', { className: 'da-choice-title' }, t(`settings.isolation.${level}`)),
+              h('span', { className: 'da-choice-hint' }, t(`settings.isolationHint.${level}`)))))),
+          // 告警条放在角色正文直接子级，占满整行；放在隔离级别的两列行里会被挤成一窄条。
+          zeroSpoiler && h('div', { className: 'da-banner da-banner-warn', role: 'status' }, Icons.shield(12), t('settings.zeroSpoilerCleared')),
+          h('div', { className: 'da-role-fields' },
+            stackedRow(t('settings.preferredHost'),
+              h('select', {
+                className: 'da-select',
+                'aria-label': `${name} · ${t('settings.preferredHost')}`,
+                disabled,
+                value: role.preferred_host || '',
+                onChange: e => setRole(id, { preferred_host: e.target.value }),
+              },
+              h('option', { value: '' }, t('settings.preferredHostAuto')),
+              (role.preferred_host && !preferredKnown ? [{ host_id: role.preferred_host, display_name: role.preferred_host }] : [])
+                .concat(hostOptions).map(host => h('option', { key: host.host_id, value: host.host_id, title: host.host_id }, host.display_name || host.host_id))),
+              t('settings.preferredHostHint'), 'preferred_host'),
+            // 受限写入白名单只在非只读角色上有意义：逗号或换行分隔的项目内相对路径 / glob，留空不限制。
+            !role.read_only && stackedRow(t('settings.allowedWritePaths'),
+              h(WritePathsInput, {
+                ariaLabel: `${name} · ${t('settings.allowedWritePaths')}`,
+                paths: writePaths,
+                disabled,
+                onChange: value => setRole(id, { allowed_write_paths: value }),
+              }),
+              t('settings.allowedWritePathsHint'), 'allowed_write_paths'),
+            h(MultiSelect, {
+              legend: t('settings.injectSkills'),
+              options: skillOptions,
+              selected: role.inject_skills,
+              disabled: disabled || zeroSpoiler,
+              hint: t('settings.injectSkillsHint'),
+              emptyText: t('settings.injectSkillsNone'),
+              emptyHint: t('settings.injectSkillsEmptyHint'),
+              onChange: value => setRole(id, { inject_skills: value }),
+              t,
+            }),
+            h(MultiSelect, {
+              legend: t('settings.mcps'),
+              options: mcps,
+              selected: role.enable_mcps,
+              disabled: disabled || zeroSpoiler,
+              hint: t('settings.mcpHint'),
+              emptyText: t('settings.mcpNone'),
+              emptyHint: t('settings.mcpEmptyHint'),
+              onChange: value => setRole(id, { enable_mcps: value }),
+              t,
+            }),
+            h(MultiSelect, {
+              legend: t('settings.blockNative'),
+              options: blockOptions,
+              selected: role.block_native,
+              disabled,
+              hint: t('settings.blockNativeHint'),
+              emptyText: t('settings.blockNativeNone'),
+              onChange: value => setRole(id, { block_native: value }),
+              t,
+            }))),
         );
     }));
+}
+
+const MCP_TRANSPORTS = ['stdio', 'streamable-http', 'sse'];
+const MCP_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const EMPTY_MCP_FORM = { key: '', name: '', transport: 'stdio', cmd: '', url: '', env: '', headers: '' };
+
+// KEY=VALUE 行 ↔ 映射：环境变量与请求头按行编辑，保持轻量。
+const parsePairs = text => Object.fromEntries(String(text ?? '').split('\n')
+  .map(line => line.trim()).filter(Boolean)
+  .map(line => {
+    const idx = line.indexOf('=');
+    return idx > 0 ? [line.slice(0, idx).trim(), line.slice(idx + 1).trim()] : [line, ''];
+  })
+  .filter(([key]) => key));
+const formatPairs = pairs => Object.entries(pairs ?? {}).map(([key, value]) => `${key}=${value}`).join('\n');
+
+// 按需挂载 MCP 维护卡片：一览名称 / 传输方式 / 命令或 URL，支持新增、编辑、删除，随 agents.yaml 草稿一起热保存。
+function MCPsSection({ draft, onAgentsChange, disabled, t }) {
+  const mcps = draft.mcps ?? {};
+  const [form, setForm] = useState(null);
+  const [formError, setFormError] = useState('');
+  const setMcps = next => onAgentsChange({ ...draft, mcps: next });
+  const sorted = Object.keys(mcps).sort();
+  const summary = spec => (spec?.transport === 'stdio' || !spec?.transport ? (spec?.cmd ?? []).join(' ') : (spec?.url || ''));
+  const startEdit = (key = '') => {
+    const spec = key ? mcps[key] : {};
+    setFormError('');
+    setForm({
+      key, name: key, transport: spec.transport || 'stdio', cmd: (spec.cmd ?? []).join(' '), url: spec.url ?? '',
+      env: formatPairs(spec.env), headers: formatPairs(spec.headers),
+    });
+  };
+  const patch = value => setForm(prev => ({ ...prev, ...value }));
+  const submit = () => {
+    const name = form.name.trim();
+    const error = !MCP_NAME_RE.test(name) || name === '.' || name === '..' ? t('settings.mcpNameInvalid')
+      : form.key !== name && mcps[name] ? t('settings.mcpDuplicate', { name })
+      : !MCP_TRANSPORTS.includes(form.transport) ? t('settings.mcpTransportInvalid')
+      : form.transport === 'stdio' && !form.cmd.trim() ? t('settings.mcpCmdRequired')
+      : form.transport !== 'stdio' && !/^https?:\/\/\S+$/i.test(form.url.trim()) ? t('settings.mcpUrlRequired') : '';
+    setFormError(error);
+    if (error) return;
+    const spec = { name, transport: form.transport };
+    if (form.transport === 'stdio') {
+      spec.cmd = form.cmd.trim().split(/\s+/);
+      const env = parsePairs(form.env);
+      if (Object.keys(env).length) spec.env = env;
+    } else {
+      spec.url = form.url.trim();
+      const headers = parsePairs(form.headers);
+      if (Object.keys(headers).length) spec.headers = headers;
+    }
+    const next = { ...mcps };
+    if (form.key && form.key !== name) delete next[form.key];
+    next[name] = spec;
+    setMcps(next);
+    setForm(null);
+  };
+  const row = (label, control, hint, key) => h('div', { key, className: 'da-kv-row da-kv-row-stacked' },
+    h('span', { className: 'da-kv-label' }, label),
+    h('div', { className: 'da-kv-control' }, control, hint && h('div', { className: 'da-field-hint' }, hint)));
+  return h('div', { className: 'da-settings-card da-mcp-card' },
+    h('div', { className: 'da-kv-stack' },
+      sorted.length
+        ? sorted.map(key => h('div', { key, className: 'da-mcp-row' },
+          h('div', { className: 'da-mcp-row-head' },
+            h('div', { className: 'da-mcp-row-title' },
+              h('strong', { className: 'da-mono' }, key),
+              h('span', { className: 'da-chip da-mono' }, mcps[key].transport || 'stdio'),
+              (mcps[key].env && Object.keys(mcps[key].env).length || mcps[key].headers && Object.keys(mcps[key].headers).length)
+                && h('span', { className: 'da-muted' }, t('settings.mcpHasSecrets'))),
+            h('span', { className: 'da-decision-aux' },
+              h('button', { type: 'button', className: 'da-btn da-btn-sm da-btn-ghost', disabled, onClick: () => startEdit(key) }, t('settings.mcpEdit')),
+              h('button', {
+                type: 'button', className: 'da-btn da-btn-sm da-btn-danger', disabled,
+                'aria-label': t('settings.mcpDeleteNamed', { name: key }),
+                onClick: () => { const next = { ...mcps }; delete next[key]; setMcps(next); if (form?.key === key) setForm(null); },
+              }, Icons.trash(12), t('settings.mcpDelete')))),
+          h('div', { className: 'da-mono da-muted da-mcp-row-summary', title: summary(mcps[key]) }, summary(mcps[key]) || '—')))
+        : h('div', { className: 'da-empty da-mcp-empty' }, t('settings.mcpsNone'))),
+    form && h('div', { className: 'da-mcp-form da-kv-stack', role: 'group', 'aria-label': t('settings.mcpFormTitle') },
+      row(t('settings.mcpName'), h('input', {
+        className: 'da-input da-mono', 'aria-label': t('settings.mcpName'), disabled, value: form.name, spellCheck: false,
+        onChange: e => patch({ name: e.target.value }),
+      }), t('settings.mcpNameHint'), 'name'),
+      row(t('settings.mcpTransport'), h('select', {
+        className: 'da-select', 'aria-label': t('settings.mcpTransport'), disabled, value: form.transport,
+        onChange: e => patch({ transport: e.target.value }),
+      }, MCP_TRANSPORTS.map(name => h('option', { key: name, value: name }, name))), t('settings.mcpTransportHint'), 'transport'),
+      form.transport === 'stdio'
+        ? [
+          row(t('settings.mcpCommand'), h('input', {
+            className: 'da-input da-mono', 'aria-label': t('settings.mcpCommand'), disabled, value: form.cmd, spellCheck: false,
+            placeholder: 'npx -y @playwright/mcp@latest',
+            onChange: e => patch({ cmd: e.target.value }),
+          }), t('settings.mcpCmdHint'), 'cmd'),
+          row(t('settings.mcpEnv'), h('textarea', {
+            className: 'da-input da-textarea da-mono', 'aria-label': t('settings.mcpEnv'), disabled, value: form.env, spellCheck: false,
+            placeholder: 'API_KEY=...',
+            onChange: e => patch({ env: e.target.value }),
+          }), t('settings.mcpPairsHint'), 'env'),
+        ]
+        : [
+          row(t('settings.mcpURL'), h('input', {
+            className: 'da-input da-mono', 'aria-label': t('settings.mcpURL'), disabled, value: form.url, spellCheck: false,
+            placeholder: 'http://127.0.0.1:8765/mcp',
+            onChange: e => patch({ url: e.target.value }),
+          }), t('settings.mcpUrlHint'), 'url'),
+          row(t('settings.mcpHeaders'), h('textarea', {
+            className: 'da-input da-textarea da-mono', 'aria-label': t('settings.mcpHeaders'), disabled, value: form.headers, spellCheck: false,
+            placeholder: 'Authorization=Bearer ...',
+            onChange: e => patch({ headers: e.target.value }),
+          }), t('settings.mcpPairsHint'), 'headers'),
+        ],
+      formError && h('div', { className: 'da-banner da-banner-error', role: 'alert' }, Icons.warning(13), formError),
+      h('div', { className: 'da-actions' },
+        h('button', { type: 'button', className: 'da-btn da-btn-primary da-btn-sm', disabled, onClick: submit }, t('settings.mcpSave')),
+        h('button', { type: 'button', className: 'da-btn da-btn-sm', disabled, onClick: () => setForm(null) }, t('common.cancel')))),
+    !form && h('div', { className: 'da-actions' },
+      h('button', {
+        type: 'button', className: 'da-btn da-btn-sm', disabled, onClick: () => startEdit(''),
+      }, Icons.plus(12), t('settings.mcpAdd'))));
 }
 function BasicSection({ basic, basicDirty, hosts, settings, disabled, onChange, onSave, onRefreshAnchors, onSyncNow, onRefreshCapabilities, t }) {
   const cron = validateCron(basic.sync_cron);
@@ -2039,7 +2230,12 @@ export function SettingsView({
       icon: Icons.shield(14),
       title: t('settings.rolesTitle'),
       hint: t('settings.rolesHint'),
-    }, h(RolesSection, { draft, onAgentsChange, skills: injectableSkills(state), disabled: busy || loading, t })),
+    }, h(RolesSection, { draft, onAgentsChange, skills: injectableSkills(state), hosts: state.hosts ?? {}, disabled: busy || loading, t })),
+    h(SettingsSection, {
+      icon: Icons.plug(14),
+      title: t('settings.mcpsTitle'),
+      hint: t('settings.mcpsHint'),
+    }, h(MCPsSection, { draft, onAgentsChange, disabled: busy || loading, t })),
     h(BasicSection, {
       basic,
       basicDirty,

@@ -240,6 +240,15 @@ func TestACPHelperProcess(t *testing.T) {
 				stopReason := map[string]string{"stop-max-tokens": "max_tokens", "stop-refusal": "refusal"}[mode]
 				reply(msg.ID, map[string]any{"stopReason": stopReason})
 			default:
+				if mode == "server-cancelled" {
+					reply(msg.ID, map[string]any{"stopReason": "cancelled", "_meta": map[string]any{"codebuddy.ai/errorMessage": "permission rejected aborted turn"}})
+					break
+				}
+				if mode == "no-thought-level" {
+					notify(map[string]any{"update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": `{"event":"completed","summary":"orchestrator ok","verdict":"pass"}`}}})
+					reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+					break
+				}
 				notify(map[string]any{"update": map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "SECRET_THOUGHT"}}})
 				notify(map[string]any{"update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "t1", "kind": "read"}})
 				notify(map[string]any{"update": map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "t1", "kind": "other"}})
@@ -284,7 +293,7 @@ func makeACPTestRun(t *testing.T, mode, dispatchID string, plan *protocol.Execut
 			TaskID:      "tsk-" + dispatchID,
 			ProjectID:   "demo",
 			Mode:        "background",
-			AgentName:   "z-cli",
+			Selection:   protocol.Selection{Harness: "zcode-cli"},
 			SessionMode: "new",
 			TimeoutSec:  10,
 			VCSAndScope: protocol.VCSAndScope{ReadOnly: readOnly},
@@ -544,7 +553,7 @@ func TestACPProbeEntryAndReload(t *testing.T) {
 	}
 	t.Setenv("DIST_AGENT_ACP_TEST_MODE", "normal")
 	cfgPath := filepath.Join(home, "worker.yaml")
-	cfgYAML := fmt.Sprintf("host_id: w1\ncontrol_ws_url: ws://127.0.0.1:7700/v1/ws\nauth_token: tok\nprojects_root: %s\noverrides:\n  agent_templates:\n    z-cli:\n      runtime: acp\n      cmd: [%q, %q]\n    dsh:\n      runtime: dsh\n      transport: acp\n      cmd: [%q, %q]\n    antigravity-cli:\n      runtime: agy\n      transport: acp\n      cmd: [%q, %q]\n", proj, exe, "-test.run=^TestACPHelperProcess$", exe, "-test.run=^TestACPHelperProcess$", exe, "-test.run=^TestACPHelperProcess$")
+	cfgYAML := fmt.Sprintf("host_id: w1\ncontrol_ws_url: ws://127.0.0.1:7700/v1/ws\nauth_token: tok\nprojects_root: %s\noverrides:\n  agent_templates:\n    zcode-cli:\n      runtime: acp\n      cmd: [%q, %q]\n    dsh:\n      runtime: dsh\n      transport: acp\n      cmd: [%q, %q]\n    agy-cli:\n      runtime: agy\n      transport: acp\n      cmd: [%q, %q]\n", proj, exe, "-test.run=^TestACPHelperProcess$", exe, "-test.run=^TestACPHelperProcess$", exe, "-test.run=^TestACPHelperProcess$")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -557,42 +566,22 @@ func TestACPProbeEntryAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.ConfigPath = cfgPath
-	res, err := w.ProbeEntry(context.Background(), protocol.EntryProbeRequest{Agent: "z-cli", Level: "session"})
+	res, err := w.probeCLIHarness(context.Background(), "zcode-cli")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if res.Status != "available" || len(res.Models) != 2 {
 		t.Fatalf("unexpected probe result: %+v", res)
 	}
-	for agent, family := range map[string]string{"dsh": "dsh", "antigravity-cli": "agy"} {
-		probe, err := w.ProbeEntry(context.Background(), protocol.EntryProbeRequest{Agent: agent, Level: "session"})
+	for agent, family := range map[string]string{"dsh": "dsh", "agy-cli": "agy"} {
+		probe, err := w.probeCLIHarness(context.Background(), agent)
 		if err != nil || probe.Status != "available" || probe.Runtime != family || len(probe.Models) != 2 {
 			t.Fatalf("%s ACP probe should retain runtime family %q and discover models: %+v err=%v", agent, family, probe, err)
 		}
-		info := entryInfo(agent, w.agents[agent])
-		if info.Runtime != family || !slices.Contains(info.Capabilities, "acp") {
-			t.Fatalf("%s entry must advertise family and ACP independently: %+v", agent, info)
+		rt, canResume := harnessMeta(agent, w.agents[agent])
+		if rt != family || !canResume {
+			t.Fatalf("%s meta must advertise family and resume independently: rt=%q resume=%v", agent, rt, canResume)
 		}
-	}
-	// ReloadEntries with broken YAML preserves old template.
-	if err := os.WriteFile(cfgPath, []byte("invalid: [yaml"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := w.ReloadEntries(); err == nil {
-		t.Fatal("expected reload error on invalid yaml")
-	}
-	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0600); err != nil {
-		t.Fatal(err)
-	}
-	entries, _, err := w.ReloadEntries()
-	if err != nil || entries["z-cli"].Runtime != "acp" {
-		t.Fatalf("reload failed: entries=%+v err=%v", entries, err)
-	}
-	if got := entryInfo("z-cli", defaults.AgentTemplate{Runtime: "acp", Cmd: []string{"z-cli", "acp"}}).Kind; got != "harness" {
-		t.Fatalf("expected builtin z-cli kind=harness, got %q", got)
-	}
-	if got := entryInfo("glm-max", defaults.AgentTemplate{Runtime: "dsh", Cmd: []string{"dsh"}}).Kind; got != "alias" {
-		t.Fatalf("expected custom alias glm-max kind=alias, got %q", got)
 	}
 }
 
@@ -662,36 +651,15 @@ func TestClassifyFailureAndExtendControlFile(t *testing.T) {
 	}
 }
 
-func TestEntryInfoResumeProbeAndSyncItemDigests(t *testing.T) {
-	// R11: 缺 ResumeCmd 可执行文件时仅禁续接，不隐藏新单入口。
-	info := entryInfo("custom-tool", defaults.AgentTemplate{
+func TestHarnessMetaResumeProbe(t *testing.T) {
+	// 缺 ResumeCmd 可执行文件时仅禁续接，不隐藏新单入口。
+	_, canResume := harnessMeta("custom-tool", defaults.AgentTemplate{
 		Cmd:       []string{"sh"},
 		ResumeCmd: []string{"/definitely-missing-resume-bin-xyz"},
 		Runtime:   "custom",
 	})
-	if info.Resume {
-		t.Fatal("expected Resume=false when resume binary missing")
-	}
-
-	// R14: 逐项资源摘要。
-	home := t.TempDir()
-	skillDir := filepath.Join(home, "synced", "dev", "skills", "skill-a")
-	if err := os.MkdirAll(skillDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(home, "synced", "dev", "AGENTS.md"), []byte("rules"), 0600)
-	_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("v1"), 0600)
-	d1 := syncItemDigests(home, "dev")
-	if d1["rules:AGENTS.md"] == "" || d1["skill:skill-a"] == "" {
-		t.Fatalf("missing item digests: %+v", d1)
-	}
-	// Adding unrelated skill-b does not alter skill-a digest.
-	skillB := filepath.Join(home, "synced", "dev", "skills", "skill-b")
-	_ = os.MkdirAll(skillB, 0700)
-	_ = os.WriteFile(filepath.Join(skillB, "SKILL.md"), []byte("b1"), 0600)
-	d2 := syncItemDigests(home, "dev")
-	if d1["skill:skill-a"] != d2["skill:skill-a"] || d1["rules:AGENTS.md"] != d2["rules:AGENTS.md"] {
-		t.Fatal("unrelated skill changed selected item digests")
+	if canResume {
+		t.Fatal("expected resume=false when resume binary missing")
 	}
 }
 
@@ -736,7 +704,7 @@ func TestACPGroupedOptionsAndModelResolution(t *testing.T) {
 	if !ok || agyResolved != "gemini-4-neon" || agyEffort != "high" {
 		t.Fatalf("agy suffix resolve failed: ok=%v model=%q effort=%q", ok, agyResolved, agyEffort)
 	}
-	if defaults.ACPMode("antigravity-cli", "agy", true) != "plan" || defaults.ACPMode("agy-alias", "agy", false) != "accept-edits" || defaults.ACPMode("dsh-alias", "dsh", true) != "" {
+	if defaults.ACPMode("agy-cli", "agy", true) != "plan" || defaults.ACPMode("agy-alias", "agy", false) != "accept-edits" || defaults.ACPMode("dsh-alias", "dsh", true) != "" {
 		t.Fatal("unexpected defaultACPMode mapping")
 	}
 }
@@ -758,24 +726,24 @@ func TestACPStageTimeoutIsClassifiedAsRuntimeTimeout(t *testing.T) {
 
 func TestACPTransportOnlyUsesConfiguredACPAdapters(t *testing.T) {
 	templates := defaults.DefaultAgentTemplates()
-	for _, name := range []string{"dsh", "antigravity-cli", "z-cli", "codebuddy"} {
+	for _, name := range []string{"dsh", "agy-cli", "zcode-cli", "codebuddy"} {
 		if !isACPTransport(name, templates[name]) {
 			t.Fatalf("%s default should use ACP transport", name)
 		}
 	}
-	if agentRuntimeKind("dsh", templates["dsh"]) != "dsh" || agentRuntimeKind("antigravity-cli", templates["antigravity-cli"]) != "agy" {
+	if agentRuntimeKind("dsh", templates["dsh"]) != "dsh" || agentRuntimeKind("agy-cli", templates["agy-cli"]) != "agy" {
 		t.Fatal("DSH and Antigravity runtime families must remain distinct from transport")
 	}
 	if templates["dsh"].Runtime != "dsh" || templates["dsh"].Transport != "acp" || !reflect.DeepEqual(templates["dsh"].Cmd, []string{"dsh", "--profile", "acp"}) {
 		t.Fatalf("unexpected DSH ACP template: %+v", templates["dsh"])
 	}
-	if templates["antigravity-cli"].Runtime != "agy" || templates["antigravity-cli"].Transport != "acp" || !reflect.DeepEqual(templates["antigravity-cli"].Cmd, []string{"agy", "acp", "--sandbox"}) {
-		t.Fatalf("unexpected AGY ACP template: %+v", templates["antigravity-cli"])
+	if templates["agy-cli"].Runtime != "agy" || templates["agy-cli"].Transport != "acp" || !reflect.DeepEqual(templates["agy-cli"].Cmd, []string{"agy", "acp", "--sandbox"}) {
+		t.Fatalf("unexpected AGY ACP template: %+v", templates["agy-cli"])
 	}
-	for _, name := range []string{"dsh", "antigravity-cli", "z-cli", "codebuddy"} {
-		entry := entryInfo(name, templates[name])
-		if entry.Runtime != agentRuntimeKind(name, templates[name]) || !slices.Contains(entry.Capabilities, "acp") || !entry.Resume {
-			t.Fatalf("entry should expose ACP and defer resume capability validation to session initialization: %+v", entry)
+	for _, name := range []string{"dsh", "agy-cli", "zcode-cli", "codebuddy"} {
+		rt, canResume := harnessMeta(name, templates[name])
+		if rt != agentRuntimeKind(name, templates[name]) || !canResume {
+			t.Fatalf("harness should expose runtime and defer resume capability validation to session initialization: rt=%q resume=%v", rt, canResume)
 		}
 	}
 	if !isACPTransport("legacy-custom", defaults.AgentTemplate{Runtime: "acp", Cmd: []string{"custom-acp"}}) {
@@ -804,7 +772,7 @@ func TestDSHACPPermissionPatch(t *testing.T) {
 	}
 	out, err := prepareRuntime(home, "dev", "dsh", "new", proj, map[string]string{
 		"dispatch_id": "dsh-default", "read_only": "true", "executable": dshExe, "runtime": "dsh", "transport": "acp",
-	}, &protocol.Execution{Runtime: "dsh", Transport: "acp", Assets: &protocol.Assets{}})
+	}, &protocol.Execution{Runtime: "dsh", Transport: "acp", Loadout: &protocol.Loadout{}})
 	if err != nil {
 		t.Fatalf("prepareRuntime default DSH failed: %v", err)
 	}
@@ -827,7 +795,7 @@ func TestDSHACPPermissionPatch(t *testing.T) {
 	}
 	writeOut, err := prepareRuntime(home, "dev", "dsh", "new", proj, map[string]string{
 		"dispatch_id": "dsh-acp-write", "read_only": "false", "executable": dshExe, "runtime": "dsh", "transport": "acp",
-	}, &protocol.Execution{Runtime: "dsh", Transport: "acp", Assets: &protocol.Assets{}})
+	}, &protocol.Execution{Runtime: "dsh", Transport: "acp", Loadout: &protocol.Loadout{}})
 	if err != nil {
 		t.Fatalf("prepareRuntime writable DSH ACP failed: %v", err)
 	}
@@ -883,7 +851,7 @@ func TestProbeCodexModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DIST_AGENT_CODEX_PROBE_HELPER", "1")
-	res := protocol.EntryProbeResult{HostID: "w1", Agent: "codex-cli", Runtime: "codex", Level: "session"}
+	res := cliProbeResult{Runtime: "codex"}
 	if err := probeCodexModels(context.Background(), []string{exe, "-test.run=^TestCodexAppServerHelper$"}, t.TempDir(), &res); err != nil {
 		t.Fatalf("probeCodexModels failed: %v", err)
 	}
@@ -994,5 +962,399 @@ func TestACPPermissionEngineAndDynamicMode(t *testing.T) {
 	}
 	if got := resolveACPMode("dsh", "dsh", true, "", zOpt); got != "" {
 		t.Fatalf("dsh should return empty mode, got %q", got)
+	}
+}
+
+func TestIsSafeReadOnlyShellCommandChainedAndGitC(t *testing.T) {
+	allowed := []string{
+		`git -C /home/agent/projects/tuning-fork status --short && git -C /home/agent/projects/tuning-fork rev-parse HEAD && ls -la`,
+		`git --no-pager --no-optional-locks diff --stat`,
+		`git tag --list && git branch -a`,
+		`pwd && cat README.md && sed -n '1,20p' README.md`,
+		`git status | grep foo`,
+		`git status || true`,
+		`git diff --stat | head -n 20`,
+		`git ls-files -o --exclude-standard`,
+		`git log --format="%H | %s" -n 5`,
+		`rg "foo|bar" src/ && echo "---"; true`,
+		`sed 's/foo/bar/g' README.md`,
+		`echo "hi" 2>&1 2>/dev/null`,
+		`GIT_PAGER=cat LC_ALL=C git log -n 3`,
+		`cat < README.md >/dev/null`,
+		`# comment line` + "\n" + `git status --short && wc -l README.md`,
+		`rg '$(foo)' README.md`,
+		`find . -name '*.go' -print0 | xargs -0 wc -l`,
+		`openspec validate --all --strict`,
+		`ruff check .`,
+		`ruff format --check .`,
+		`go vet ./...`,
+		`node -v && python3 --version`,
+	}
+	for _, cmd := range allowed {
+		if !isSafeReadOnlyShellCommand(map[string]any{"command": cmd}) {
+			t.Fatalf("expected safe read-only command allowed: %s", cmd)
+		}
+	}
+	denied := []string{
+		`git status > /tmp/out`,
+		`git status >> /tmp/out`,
+		`git status | tee out.txt`,
+		`git status || rm -f file.txt`,
+		`git status; rm -rf /`,
+		`git -c core.pager=sh status`,
+		`git --config-env=foo=BAR status`,
+		`git diff --output=/tmp/patch.diff`,
+		`git diff -o/tmp/patch.diff`,
+		`git diff --ext-diff`,
+		`git -C ../escape status`,
+		`git branch new-branch`,
+		`git tag v1.0`,
+		`git stash pop`,
+		`git config user.name foo`,
+		`git config --edit`,
+		`ls -la & pwd`,
+		`sed -i 's/a/b/' file.txt`,
+		`sed -n '1w /tmp/out' file.txt`,
+		`sed 's/a/b/e' file.txt`,
+		`sed 's/a/b/w /tmp/out' file.txt`,
+		`awk '{system("id")}' file.txt`,
+		`awk '{print > "/tmp/out"}' file.txt`,
+		`sort -o out.txt file.txt`,
+		`tail -f /var/log/syslog`,
+		`find . -exec rm {} +`,
+		`find . -name '*.go' | xargs rm -f`,
+		`git status && rm -f file.txt`,
+		`echo $(id)`,
+		"echo \"$(id)\"",
+		"echo `id`",
+		`LD_PRELOAD=/tmp/x.so ls`,
+		`GIT_EXTERNAL_DIFF=/tmp/x.sh git diff`,
+		`openspec archive change-1`,
+		`ruff check --fix .`,
+		`ruff format .`,
+		`go build ./...`,
+		`go env -w GOPROXY=off`,
+	}
+	for _, cmd := range denied {
+		if isSafeReadOnlyShellCommand(map[string]any{"command": cmd}) {
+			t.Fatalf("expected unsafe command denied: %s", cmd)
+		}
+	}
+}
+
+func TestIsSafeReadOnlyShellCommandInDirAndCd(t *testing.T) {
+	proj := "/home/agent/projects/tuning-fork"
+	allowed := []string{
+		`cd /home/agent/projects/tuning-fork && git status --short && echo "---" && git log --oneline -5 && echo "---" && git rev-parse HEAD`,
+		`cd backend && ls && cd .. && cd frontend && pwd`,
+		`cd /home/agent/projects/tuning-fork/backend && git -C .. status --short`,
+		`cd ./backend && cat pyproject.toml | head -n 10`,
+		`timeout 10 git log --oneline -5`,
+		`command -v git`,
+		`time git status --short`,
+		`cat README.md | jq . &>/dev/null`,
+	}
+	for _, cmd := range allowed {
+		if !isSafeReadOnlyShellCommandInDir(map[string]any{"CommandLine": cmd}, proj) {
+			t.Fatalf("expected safe command in projectDir allowed: %s", cmd)
+		}
+	}
+	denied := []string{
+		`cd /etc && ls`,
+		`cd ../other && ls`,
+		`cd backend && cd ../.. && ls`,
+		`cd -`,
+		`cd`,
+		`git -C /etc status`,
+		`cd backend && git -C ../.. status`,
+		`git status && { ls; }`,
+		`(git status)`,
+		`cat <<EOF` + "\nhello\nEOF",
+		`echo "unterminated`,
+	}
+	for _, cmd := range denied {
+		if isSafeReadOnlyShellCommandInDir(map[string]any{"command_line": cmd}, proj) {
+			t.Fatalf("expected escaping/unsafe command denied: %s", cmd)
+		}
+	}
+}
+
+func TestDangerousWriteCommandPrecision(t *testing.T) {
+	// 只读检索提及 git push/commit 不应误杀。
+	if isDangerousWriteCommand(map[string]any{"command": `rg "git push" docs/`}) {
+		t.Fatal("expected rg searching for 'git push' not flagged as dangerous")
+	}
+	if isDangerousWriteCommand(map[string]any{"command": `grep -rn "rm -rf /" internal/`}) {
+		t.Fatal("expected grep searching for 'rm -rf /' not flagged as dangerous")
+	}
+	for _, cmd := range []string{
+		`git -C repo push origin main`,
+		`git commit -m "msg"`,
+		`sudo rm -rf /tmp/foo`,
+		`rm -rf /`,
+		`rm -fr /*`,
+		`timeout 10 git push`,
+		`dd if=/dev/zero of=/tmp/x`,
+		`chmod -R 777 /`,
+		`mkfs.ext4 /dev/sdb1`,
+	} {
+		if !isDangerousWriteCommand(map[string]any{"command": cmd}) {
+			t.Fatalf("expected dangerous command flagged: %s", cmd)
+		}
+	}
+}
+
+func TestSafeReadOnlyToolsAndWritableOtherKind(t *testing.T) {
+	if !isSafeReadOnlyTool("think", "", nil) {
+		t.Fatal("think kind should be allowed in readOnly")
+	}
+	for _, name := range []string{"view_file", "grep_search", "mcp__dist-reference__lookup", "mcp__serena__find_symbol", "dist_git_status", "dist_diff"} {
+		if !isSafeReadOnlyTool("other", name, nil) {
+			t.Fatalf("expected tool %q allowed in readOnly", name)
+		}
+	}
+	if !isSafeReadOnlyTool("other", "dist_openspec", map[string]any{"action": "validate"}) {
+		t.Fatal("dist_openspec validate should be allowed in readOnly")
+	}
+	if isSafeReadOnlyTool("other", "dist_openspec", map[string]any{"action": "archive"}) {
+		t.Fatal("dist_openspec archive must be denied in readOnly")
+	}
+	if extractACPToolName(map[string]any{"toolName": "grep_search"}) != "grep_search" {
+		t.Fatal("extractACPToolName should read toolName")
+	}
+	rw := &acpSessionState{sessionID: "s1", readOnly: false, permissionCh: make(chan struct{}, 1)}
+	res := rw.permission(json.RawMessage(`{
+		"sessionId": "s1",
+		"toolCall": {"toolCallId": "tc1", "kind": "other", "title": "custom op"},
+		"options": [{"optionId": "allow", "kind": "allow_once"}, {"optionId": "reject", "kind": "reject_once"}]
+	}`))
+	if got := res["outcome"].(map[string]string)["optionId"]; got != "allow" {
+		t.Fatalf("writable mode should allow non-dangerous kind=other, got %+v", res)
+	}
+}
+
+func TestACPServerSideCancelReportsFailedNotUserCancelled(t *testing.T) {
+	home, store, r := makeACPTestRun(t, "server-cancelled", "acp-srv-cancel", &protocol.Execution{
+		Runtime: "acp",
+		ModelID: "provider-b/glm-5.4",
+		Mode:    "plan",
+	}, true)
+	if err := ExecuteRun(home, r.Request.DispatchID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Read(r.Request.DispatchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Event.Event != "failed" || got.Event.ErrorCategory != "tool_error" {
+		t.Fatalf("server-side cancelled must report failed/tool_error, got %+v", got.Event)
+	}
+	if strings.Contains(got.Event.Summary, "用户取消任务") || !strings.Contains(got.Event.Summary, "非用户取消") {
+		t.Fatalf("summary must clarify server abort rather than blaming user: %q", got.Event.Summary)
+	}
+	if !strings.Contains(got.Event.Summary, "permission rejected aborted turn") {
+		t.Fatalf("summary should include _meta errorMessage: %q", got.Event.Summary)
+	}
+}
+
+func TestACPFixedReasoningModelHelperSkipsMissingThoughtLevel(t *testing.T) {
+	if os.Getenv("DIST_AGENT_FIXED_REASONING_HELPER") != "1" {
+		return
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	curModel := "gemini-4-neon"
+	curMode := "default"
+	curOpts := func() []map[string]any {
+		opts := []map[string]any{
+			{
+				"id": "model", "category": "model", "currentValue": curModel,
+				"options": []map[string]any{
+					{"value": "gemini-4-neon", "name": "Gemini Neon"},
+					{"value": "gemini-4-carbon", "name": "Gemini Carbon"},
+					{"value": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)"},
+				},
+			},
+			{"id": "mode", "category": "mode", "currentValue": curMode, "options": []map[string]any{{"value": "default"}, {"value": "plan"}}},
+		}
+		switch curModel {
+		case "gemini-4-neon":
+			opts = append(opts, map[string]any{"id": "thought_level", "category": "thought_level", "currentValue": "high", "options": []map[string]any{{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}}})
+		case "gemini-4-carbon":
+			opts = append(opts, map[string]any{"id": "thought_level", "category": "thought_level", "currentValue": "medium", "options": []map[string]any{{"value": "low"}, {"value": "medium"}, {"value": "high"}}})
+		}
+		return opts
+	}
+	for sc.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(sc.Bytes(), &req) != nil {
+			continue
+		}
+		switch req.Method {
+		case "initialize":
+			fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"fake-agy","version":"1.6.1"},"agentCapabilities":{"sessionCapabilities":{"close":{}}}}}`+"\n", req.ID)
+		case "session/new":
+			b, _ := json.Marshal(curOpts())
+			fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"sessionId":"s-1","configOptions":%s}}`+"\n", req.ID, b)
+		case "session/set_config_option":
+			var p struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if p.ConfigID == "model" {
+				curModel = p.Value
+			} else if p.ConfigID == "mode" {
+				curMode = p.Value
+			}
+			b, _ := json.Marshal(curOpts())
+			fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"configOptions":%s}}`+"\n", req.ID, b)
+		case "session/prompt":
+			fmt.Fprintf(os.Stdout, `{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"{\"event\":\"completed\",\"summary\":\"orchestrator ok\",\"verdict\":\"pass\"}"}}}}`+"\n")
+			fmt.Fprintf(os.Stdout, `{"id":%s,"result":{"stopReason":"end_turn"}}`+"\n", req.ID)
+		case "session/close":
+			fmt.Fprintf(os.Stdout, `{"id":%s,"result":{}}`+"\n", req.ID)
+		}
+	}
+	os.Exit(0)
+}
+
+func TestPerModelReasoningProbeAndOrchestratorExecution(t *testing.T) {
+	home, proj := t.TempDir(), t.TempDir()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DIST_AGENT_FIXED_REASONING_HELPER", "1")
+	cfg := defaults.WorkerConfig{
+		HostID: "w1", ProjectsRoot: proj, AuthToken: "tok",
+		Overrides: defaults.Overrides{
+			AgentTemplates: map[string]defaults.AgentTemplate{
+				"agy-cli": {Runtime: "agy", Transport: "acp", Cmd: []string{exe, "-test.run=^TestACPFixedReasoningModelHelperSkipsMissingThoughtLevel$"}},
+			},
+		},
+	}
+	w, err := New(home, cfg, "dev", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := w.probeCLIHarness(context.Background(), "agy-cli")
+	if err != nil || res.Status != "available" || len(res.Models) != 3 {
+		t.Fatalf("unexpected probe: %+v err=%v", res, err)
+	}
+	byID := map[string]protocol.ACPModelOption{}
+	for _, m := range res.Models {
+		byID[m.ID] = m
+	}
+	if !slices.Equal(byID["gemini-4-neon"].Reasoning, []string{"low", "medium", "high", "xhigh"}) || byID["gemini-4-neon"].DefaultReasoning != "high" {
+		t.Fatalf("unexpected gemini-4-neon reasoning: %+v", byID["gemini-4-neon"])
+	}
+	if !slices.Equal(byID["gemini-4-carbon"].Reasoning, []string{"low", "medium", "high"}) || byID["gemini-4-carbon"].DefaultReasoning != "medium" {
+		t.Fatalf("unexpected gemini-4-carbon reasoning: %+v", byID["gemini-4-carbon"])
+	}
+	if len(byID["gemini-pro-orchestrator-neon"].Reasoning) != 0 || byID["gemini-pro-orchestrator-neon"].DefaultReasoning != "" {
+		t.Fatalf("orchestrator must have empty reasoning levels: %+v", byID["gemini-pro-orchestrator-neon"])
+	}
+
+	// 运行时携带旧 reasoning="high" 派发到无 thought_level 的 orchestrator 模型应自动跳过档位设置并成功完成。
+	store := Store{Home: home}
+	r := Run{
+		ProjectDir: proj,
+		Template:   cfg.Overrides.AgentTemplates["agy-cli"],
+		Request: protocol.TaskDispatch{
+			DispatchID: "dsp-orch", TaskID: "t-orch", ProjectID: "demo", Mode: "background",
+			Selection: protocol.Selection{Harness: "agy-cli"}, SessionMode: "new", TimeoutSec: 10,
+			VCSAndScope: protocol.VCSAndScope{ReadOnly: true},
+			Payload:     protocol.DispatchPayload{Prompt: "analyze", CompletionMode: "process_exit"},
+			Execution:   &protocol.Execution{Harness: "agy-cli", Runtime: "agy", Transport: "acp", ModelID: "gemini-pro-orchestrator-neon", Reasoning: "high", Mode: "plan"},
+		},
+	}
+	if err := store.Create(&r); err != nil {
+		t.Fatal(err)
+	}
+	if err := ExecuteRun(home, r.Request.DispatchID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Read(r.Request.DispatchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Event.Event != "completed" || got.Event.ACPMeta == nil || got.Event.ACPMeta.Reasoning != "" || got.Event.ACPMeta.ModelID != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("orchestrator run failed or retained bogus reasoning: %+v", got.Event)
+	}
+}
+
+func TestACPStreamingLogAndNeedsInputExitCode(t *testing.T) {
+	home, store, _ := makeACPTestRun(t, "stream-needs-input", "acp-stream-ni", nil, true)
+	logDir := store.LogDir("acp-stream-ni")
+	if err := os.MkdirAll(logDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := openOutputLog(logDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := &acpSessionState{sessionID: "s-stream", readOnly: true, logOut: logFile, permissionCh: make(chan struct{}, 1)}
+	state.handleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"SECRET_THINKING"}}}`))
+	state.handleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"tool_call","toolCallId":"t-1","kind":"read","title":"Read foo.go"}}`))
+	state.handleUpdate(json.RawMessage(`{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"stream chunk 1"}}}`))
+	_ = logFile.Sync()
+	_ = logFile.Close()
+	b, err := os.ReadFile(filepath.Join(logDir, "output.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(b)
+	if strings.Contains(logText, "SECRET_THINKING") {
+		t.Fatalf("thought chunk must never be logged: %q", logText)
+	}
+	if !strings.Contains(logText, "[acp-tool] read Read foo.go") || !strings.Contains(logText, "stream chunk 1") {
+		t.Fatalf("expected streamed tool and text in output.log, got %q", logText)
+	}
+
+	// 验证 needs_input 事件对齐 exit_code=42 后状态推导为 waiting_input（不会被误判为 completed）。
+	ev := protocol.TaskEvent{
+		Event:            "needs_input",
+		StructuredResult: map[string]any{"verdict": "FAIL"},
+		Facts:            protocol.RunFacts{Mode: "background", ExitCode: ptrInt(protocol.ExitCodeNeedsInput)},
+	}
+	if got := protocol.DeriveTaskState(protocol.HostOnline, ev.Facts, ev.Event); got != protocol.StateWaitingInput {
+		t.Fatalf("expected waiting_input with ExitCodeNeedsInput, got %v", got)
+	}
+	if ev.Verdict() != "fail" {
+		t.Fatalf("expected lowercase verdict fail, got %q", ev.Verdict())
+	}
+	_ = home
+}
+
+func TestDesktopZeroSpoilerAllowsMissingProjectDirAndSkipsGitBaseline(t *testing.T) {
+	home := t.TempDir()
+	projRoot := t.TempDir()
+	w, err := New(home, defaults.WorkerConfig{HostID: "mac-test", ProjectsRoot: projRoot, AuthToken: "tok"}, "dev", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 强制启用桌面能力（测试机未必有 cua-driver）。
+	w.Desktop = true
+	res, err := w.Dispatch(protocol.TaskDispatch{
+		DispatchID: "dsp-desk-zs", TaskID: "tsk-zs", ProjectID: "missing-proj", ProjectRelPath: "missing-proj",
+		Mode: "desktop", SessionMode: "new_clean",
+		VCSAndScope: protocol.VCSAndScope{ReadOnly: true, BaselineCommit: "deadbeef"},
+		Execution:   &protocol.Execution{Harness: "zcode-desktop", ModelID: "glm-5.4", Reasoning: "max", Isolation: "zero_spoiler"},
+		Payload:     protocol.DispatchPayload{Prompt: "blind walkthrough", CompletionMode: "hook"},
+	})
+	if err != nil {
+		t.Fatalf("zero_spoiler desktop dispatch must succeed without project dir or git repo: %v", err)
+	}
+	dt, _ := res["desktop_target"].(map[string]any)
+	if dt["workspace_mode"] != "app_default" || dt["permission_mode"] != "autonomous" {
+		t.Fatalf("unexpected desktop_target: %+v", dt)
+	}
+	prompt, _ := res["ignition_prompt"].(string)
+	if !strings.Contains(prompt, "autonomous") || !strings.Contains(prompt, "无项目会话或默认工作区") {
+		t.Fatalf("expected autonomous and app_default guidance in ignition_prompt, got %q", prompt)
 	}
 }

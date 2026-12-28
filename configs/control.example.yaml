@@ -14,6 +14,14 @@ cua_operator:
   provider: "example-provider"
   max_steps: 12
 
+# 主控启动时在同一进程内自动注册内置本机工作机 control-local，不经网络 WebSocket；它可选读取
+# ~/.dist-agent/control-local/worker.yaml，但只取以下四项（文件不存在时沿用零配置默认值）：
+#   cua_enabled: false            # 主控本机是否允许自动操作桌面软件
+#   disabled_harnesses: ["dsh"]   # 屏蔽主控本机不用的工具（不探测、不上报、不派单）
+#   max_code_processes: 2         # 主控本机代码 MCP 上游最大并发数
+#   overrides: { ... }            # 与普通 worker.yaml 相同的 agent_templates / desktop_apps / mcp_upstreams 覆盖
+# host_id（固定 control-local）、auth_token、http_listen（固定 127.0.0.1:7710）与 projects_root 由主控强制指定，写了也会被忽略。
+
 # 固定主机清单（未登记的新主机连上来时，默认按 host_id 展示并归入 dev 同步组）
 hosts:
   control-local:

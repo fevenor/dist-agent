@@ -199,6 +199,23 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
     }
   }
 
+  // 阶段完整报告：复用日志抽屉展示主控落盘的 Markdown 全文（归档后仍可读，随归档清理后提示不存在）。
+  async function openArtifact(wf, stage) {
+    const current = generation.current;
+    const title = `${wf?.title || wf?.workflow_id || ''} · ${stage?.label || stage?.id || ''}`;
+    const id = `${wf?.workflow_id || ''}/${stage?.id || ''}`;
+    setBusy(true);
+    setLogFile('artifact');
+    try {
+      const res = safeParseJSON(await bridge.action('workflow/artifact', JSON.stringify({ workflow_id: wf.workflow_id, stage_id: stage.id })), {});
+      if (current === generation.current) setLog({ id, file: 'artifact', title, path: res?.path || '', text: res?.content ?? '', error: '' });
+    } catch (e) {
+      if (current === generation.current) setLog({ id, file: 'artifact', title, path: '', text: '', error: e?.message || String(e) });
+    } finally {
+      if (current === generation.current) setBusy(false);
+    }
+  }
+
   async function handleCopy(key, value) {
     if (await copyText(value)) {
       setCopiedKey(key);
@@ -250,7 +267,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
   const currentRunningCount = tasks.filter(x => x.state === 'running').length;
   const currentWaitingCount = workflows.filter(wf =>
     ['plan_draft', 'waiting_user', 'waiting_triage', 'blocked'].includes(wf.status || wf.state)
-    || wf.stages?.some(stage => ['waiting_user', 'waiting_orchestrator', 'waiting_triage', 'blocked'].includes(stage.status))).length;
+    || wf.stages?.some(stage => ['waiting_user', 'waiting_triage', 'blocked'].includes(stage.status))).length;
   const presets = useMemo(
     () => normalizePresets(state?.presets ?? state?.catalog?.presets ?? state?.agents?.presets),
     [state],
@@ -442,7 +459,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
         workflows.length > 0
           ? h('div', { className: 'da-grid' },
             workflows.map(wf => h('div', { key: wf.workflow_id },
-              h(WorkflowCard, { wf, state, busy, onUpdateNode: updateWorkflowNode, t }),
+              h(WorkflowCard, { wf, state, busy, onUpdateNode: updateWorkflowNode, onOpenArtifact: openArtifact, t }),
               h(WorkflowDecision, { key: wf.updated_at || wf.status || wf.state, wf, busy, runAction, t }))))
           : h('div', { className: 'da-banner da-banner-info da-wf-none-bar', role: 'status' },
             Icons.layers(13),
@@ -453,7 +470,7 @@ function Panel({ bridge, sessionId, t, active = true, overlayStore, uiWorkspace 
               className: 'da-btn da-btn-sm da-btn-ghost',
               onClick: () => setMainTab('settings'),
             }, t('current.openSettingsLineup'))),
-        h(RecentWorkflowsSection, { workflows: recentWorkflows, templates: workflowTemplates, projectMap, scope: scopeInfo.scope, t }),
+        h(RecentWorkflowsSection, { workflows: recentWorkflows, templates: workflowTemplates, projectMap, scope: scopeInfo.scope, onOpenArtifact: openArtifact, t }),
         tasks.length > 0
           ? h(Formation, { key: 'formation:' + sessionId, bridge, tasks, hostMap, sessionMap, workflowMap: workflowsById,
             busy, copiedId: copiedKey, onCopy: copyDispatchId, onLogs: openLogs, onCancel: cancelTask, onExtend: extendTask, t })

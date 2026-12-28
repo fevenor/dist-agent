@@ -31,7 +31,7 @@ func TestMissingPongDeadline(t *testing.T) {
 	})
 }
 
-func TestHelloCacheAndDraining(t *testing.T) {
+func TestHelloCache(t *testing.T) {
 	s := testControl(t)
 	s.projects["demo"] = defaults.Project{ID: "demo", PrimaryHost: "remote", MCPBackend: "none"}
 	var calls atomic.Int32
@@ -68,10 +68,8 @@ func TestHelloCacheAndDraining(t *testing.T) {
 			t.Fatal("project.configure", calls.Load(), want)
 		}
 	}
-	// 即使兼容字段 Draining 为 true，控制端也不再阻断派单，且 hello 仍走缓存。
-	h.Draining = true
 	check(1)
-	if _, err := s.Dispatch(t.Context(), protocol.TaskDispatch{ProjectID: "demo"}); err != nil {
+	if _, err := s.Dispatch(t.Context(), protocol.TaskDispatch{ProjectID: "demo", Selection: protocol.Selection{Harness: "fixture"}}); err != nil {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
@@ -83,7 +81,6 @@ func TestHelloCacheAndDraining(t *testing.T) {
 	if !got.LastPongAt.Equal(v.LastPongAt) || !got.LastHelloAt.After(v.LastHelloAt) {
 		t.Fatal(got)
 	}
-	h.Draining = false
 	check(2)
 	h.InstanceID = "new-instance"
 	check(3)

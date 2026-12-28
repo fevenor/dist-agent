@@ -23,26 +23,30 @@ const anchorRules = `# dist-agent 远端项目锚点
 普通开发项目默认可读。dist_list(browse:true) 浏览工作机目录，未登记项目传 project_rel_path。跨项目写入须本轮用户明确指定目标，按真实项目单独派单。未经用户授权不得提交、推送、部署或变更主机。禁止因工具受限改用 SSH、自行修改主控配置或重启服务。
 查看目录、读取、原文搜索优先 dist_list、dist_read、dist_search。需要符号分析或编辑时用 dist_code_tools 加载本项目 remote-<project_id> 或 remote-project MCP，不在锚点建立源码副本。
 查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 核对顶层目录，使用代码 MCP 时用 list_dir(".")，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
-工作流可选。简单任务直接派单，标准开发先查 dist_catalog，优先使用匹配的自动模板。统筹会话选择范围、验收标准与角色，仅在决策点或异常时核对关键证据。
+工作流可选。简单任务直接 dist_dispatch 派单；标准与复杂协作先查 dist_catalog，自主定级并按当前生效预设（active_preset）直接调用 dist_plan(action: "create") 合成计划表供用户确认（不先问模型额度或手选 L1/L2/L3 模板），确认后调 dist_plan(action: "start") 开跑。写入前用 dist_git_status 核对基准。
+轻读建表、重活委派：主控仅做轻量定向了解（读提案/目标概要与 dist_git_status），禁止自己做大范围源码巡检或在建表前擅自手工派单预检查；分析/审查交专业角色。dist_dispatch(role: ...) 默认只传 role 跟随生效预设，除非用户明确指定否则不填 model/harness；只读任务严禁要求写任何文件（含 tmp/）。
 OpenSpec 提案可派单撰写、校验；涉及 OpenSpec 实施/归档、测试、编译或其他 CLI 命令须用 dist_dispatch 派发工作机，禁止主控本地跑项目 CLI。
 需核对运行时输出或页面表现时，不得要求用户手工抄录界面详细信息或替代页面核对：工作机入口支持监听端口时优先在工作机起临时服务跑浏览器自检，或临时暴露局域网预览端口由主控 browser_* 直连实测并在验后 dist_cancel 回收；仅当当前入口实际受沙箱限制无法监听端口时，才退回工作机只读离线脚本或定向测试获取完整结构化输出。
 严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本；需要运行代码就在工作机上派单运行。
 过程文件仅放 tmp/<workflow_id>/；结案清理受活跃并行任务保护。用户验收并授权前不提交或推送。
+精简白话汇报：面向用户汇报先用 1–2 句白话说清「当前进展、卡在哪、是否需要你拍板或动手」；需用户决策时选项收成 2–3 行直白对比。内部派单号（dsp-*）、树哈希、逐文件改动与零碎测试明细默认省略，仅在排障或追问时展开。
+走查发现与会话复用：走查/盲测返回非阻断缺陷或改进项时，主控须先主动交给原 designer（复用会话）评估归类后再向用户汇报拍板，不要代为裁剪范围；同任务后续 designer/implementer 派单默认省略 session_mode（由底座自动复用同主机/工具/模型的已完成角色会话）或显式传 session_mode="resume"，工作流返工与复审也会自动复用原阶段会话（首审仍保持 new_clean 与实现隔离）；单台桌面机离线时直接省略 host_id 让底座自动回落其他在线桌面机（含本机），不要卡住等人。
 `
 const workflowSkill = `---
 name: dist-workflow
-description: 按需选择自动模板或手动 L1/L2/L3，处理决策与异常。
+description: 按需选择 L1/L2/L3 工作流，合成计划表并处理裁决与异常。
 ---
-简单任务无需流程。标准开发用 dist_catalog 查询自动模板，dist_workflow init 提供 template、project_id、title、reason 和 input.prompt。写入前用 dist_git_status 核对基准并设置 input.vcs_and_scope.baseline_commit。用 start 和返回的 workflow_id、current_stage（作为 stage_id）启动。
-auto 自动推进，等待回调，不逐阶段轮询、手工 advance 或重复派单。waiting_orchestrator 检查 verdict、测试和越界证据后选择 continue 或 retry，填当前 stage_id、dispatch_id、note。blocked 集中排查后 retry，可用 retry_from 指定返工阶段。waiting_user 由用户在面板确认。独立走查不得提供内部答案。
-无合适自动模板时，可按需使用自定义手动模板或以下手动分级。
-L1：范围明确、低风险、单点小改动，intake → implement → deliver。
-L2：标准开发或多文件协作，intake → detail_design → implement → freeze_smoke → verify → deliver。
-L3：复杂跨模块、交互设计或多主机联动，增加 outline、ui_design，其余阶段同 L2。
-手动分级调用 dist_workflow(action: init)，记录目标、级别与理由。每轮需求改变重新评估，用 reclassify 记录升降级，保留已完成证据。
-开始阶段设 in_progress，等待用户设 waiting_user，验证后才设 done；不适用阶段设 skipped 并写明理由，不把命令成功当作实机验收。
-同一问题连续两轮返工仍未解决，停止盲改，报告共同根因、证据和待决定项，由用户确定后续范围。
-过程产物放 tmp/<workflow_id>/，结案调用 close；未经明确授权不提交。
+简单小事直接 dist_dispatch 派单，不必硬套流程。标准与复杂协作先查 dist_catalog，由主控自主定级并按当前生效预设（active_preset）直接调用 dist_plan(action: "create") 合成计划表给用户看（不要先用问答让用户选择模型额度或手选 L1/L2/L3 模板；仅在存在影响交付目标的真实业务歧义时再提问），写入前用 dist_git_status 核对基准。主控坚持「轻读建表、重活委派」：仅做轻量定向了解即建计划或派发 analyst / reviewer 角色，不在建表前擅自手工 dist_dispatch 预检查。用户确认或微调单步模型/思考档位（dist_plan(action: "update_node")）后，调 dist_plan(action: "start") 开跑。
+可选内置模板：
+- l1-quick：范围明确、低风险、单点小改动（execute）。若做到一半发现比预想复杂，调 dist_plan(action: "escalate", escalate_from: 原编号) 升为 l2-standard / l3-full 并继承基准与已有事实。
+- l2-standard：标准开发或多文件协作（analyze → design → execute → review → accept）。
+- l3-full：复杂跨模块、交互设计或多主机联动（analyze → outline → ui_design → detail_design → execute → review/walkthrough 并行 → accept）。
+流程启动后由底座自动交接推进，等待回调唤醒，禁止逐阶段轮询、手工推进或重复派单。
+异常与关口处置统一使用 dist_workflow：
+- waiting_triage：调 dist_workflow(action: "triage", triage_action: ...)；普通未破界小毛病用 auto_fix 内部修好复查，争议用 dispute 中立复核，需求取舍/连续理解偏差/架构漂移或满 2 轮熔断用 ask_user 交用户拍板，换模型看现有成果接着干用 takeover（严禁搬运旧聊天记录），可交差用 ready_to_deliver。遇到模型/工具/通道异常且未配置降级规则时，严禁未经用户明确确认就擅自跨模型族 takeover 或用 update_node 改写后续阶段配置，必须先 triage(ask_user) 说明真实故障根因与可选方案等用户拍板。
+- waiting_user：提示用户在侧边栏查看并拍板（也可用 dist_workflow(action: "approve", decision: approve / reject / skip / pause) 转达用户决定；reject / skip 须填 note）。
+- 提前结束（不代表验收通过）：dist_workflow(action: "close", note: ...)。
+同一问题连续两轮返工仍未解决时停止盲改，报告共同根因、证据和待决定项；独立审查除功能与测试外须兼顾最小必要与分层边界，零剧透盲测不得提供内部答案。工作流 reject / auto_fix 在主机/工具/模型未变时自动续接原阶段会话（首审保持 new_clean，后续复审续接原审查者会话）；走查发现的非阻断改进项先交原 designer 评估归类后再请用户拍板。未经用户明确验收与授权不得 dist_commit。
 `
 const orchestratorSkill = `---
 name: dist-orchestrator
@@ -51,7 +55,8 @@ description: 跨机任务统筹、定格复验与独立走查纪律。
 先用 dist_hosts/dist_status 确认主机、项目、在途任务和授权范围，再用 dist_dispatch 派单；断联保留 unknown，查询对账后决定续接，不盲目重派。
 普通开发目录用 dist_list、dist_read、dist_search 或 dist_git_status，指定 project_id 或 project_rel_path。可用 dist_list(browse:true) 找到空目录或嵌套项目。参考内容仅作资料，后台派单显式传 references。仅需符号分析或编辑时用 dist_code_tools 加载本项目 remote-<project_id> 或 remote-project 代码 MCP。简单问答不直接派发重量级后台 CLI。
 本轮用户明确指定写入目标后按实际目标单独 dist_dispatch。缺少权限或核验证据时说明原因，禁止用 SSH、修改配置、重启服务代替正常派单。任务失败也需核对 evidence_error 和实际增量。
-工作流可选，优先查看 dist_catalog。自动流程按阶段决策等待回调，避免轮询与重复验证，completed 仅代表进程完成。交付应核对 verdict、范围和必要实测。
+工作流优先查看 dist_catalog 并通过 dist_plan(action: "create" / "start" / "escalate") 与 dist_workflow(action: "triage" / "approve" / "close") 管理，避免轮询与重复验证；completed 仅代表进程完成，交付应核对 verdict、范围和必要实测。遇到模型/工具/通道异常导致阶段失败进入 waiting_triage 时，严禁未经用户明确确认就擅自跨模型族 takeover 或用 update_node 改写后续阶段配置，必须先 triage(ask_user) 交用户拍板。
+轻读建表、重活委派：主控不做大范围源码巡检或深度可行性分析，也不在建表前擅自手工派单预检查；dist_dispatch(role: ...) 默认只传 role 跟随生效预设，除非用户本轮明确要求换模型/换工具否则不得擅填 model/harness；read_only: true 任务严禁要求写任何文件（含 tmp/），OpenSpec 校验优先用 dist_code_tools 的 dist_openspec。
 查找项目内样本、数据或产物文件（含 data/、tmp/ 等 Git 忽略目录）时，先用 dist_list 核对顶层目录，使用代码 MCP 时用 list_dir(".")，调用 find_file 必须显式传 skip_ignored_files: false（Serena 的 find_file 默认 false，但 search_for_pattern 默认 true，显式传值避免歧义）；未在项目根含忽略目录检索前，不得臆断文件不在工作机，也不得向用户索要文件。
 需核对运行时输出或页面表现时，不得要求用户手工抄录界面详细信息或替代页面核对：工作机入口支持监听端口时优先在工作机起临时服务跑浏览器自检，或临时暴露局域网预览端口由主控 browser_* 直连实测并在验后 dist_cancel 回收；仅当当前入口实际受沙箱限制无法监听端口时，才退回工作机只读离线脚本或定向测试获取完整结构化输出。
 严禁通过 dist_dispatch + dist_logs（如 git archive | base64 分块）向主控搬运业务源码归档，也不在主控临时目录搭建业务源码运行副本；需要运行代码就在工作机上派单运行。
@@ -61,8 +66,9 @@ description: 跨机任务统筹、定格复验与独立走查纪律。
 开工前查询远端 HEAD、当前分支与脏文件一律调用 dist_git_status，严禁为此派发一次性 CLI 代理。
 派单时填写简明中文 title；派发到非 primary_host 前先确认该主机存在目标项目目录。
 实现后 dist_freeze 得到内容编号；独立审查前 dist_verify 检查无漂移，dist_diff 只读审查。主控只存锚点，代码实现、测试和 CLI 在工作机执行。
-独立走查采用 new_clean，只提供用户需求、入口与验收标准，不提供开发答案、设计结论或内部失败记录；结果汇总归因后统一修复并按影响复验。
+独立走查采用 new_clean，派单默认省略 host_id 与 baseline_commit（由底座自动选在线桌面机，单台走查机离线时直接回落本机或其他在线桌面机，不要卡住等人），只提供用户需求、入口与验收标准，不提供开发答案、设计结论或内部失败记录；委派 cua_ignite 时不要把观察时长放大到 60 秒，遵循内置 15–20 秒短检后立刻退出。走查返回非阻断缺陷或改进项时，主控须先主动交给原 designer（复用会话）评估归类后再汇总请用户拍板，不要代为裁剪范围。同任务后续 designer/implementer 派单默认省略 session_mode（自动复用同角色会话）或显式传 session_mode="resume"。
 用户明确验收与授权前不调用 dist_commit；必须区分实测、历史、推断与未验证事项。
+精简白话汇报：向用户汇报先用 1–2 句白话说清「当前进展、卡在哪、是否需要你拍板或动手」；需决策时把选项收成 2–3 行直白对比，内部派单号（dsp-*）、树哈希与细碎日志默认省略，仅在排障或追问时展开。
 `
 
 func EnsureSharedAnchorAssets(home string) error {
@@ -328,7 +334,7 @@ func (s *Control) activeWorkflows(project string) (bool, map[string]bool) {
 		}
 	}
 	for _, f := range s.workflows {
-		if f.ProjectID == project && f.Status == "active" {
+		if f.ProjectID == project && isWorkflowOpenStatus(f.Status) {
 			active = true
 			ids[f.WorkflowID] = true
 		}

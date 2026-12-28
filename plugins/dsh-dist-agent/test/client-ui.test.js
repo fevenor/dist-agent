@@ -78,7 +78,7 @@ test('classifyHostVersion detects binary hash upgrades, missing packages, and up
   );
 });
 
-test('resolveScope defaults new empty sessions to workspace scope when current project exists', () => {
+test('resolveScope keeps new empty sessions strictly isolated to session scope', () => {
   const state = {
     current_session: { session_id: 's-new', project_id: 'pdf-text-layer', has_activity: false },
     tasks: [
@@ -91,8 +91,8 @@ test('resolveScope defaults new empty sessions to workspace scope when current p
   };
 
   const resolved = resolveScope({ manualScope: '', sessionId: 's-new', state });
-  assert.equal(resolved.scope, 'workspace');
-  assert.equal(resolved.autoFallback, true);
+  assert.equal(resolved.scope, 'session');
+  assert.equal(resolved.autoFallback, false);
   assert.equal(resolved.currentProjectId, 'pdf-text-layer');
 
   const filtered = filterTasks({
@@ -102,8 +102,9 @@ test('resolveScope defaults new empty sessions to workspace scope when current p
     sessionId: 's-new',
     currentProjectId: resolved.currentProjectId,
   });
-  assert.deepEqual(filtered.tasks.map(x => x.request.dispatch_id), ['d1']);
-  assert.deepEqual(filtered.workflows.map(x => x.workflow_id), ['w1']);
+  assert.deepEqual(filtered.tasks, []);
+  assert.deepEqual(filtered.workflows, []);
+  assert.equal(filtered.effectiveProjectId, 'pdf-text-layer');
 
   const activeSessionState = {
     ...state,
@@ -235,10 +236,10 @@ test('workflow ownership matches session_ids while tasks keep filtering by owner
   // 无会话（全局）时不展示上下文条；会话不在跨机工作区内时同样为空
   assert.equal(global.effectiveProjectId, '');
   assert.equal(filterTasks({ tasks, workflows, scope: 'session', sessionId: 's-now', currentProjectId: '' }).effectiveProjectId, '');
-  // 显式 has_activity 优先于推导
+  // 即使 has_activity=false，存在明确 sessionId 时也保持会话严格隔离，不回退带入旧会话编队
   const idle = resolveScope({ manualScope: '', sessionId: 's-now', state: { ...state, current_session: { session_id: 's-now', project_id: 'demo', has_activity: false } } });
-  assert.equal(idle.scope, 'workspace');
-  assert.equal(idle.autoFallback, true);
+  assert.equal(idle.scope, 'session');
+  assert.equal(idle.autoFallback, false);
 });
 
 test('shortSessionId strips the fixed session- prefix before taking the short hash', () => {

@@ -7,12 +7,12 @@ import {
 
 const h = React.createElement;
 const terminal = task => ['completed', 'failed', 'cancelled'].includes(task.state);
-const role = task => task.request.role || task.request.phase || task.request.agent_name || task.request.mode;
+const role = task => task.request.role || task.request.stage_id || task.request.mode;
 const verdict = task => task.event?.structured_result?.verdict;
 // 模型 ID 可能带 URL 编码（如 %3A），展示时解码；完整 ID 仍保留在请求里。
 const route = req => [
   req.host_id,
-  req.execution?.harness || req.agent_name,
+  req.execution?.harness || req.harness,
   formatModelLabel(req.execution?.model_id || req.execution?.model),
   req.execution?.reasoning,
 ].filter(Boolean).join(' · ');
@@ -231,8 +231,7 @@ export function WorkflowDecision({ wf, busy, runAction, t }) {
         setConfirmClose(true);
         return;
       }
-      void runAction('workflow', {
-        action: 'close',
+      void runAction('workflow/close', {
         workflow_id: wf.workflow_id,
         project_id: wf.project_id,
         note: note.trim() || '人工关闭流程',
@@ -254,10 +253,9 @@ export function WorkflowDecision({ wf, busy, runAction, t }) {
   }
   const stages = Array.isArray(wf.stages) ? wf.stages : [];
   const stage = stages.find(s => s.id === wf.current_stage)
-    || stages.find(s => ['blocked', 'waiting_orchestrator', 'waiting_user', 'waiting_triage'].includes(s.status));
+    || stages.find(s => ['blocked', 'waiting_user', 'waiting_triage'].includes(s.status));
   const effectiveStatus = ['waiting_user', 'waiting_triage', 'blocked'].includes(wfStatus) ? wfStatus : stage?.status;
-  if (!effectiveStatus || !['blocked', 'waiting_orchestrator', 'waiting_user', 'waiting_triage'].includes(effectiveStatus)) return null;
-  if (!['waiting_user', 'waiting_triage', 'blocked'].includes(wfStatus) && wf.mode && wf.mode !== 'automatic') return null;
+  if (!effectiveStatus || !['blocked', 'waiting_user', 'waiting_triage'].includes(effectiveStatus)) return null;
 
   const waitReason = stage?.wait_reason || wf.circuit_reason || wf.wait_reason || '';
   const fixRounds = wf.fix_rounds ?? wf.fix_round ?? 0;

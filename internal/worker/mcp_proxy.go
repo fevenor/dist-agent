@@ -742,7 +742,7 @@ func (p *Proxy) Handler(key string, w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if args.Name == "dist_set_clipboard" || args.Name == "dist_get_clipboard" {
-				protocol.JSON(w, 200, p.clipboard(m.ID, args.Name, args.Arguments))
+				protocol.JSON(w, 200, p.cuaClipboard(r.Context(), s, m.ID, args.Name, args.Arguments))
 				return
 			}
 		}
@@ -844,6 +844,37 @@ func (p *Proxy) desktopAllowed(id string) error {
 		return errors.New("桌面任务不在运行中")
 	}
 	return nil
+}
+func (p *Proxy) cuaClipboard(ctx context.Context, s *mcpSession, id json.RawMessage, name string, args map[string]any) RPC {
+	upstreamName := "clipboard_read"
+	upstreamArgs := map[string]any{}
+	if name == "dist_set_clipboard" {
+		text, ok := args["text"].(string)
+		if !ok {
+			return rpcError(id, -32602, "text must be a string")
+		}
+		upstreamName = "clipboard_write"
+		upstreamArgs = map[string]any{"text": text}
+	}
+	if u, err := p.sessionProcess(ctx, s); err == nil {
+		params, _ := json.Marshal(map[string]any{"name": upstreamName, "arguments": upstreamArgs})
+		res, callErr := u.call(ctx, "tools/call", params)
+		u.release()
+		if callErr == nil && res.Error == nil && !mcpResultIsError(res.Result) {
+			res.ID = id
+			return res
+		}
+	}
+	return p.clipboard(id, name, args)
+}
+func mcpResultIsError(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var payload struct {
+		IsError bool `json:"isError"`
+	}
+	return json.Unmarshal(raw, &payload) == nil && payload.IsError
 }
 func (p *Proxy) clipboard(id json.RawMessage, name string, args map[string]any) RPC {
 	var text string

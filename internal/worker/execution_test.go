@@ -53,6 +53,9 @@ func TestReadOnlyReferenceBounds(t *testing.T) {
 	if got := read(protocol.BrowseCode{Action: "search", Query: "needle"}); strings.Count(got, "needle") != 2 || !strings.Contains(got, `"line":2`) {
 		t.Fatal(got)
 	}
+	if got := read(protocol.BrowseCode{Action: "search", Path: "src/nested/a.go", Query: "needle"}); !strings.Contains(got, `"path":"src/nested/a.go"`) || !strings.Contains(got, `"line":2`) {
+		t.Fatal(got)
+	}
 	if got := read(protocol.BrowseCode{Action: "read", Path: "src/nested/a.go", Offset: 2, Limit: 1}); strings.Contains(got, "first") || !strings.Contains(got, "needle") {
 		t.Fatal(got)
 	}
@@ -110,14 +113,14 @@ func TestAgentResourceAllowlistAndModelBinding(t *testing.T) {
 	if e := AtomicWrite(filepath.Join(dev, "global-mcp.yaml"), []byte("mcpServers:\n  wanted: {url: 'http://wanted.invalid'}\n  hidden: {url: 'http://hidden.invalid'}\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	plan := &protocol.Execution{Runtime: "codex", ModelID: "glm-a", Reasoning: "max", Assets: &protocol.Assets{Skills: []string{"guide"}, MCP: []string{"wanted"}}}
+	plan := &protocol.Execution{Runtime: "codex", ModelID: "glm-a", Reasoning: "max", Loadout: &protocol.Loadout{InjectSkills: []string{"guide"}, EnableMCPs: []string{"wanted"}}}
 	vars := map[string]string{"dispatch_id": "first", "user_home": native}
 	one, e := prepareRuntime(home, "dev", "codex-cli", "new", project, vars, plan)
 	if e != nil {
 		t.Fatal(e)
 	}
 	vars["dispatch_id"] = "second"
-	two, e := prepareRuntime(home, "dev", "codex-cli", "new", project, vars, &protocol.Execution{Assets: &protocol.Assets{}})
+	two, e := prepareRuntime(home, "dev", "codex-cli", "new", project, vars, &protocol.Execution{})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -161,28 +164,43 @@ func TestAgentResourceAllowlistAndModelBinding(t *testing.T) {
 	plan.Runtime = "dsh"
 	plan.Provider = "demo"
 	plan.Reasoning = "high"
-	out, err := prepareRuntime(home, "dev", "dsh", "new", project, vars, plan)
-	if err != nil {
-		t.Fatal(err)
+	readPatch := func() string {
+		t.Helper()
+		out, err := prepareRuntime(home, "dev", "dsh", "new", project, vars, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(out.Args[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
 	}
-	b, err = os.ReadFile(out.Args[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, key := range []string{"private-mcp", "disabled: true", "model: glm-a", "provider: demo", "reasoningEffort: high", "wanted.invalid", "includeDefaultRoots: true"} {
-		if !strings.Contains(string(b), key) {
-			t.Fatal(key, string(b))
+	// 普通模式：纳入项目技能目录，只关闭清单外的私有 MCP，不禁用 upstream-skills。
+	patch := readPatch()
+	for _, key := range []string{"private-mcp", "disabled: true", "model: glm-a", "provider: demo", "reasoningEffort: high", "wanted.invalid", "includeDefaultRoots: true", filepath.Join(project, ".agents", "skills")} {
+		if !strings.Contains(patch, key) {
+			t.Fatal(key, patch)
 		}
 	}
-	if strings.Contains(string(b), "upstream-skills") {
-		t.Fatalf("普通模式 DSH 不应无条件禁用 upstream-skills:\n%s", string(b))
+	if strings.Contains(patch, "upstream-skills") || strings.Contains(patch, "hidden.invalid") {
+		t.Fatalf("普通模式 DSH 不应无条件禁用 upstream-skills 或隐藏 MCP:\n%s", patch)
 	}
-	if strings.Contains(string(b), "hidden.invalid") || strings.Contains(string(b), project) {
-		t.Fatal(string(b))
+	// 屏蔽原生技能：不再纳入项目内技能目录，连同 upstream-skills 一起禁用，只保留角色显式注入的全局技能与按需 MCP。
+	plan.Loadout.BlockNative = []string{"skills"}
+	patch = readPatch()
+	for _, key := range []string{"private-mcp", "upstream-skills", "includeDefaultRoots: false", "wanted.invalid"} {
+		if !strings.Contains(patch, key) {
+			t.Fatal(key, patch)
+		}
 	}
-	plan.Assets.Skills = []string{"missing"}
-	if _, err = prepareRuntime(home, "dev", "dsh", "new", project, vars, plan); err == nil {
-		t.Fatal("缺少 Skill 仍执行")
+	if strings.Contains(patch, "hidden.invalid") || strings.Contains(patch, project) {
+		t.Fatal(patch)
+	}
+	// 显式注入的技能缺失时告警降级，不阻断派单。
+	plan.Loadout.InjectSkills = []string{"missing"}
+	if _, err = prepareRuntime(home, "dev", "dsh", "new", project, vars, plan); err != nil {
+		t.Fatal("缺失 Skill 应降级而不是失败", err)
 	}
 }
 

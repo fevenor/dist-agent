@@ -159,17 +159,21 @@ func (s *Control) cuaTools(w http.ResponseWriter, r *http.Request) {
 			isolation = t.Request.Execution.Isolation
 		}
 		if harness == "" {
-			harness = t.Request.AgentName
+			harness = t.Request.ResolvedHarness()
 		}
 		zeroSpoiler := s.hosts[t.Request.TargetHost].SyncBundle == "walkthrough"
 		if !zeroSpoiler {
 			if t.Request.Execution != nil && t.Request.Execution.Loadout != nil && t.Request.Execution.Loadout.Isolation != "" {
-				zeroSpoiler = t.Request.Execution.Loadout.Isolation == "zero_spoiler" || t.Request.Execution.Loadout.Isolation == "clean"
+				zeroSpoiler = t.Request.Execution.Loadout.Isolation == "zero_spoiler"
 			} else if isolation != "" {
-				zeroSpoiler = isolation == "zero_spoiler" || isolation == "clean"
+				zeroSpoiler = isolation == "zero_spoiler"
 			} else {
 				zeroSpoiler = t.Request.SessionMode == "new_clean"
 			}
+		}
+		workspaceMode := "project"
+		if zeroSpoiler || t.Request.ProjectRelPath == "" {
+			workspaceMode = "app_default"
 		}
 		taskTarget = map[string]any{
 			"dispatch_id":      q.DispatchID,
@@ -180,19 +184,89 @@ func (s *Control) cuaTools(w http.ResponseWriter, r *http.Request) {
 			"model":            model,
 			"reasoning":        reasoning,
 			"zero_spoiler":     zeroSpoiler,
+			"permission_mode":  "autonomous",
+			"workspace_mode":   workspaceMode,
 		}
 	}
 	s.mu.Unlock()
 	resp := map[string]any{
 		"jsonrpc": reply.JSONRPC,
 		"id":      reply.ID,
-		"result":  reply.Result,
+		"result":  compactCUAToolsResult(reply.Result),
 		"error":   reply.Error,
 	}
 	if taskTarget != nil {
 		resp["task_target"] = taskTarget
 	}
 	protocol.JSON(w, 200, resp)
+}
+
+func compactCUAToolsResult(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var doc struct {
+		Tools []map[string]any `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc.Tools == nil {
+		return raw
+	}
+	compacted := make([]map[string]any, 0, len(doc.Tools))
+	for _, tool := range doc.Tools {
+		entry := map[string]any{}
+		if name, ok := tool["name"]; ok {
+			entry["name"] = name
+		}
+		if desc, ok := tool["description"].(string); ok && desc != "" {
+			entry["description"] = worker.BoundedText(desc, 160)
+		}
+		if schema, ok := tool["inputSchema"].(map[string]any); ok {
+			entry["inputSchema"] = compactCUASchema(schema)
+		}
+		compacted = append(compacted, entry)
+	}
+	b, err := json.Marshal(map[string]any{"tools": compacted})
+	if err != nil {
+		return raw
+	}
+	return b
+}
+
+func compactCUASchema(schema map[string]any) map[string]any {
+	out := map[string]any{}
+	if typ, ok := schema["type"]; ok {
+		out["type"] = typ
+	}
+	if req, ok := schema["required"]; ok {
+		out["required"] = req
+	}
+	if props, ok := schema["properties"].(map[string]any); ok && len(props) > 0 {
+		cp := make(map[string]any, len(props))
+		for k, v := range props {
+			pm, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			pe := map[string]any{}
+			if typ, ok := pm["type"]; ok {
+				pe["type"] = typ
+			}
+			if en, ok := pm["enum"]; ok {
+				pe["enum"] = en
+			}
+			if items, ok := pm["items"].(map[string]any); ok {
+				if itype, ok := items["type"]; ok {
+					pe["items"] = map[string]any{"type": itype}
+				}
+			}
+			if desc, ok := pm["description"].(string); ok && desc != "" {
+				pe["description"] = worker.BoundedText(desc, 64)
+			}
+			cp[k] = pe
+		}
+		out["properties"] = cp
+	}
+	return out
 }
 func (s *Control) cuaCall(w http.ResponseWriter, r *http.Request) {
 	var q struct {

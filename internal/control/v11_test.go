@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -119,7 +120,7 @@ func TestAnchorRejectsForeignPathsAndRules(t *testing.T) {
 		t.Fatal("followed config symlink")
 	}
 }
-func TestWorkflowPersistenceReclassifyAndTmpOwnership(t *testing.T) {
+func TestWorkflowPersistenceEscalationAndTmpOwnership(t *testing.T) {
 	s := testControl(t)
 	p := defaults.Project{ID: "demo", RelPath: "demo", PrimaryHost: "remote"}
 	s.projects[p.ID] = p
@@ -127,49 +128,61 @@ func TestWorkflowPersistenceReclassifyAndTmpOwnership(t *testing.T) {
 		t.Fatal(e)
 	}
 	dir, _ := s.anchorDir(p)
-	init := func(id string) Workflow {
-		f, e := s.Workflow(WorkflowRequest{Action: "init", WorkflowID: id, ProjectID: "demo", SessionID: "sess", Title: "work", Level: "L1", Reason: "small"})
+	plan := func(id, tpl string) Workflow {
+		f, e := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{WorkflowID: id, ProjectID: "demo", SessionID: "sess", Title: "work", Prompt: "do work", Template: tpl})
 		if e != nil {
 			t.Fatal(e)
 		}
 		return f
 	}
-	init("wf-a")
-	init("wf-b")
+	if f := plan("wf-a", "l1-quick"); f.Status != "plan_draft" || len(f.Stages) == 0 || f.SessionIDs[0] != "sess" {
+		t.Fatal(f)
+	}
+	plan("wf-b", "l1-quick")
 	put(t, filepath.Join(dir, "tmp/wf-a/file"), "a")
 	put(t, filepath.Join(dir, "tmp/wf-b/file"), "b")
 	put(t, filepath.Join(dir, "tmp/loose"), "c")
-	_, e := s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-a", StageID: "intake", StageStatus: "done"})
-	if e != nil {
+	// 启动后的流程持有 tmp/<workflow_id>/ 所有权；仍是草案的流程不持有任何临时目录。
+	if _, e := s.StartWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-a"}); e != nil {
 		t.Fatal(e)
-	}
-	f, e := s.Workflow(WorkflowRequest{Action: "reclassify", WorkflowID: "wf-a", Level: "L3", Reason: "larger"})
-	if e != nil || len(f.Stages) != 8 || f.Stages[0].Status != "done" || len(f.LevelHistory) != 1 {
-		t.Fatal(f, e)
-	}
-	if _, e = s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-a", StageID: "outline", StageStatus: "skipped"}); e == nil {
-		t.Fatal("skip without reason")
 	}
 	if n, e := s.CleanAnchorTmp(s.Home, p.RelPath, "wf-a", false); e != nil || n != 0 {
 		t.Fatal(n, e)
 	}
-	_, e = s.Workflow(WorkflowRequest{Action: "close", WorkflowID: "wf-a"})
-	if e != nil {
-		t.Fatal(e)
+	if n, e := s.CleanAnchorTmp(s.Home, p.RelPath, "wf-b", false); e != nil || n != 1 {
+		t.Fatal(n, e)
 	}
-	if _, e = os.Stat(filepath.Join(dir, "tmp/wf-a")); !os.IsNotExist(e) {
-		t.Fatal("closed tmp retained")
+	if _, e := os.Stat(filepath.Join(dir, "tmp/wf-a/file")); e != nil {
+		t.Fatal("running workflow lost its tmp dir", e)
 	}
-	if _, e = os.Stat(filepath.Join(dir, "tmp/wf-b/file")); e != nil {
-		t.Fatal(e)
+	if _, e := os.Stat(filepath.Join(dir, "tmp/wf-b")); !os.IsNotExist(e) {
+		t.Fatal("draft tmp retained")
 	}
 	s2, e := New(s.Home, s.Config, "dev")
-	if e != nil || len(s2.workflows) != 1 {
-		t.Fatal(e)
+	if e != nil || len(s2.workflows) != 2 || s2.workflows["wf-a"].Status != "running" {
+		t.Fatal(e, len(s2.workflows))
 	}
-	_, e = s.Workflow(WorkflowRequest{Action: "close", WorkflowID: "wf-b"})
-	if e != nil {
-		t.Fatal(e)
+	// 升级：原流程标记 escalated 并保留会话参与记录，新流程继承标题、提示词与升级历史。
+	f, e := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{ProjectID: "demo", Title: "bigger", Prompt: "more work", Template: "l2-standard", EscalateFrom: "wf-a", Reason: "larger"})
+	if e != nil || f.EscalatedFrom != "wf-a" || f.Title != "bigger" || len(f.Escalations) != 1 || f.Escalations[0].Reason != "larger" || f.PriorSummary == "" || !slices.Contains(f.SessionIDs, "sess") {
+		t.Fatal(f, e)
+	}
+	if old := s.workflows["wf-a"]; old.Status != "escalated" || old.EscalatedTo != f.WorkflowID {
+		t.Fatal(old.Status, old.EscalatedTo)
+	}
+	if _, e := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{ProjectID: "demo", Title: "again", Prompt: "x", Template: "l2-standard", EscalateFrom: "wf-a"}); e == nil {
+		t.Fatal("escalated workflow escalated twice")
+	}
+	if n, e := s.CleanAnchorTmp(s.Home, p.RelPath, "wf-a", false); e != nil || n != 2 {
+		t.Fatal(n, e)
+	}
+	if _, e := os.Stat(filepath.Join(dir, "tmp/wf-a")); !os.IsNotExist(e) {
+		t.Fatal("escalated tmp retained")
+	}
+	for _, id := range []string{"wf-b", f.WorkflowID} {
+		if _, e := s.CloseWorkflow(context.Background(), WorkflowRequest{WorkflowID: id}); e != nil {
+			t.Fatal(e)
+		}
 	}
 	entries, _ := os.ReadDir(filepath.Join(dir, "tmp"))
 	if len(entries) != 0 {
@@ -228,7 +241,7 @@ func TestScopeWarningAndDispatchRollback(t *testing.T) {
 		t.Fatal(e)
 	}
 	_ = os.MkdirAll(filepath.Join(cfg.ProjectsRoot, "demo"), 0700)
-	_, e = s.Dispatch(context.Background(), protocol.TaskDispatch{DispatchID: "rejected", ProjectID: "demo", TargetHost: "control-local", AgentName: "missing"})
+	_, e = s.Dispatch(context.Background(), protocol.TaskDispatch{DispatchID: "rejected", ProjectID: "demo", TargetHost: "control-local", Selection: protocol.Selection{Harness: "missing"}})
 	if e == nil {
 		t.Fatal("missing agent accepted")
 	}
@@ -473,7 +486,7 @@ func TestDispatchExplicitRejectionVersusUncertainTimeout(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 			defer cancel()
-			_, e := s.Dispatch(ctx, protocol.TaskDispatch{DispatchID: "d-test", TaskID: "task-test", ProjectID: "demo", AgentName: "fixture"})
+			_, e := s.Dispatch(ctx, protocol.TaskDispatch{DispatchID: "d-test", TaskID: "task-test", ProjectID: "demo", Selection: protocol.Selection{Harness: "fixture"}})
 			if e == nil {
 				t.Fatal("expected error")
 			}
@@ -1222,6 +1235,20 @@ func TestAnchorAndOrchestratorSkillEnforceSearchDiagAndNoSourceTransfer(t *testi
 			}
 		}
 	}
+	wf, err := os.ReadFile(filepath.Join(s.Home, "anchor-shared/skills/dist-workflow/SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`dist_plan(action: "create")`, `dist_plan(action: "start")`, `dist_workflow(action: "triage"`, "waiting_triage", "不要先用问答让用户选择模型额度或手选 L1/L2/L3 模板"} {
+		if !bytes.Contains(wf, []byte(want)) {
+			t.Fatalf("dist-workflow/SKILL.md 缺少 v1.4 契约 %q", want)
+		}
+	}
+	for _, stale := range []string{"dist_workflow init", "waiting_orchestrator", "input.vcs_and_scope", "reclassify"} {
+		if bytes.Contains(wf, []byte(stale)) {
+			t.Fatalf("dist-workflow/SKILL.md 仍残留废弃指令 %q", stale)
+		}
+	}
 }
 
 func TestHelloInstanceIDChangeRefreshesProjects(t *testing.T) {
@@ -1264,7 +1291,7 @@ func TestDispatchSetsRunningImmediately(t *testing.T) {
 				}
 				return nil, "", false
 			})
-			_, err := s.Dispatch(context.Background(), protocol.TaskDispatch{DispatchID: "immediate", TaskID: "immediate", ProjectID: "demo", AgentName: "fixture"})
+			_, err := s.Dispatch(context.Background(), protocol.TaskDispatch{DispatchID: "immediate", TaskID: "immediate", ProjectID: "demo", Selection: protocol.Selection{Harness: "fixture"}})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -113,8 +113,10 @@ func TestAgentRuntimeConfigIsolation(t *testing.T) {
 	_ = AtomicWrite(filepath.Join(home, "synced/dev/global-mcp.yaml"), []byte("mcpServers:\n  search:\n    url: http://search.invalid\n"), 0600)
 	_ = AtomicWrite(filepath.Join(home, "synced/walkthrough/AGENTS.md"), []byte("中文"), 0600)
 	extra := map[string]string{"dispatch_id": "d-runtime", "user_home": native}
+	// 同步包里的 MCP 只在派单显式 enable_mcps 时按需挂载；零剧透会话即便声明了也一律不挂。
+	searchMCP := &protocol.Execution{Runtime: "codex", Loadout: &protocol.Loadout{EnableMCPs: []string{"search"}}}
 	for _, mode := range []string{"new", "new_clean", "resume"} {
-		out, e := PrepareAgentRuntime(home, "dev", "codex-cli", mode, project, extra)
+		out, e := prepareRuntime(home, "dev", "codex-cli", mode, project, extra, searchMCP)
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -127,14 +129,23 @@ func TestAgentRuntimeConfigIsolation(t *testing.T) {
 			t.Fatal("development MCP leaked")
 		}
 		if mode != "new_clean" && !strings.Contains(string(b), "search.invalid") {
-			t.Fatal("synced MCP missing")
+			t.Fatal("enabled synced MCP missing")
 		}
 		auth, _ := os.ReadFile(filepath.Join(dir, "auth.json"))
 		if !strings.Contains(string(auth), "fixture") {
 			t.Fatal("auth missing")
 		}
 	}
-	out, e := PrepareAgentRuntime(home, "dev", "dsh", "new", project, extra)
+	// 未声明 enable_mcps 的运行时不挂载任何同步 MCP（用完即撤、平时休眠）。
+	bare, e := prepareRuntime(home, "dev", "codex-cli", "new", project, extra, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	bareCfg, _ := os.ReadFile(filepath.Join(strings.TrimPrefix(bare.Env[0], "CODEX_HOME="), "config.toml"))
+	if strings.Contains(string(bareCfg), "search.invalid") {
+		t.Fatalf("synced MCP must only mount on demand: %s", bareCfg)
+	}
+	out, e := prepareRuntime(home, "dev", "dsh", "new", project, extra, &protocol.Execution{Runtime: "dsh", Loadout: &protocol.Loadout{EnableMCPs: []string{"search"}}})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -158,7 +169,7 @@ func TestAgentRuntimeConfigIsolation(t *testing.T) {
 	if e != nil || !strings.Contains(zClean.PromptPrefix, "零剧透隔离模式") || len(zClean.MCPServers) != 0 {
 		t.Fatalf("ACP clean isolation failed: %+v err=%v", zClean, e)
 	}
-	zAssets, e := prepareRuntime(home, "dev", "z-cli", "new", project, map[string]string{"dispatch_id": "assets-zcli", "runtime": "acp", "executable": "z-cli"}, &protocol.Execution{Runtime: "acp", Assets: &protocol.Assets{Skills: []string{"demo"}}})
+	zAssets, e := prepareRuntime(home, "dev", "z-cli", "new", project, map[string]string{"dispatch_id": "assets-zcli", "runtime": "acp", "executable": "z-cli"}, &protocol.Execution{Runtime: "acp", Loadout: &protocol.Loadout{InjectSkills: []string{"demo"}}})
 	if e != nil || !strings.Contains(zAssets.PromptPrefix, "dev skill") {
 		t.Fatalf("ACP skill prompt injection failed: %+v err=%v", zAssets, e)
 	}
@@ -933,7 +944,7 @@ func TestAGYAliasRunnerWrapsJSONStdinAndCustomKeepsRaw(t *testing.T) {
 			}
 			store := Store{Home: home}
 			prompt := "带换行的提示词\n末行"
-			r := Run{Request: protocol.TaskDispatch{DispatchID: "alias-stdin", TaskID: "task", ProjectID: "demo", Mode: "background", AgentName: "my-agy-alias", TimeoutSec: 10}, ProjectDir: home, Prompt: prompt, Template: template}
+			r := Run{Request: protocol.TaskDispatch{DispatchID: "alias-stdin", TaskID: "task", ProjectID: "demo", Mode: "background", Selection: protocol.Selection{Harness: "my-agy-alias"}, TimeoutSec: 10}, ProjectDir: home, Prompt: prompt, Template: template}
 			if err = store.Create(&r); err != nil {
 				t.Fatal(err)
 			}
@@ -974,11 +985,13 @@ func TestEmptyOverrideHidesAndRejectsBuiltinAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.proxy.Close()
-	if contains(w.Hello().Agents, "dsh") {
-		t.Fatal("已隐藏的 dsh 仍暴露")
+	for _, h := range w.Hello().Harnesses {
+		if h.Name == "dsh" {
+			t.Fatal("已隐藏的 dsh 仍暴露")
+		}
 	}
-	_, err = w.Dispatch(protocol.TaskDispatch{DispatchID: "hidden-agent", TaskID: "hidden-task", ProjectID: "demo", Mode: "background", AgentName: "dsh", Payload: protocol.DispatchPayload{Prompt: "fixture"}})
-	if err == nil || err.Error() != "未知后台 agent_name" {
+	_, err = w.Dispatch(protocol.TaskDispatch{DispatchID: "hidden-agent", TaskID: "hidden-task", ProjectID: "demo", Mode: "background", Selection: protocol.Selection{Harness: "dsh"}, Payload: protocol.DispatchPayload{Prompt: "fixture"}})
+	if err == nil || err.Error() != "未知后台执行工具 harness" {
 		t.Fatal(err)
 	}
 	if _, err = w.Store.Read("hidden-agent"); !os.IsNotExist(err) {
@@ -1029,7 +1042,7 @@ func TestDispatchReplyIncludesSynchronousRunnerFailure(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(w.Home, "logs"), []byte("blocks runner log directory"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	q := protocol.TaskDispatch{DispatchID: "runner-fails", TaskID: "runner-fails", ProjectID: "demo", Mode: "background", AgentName: "fixture"}
+	q := protocol.TaskDispatch{DispatchID: "runner-fails", TaskID: "runner-fails", ProjectID: "demo", Mode: "background", Selection: protocol.Selection{Harness: "fixture"}}
 	reply, err := w.Dispatch(q)
 	if err != nil {
 		t.Fatal(err)
@@ -1260,7 +1273,7 @@ func TestDSHLauncherOptionsAndDispatchPlacement(t *testing.T) {
 			TaskID:      tc.id,
 			ProjectID:   "demo",
 			Mode:        "background",
-			AgentName:   tc.agentName,
+			Selection:   protocol.Selection{Harness: tc.agentName},
 			SessionMode: tc.sessionMod,
 			SessionID:   tc.sessionID,
 			VCSAndScope: protocol.VCSAndScope{ReadOnly: true},
@@ -1312,7 +1325,7 @@ func TestDSHLauncherOptionsAndDispatchPlacement(t *testing.T) {
 		TaskID:      "codex-regression",
 		ProjectID:   "demo",
 		Mode:        "background",
-		AgentName:   "codex-fixture",
+		Selection:   protocol.Selection{Harness: "codex-fixture"},
 		SessionMode: "new_clean",
 		VCSAndScope: protocol.VCSAndScope{ReadOnly: true},
 		Payload:     protocol.DispatchPayload{Prompt: "inspect"},

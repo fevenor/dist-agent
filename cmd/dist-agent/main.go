@@ -116,7 +116,14 @@ func run(args []string) error {
 		if e != nil {
 			return e
 		}
-		w, e = worker.New(filepath.Join(*home, "control-local"), defaults.WorkerConfig{HostID: "control-local", AuthToken: cfg.AuthToken, HTTPListen: "127.0.0.1:7710", ProjectsRoot: cfg.ProjectsRoot}, Version, *withTray)
+		// 主控本机工作机与远端 worker 走同一套桌面应用探测与模型复用逻辑；可选的 control-local/worker.yaml 只提供
+		// cua_enabled / disabled_harnesses / overrides / max_code_processes，身份、鉴权、监听地址与项目根目录由主控强制指定。
+		local, e := defaults.LoadControlLocalWorker(filepath.Join(*home, "control-local", "worker.yaml"))
+		if e != nil {
+			return e
+		}
+		local.HostID, local.AuthToken, local.HTTPListen, local.ProjectsRoot = "control-local", cfg.AuthToken, "127.0.0.1:7710", cfg.ProjectsRoot
+		w, e = worker.New(filepath.Join(*home, "control-local"), local, Version, *withTray)
 		if e != nil {
 			return e
 		}

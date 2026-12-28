@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"dist-agent/internal/defaults"
 	"dist-agent/internal/protocol"
 	"dist-agent/internal/worker"
 )
@@ -27,77 +29,55 @@ func TestFlowRejectsMalformedTestCounts(t *testing.T) {
 	}
 }
 
-func decisionFixture() (Workflow, TaskView) {
-	st := WorkflowStage{ID: "review", Role: "analyst", Status: "running", Decision: "orchestrator", DispatchID: "one"}
-	f := Workflow{WorkflowID: "wf", ProjectID: "demo", Mode: "automatic", Status: "active", DecisionOwner: "main",
-		Input: &WorkflowInput{Prompt: "test"}, CurrentStage: st.ID, Stages: []WorkflowStage{
-			st, {ID: "accept", Decision: "user", Status: "pending"}, {ID: "deliver", Decision: "user", Status: "pending"},
-		}}
-	task := TaskView{Request: f.buildTask(st), State: protocol.StateCompleted, UpdatedAt: time.Now(),
-		Event: protocol.TaskEvent{Event: "completed", DispatchID: st.DispatchID, Summary: "done", StructuredResult: map[string]any{"verdict": "pass"}}}
-	task.Request.TargetHost = "remote"
-	return f, task
-}
-
-func TestFlowSharedDispatchDecisions(t *testing.T) {
-	s := routeControl(t)
-	f, task := decisionFixture()
-	s.tasks["one"] = task
-	if err := s.consumeLocked(&f, task); err != nil {
-		t.Fatal(err)
-	}
-	q := WorkflowRequest{Action: "continue", WorkflowID: "wf", StageID: "review", DispatchID: "one", Note: "ok", SessionID: "other"}
-	if _, err := s.Workflow(q); err != nil {
-		t.Fatal(err)
-	}
-	delete(s.tasks, "one") // 人工确认前派单已过归档保留期。
-	q.Action, q.SessionID = "approve", ""
-	for _, id := range []string{"accept", "deliver"} {
-		q.StageID = id
-		if _, err := s.decide(q, true); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(s.taskEvents) != 4 {
-		t.Fatal(s.taskEvents)
-	}
-	for i, want := range []string{"waiting_orchestrator", "waiting_user", "waiting_user", "finished"} {
-		ev := s.taskEvents[i]
-		if ev.Decision != want || ev.StageID != []string{"review", "accept", "deliver", "deliver"}[i] || (i > 0 && ev.OwnerSessionID != "other") || ev.Verdict != "pass" {
-			t.Fatal(ev)
-		}
-	}
-}
-
 func TestFinalAutoStageCompletesWorkflowWithoutManualAdvance(t *testing.T) {
 	s := routeControl(t)
-	stage := WorkflowStage{ID: "review", Role: "reviewer", Status: "running", Decision: "auto", DispatchID: "dsp-final"}
+	stage := WorkflowStage{ID: "review", Role: "reviewer", Label: "独立评审", Surface: "cli", HostID: "remote", Status: "running", DispatchID: "dsp-final"}
 	f := Workflow{
-		WorkflowID: "wf-final-auto", ProjectID: "demo", Mode: "automatic", Status: "active",
+		WorkflowID: "wf-final-auto", ProjectID: "demo", Status: "running",
 		CurrentStage: stage.ID, DecisionOwner: "main", Input: &WorkflowInput{Prompt: "finish"},
 		Stages: []WorkflowStage{stage},
 	}
-	task := TaskView{
-		Request: f.buildTask(stage), State: protocol.StateCompleted, UpdatedAt: time.Now(),
+	putFlow(t, s, f)
+	s.tasks[stage.DispatchID] = TaskView{
+		Request: f.buildTask(stage, defaults.DefaultAgentsConfig(), defaults.Project{ID: "demo", PrimaryHost: "remote"}), State: protocol.StateCompleted, UpdatedAt: time.Now(),
 		Event: protocol.TaskEvent{Event: "completed", DispatchID: stage.DispatchID, Summary: "review passed", StructuredResult: map[string]any{"verdict": "pass"}},
 	}
-	if err := s.consumeLocked(&f, task); err != nil {
+	if err := s.reconcileFlow(context.Background(), f.WorkflowID); err != nil {
 		t.Fatal(err)
 	}
+	s.mu.Lock()
+	f = s.workflows[f.WorkflowID]
+	events := slices.Clone(s.taskEvents)
+	s.mu.Unlock()
 	if f.Status != "completed" || f.CurrentStage != "" || f.Stages[0].Status != "done" {
 		t.Fatalf("final automatic stage did not complete the workflow: %+v", f)
 	}
-	if len(s.taskEvents) != 1 || s.taskEvents[0].Decision != "finished" {
-		t.Fatalf("finished workflow did not emit one terminal decision callback: %+v", s.taskEvents)
+	if len(events) != 1 || events[0].Decision != "finished" || events[0].Verdict != "pass" {
+		t.Fatalf("finished workflow did not emit one terminal decision callback: %+v", events)
+	}
+	// 阶段摘要完整落盘为报告（0700 目录 / 0600 文件），供下游阶段与侧边栏读取全文。
+	st := f.Stages[0]
+	if st.ArtifactPath != "artifacts/review-report.md" {
+		t.Fatalf("stage report was not recorded: %+v", st)
+	}
+	path := filepath.Join(s.Home, "workflows", f.WorkflowID, filepath.FromSlash(st.ArtifactPath))
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "review passed" {
+		t.Fatal(string(data), err)
+	}
+	for p, want := range map[string]os.FileMode{filepath.Dir(path): 0700, path: 0600} {
+		if info, err := os.Stat(p); err != nil || info.Mode().Perm() != want {
+			t.Fatalf("%s must be %o: %v", p, want, err)
+		}
 	}
 }
 
-func TestLoadWorkflowsFinalizesLegacyEmptyCurrentStage(t *testing.T) {
+func TestLoadWorkflowsFinalizesEmptyCurrentStage(t *testing.T) {
 	s := testControl(t)
 	f := Workflow{
-		WorkflowID: "wf-final-recovery", ProjectID: "demo", Mode: "automatic", Status: "active",
+		WorkflowID: "wf-final-recovery", ProjectID: "demo", Status: "running",
 		CurrentStage: "", Input: &WorkflowInput{Prompt: "finish"},
-		Stages: []WorkflowStage{{ID: "implement", Role: "implementer-acp", Status: "done", Verdict: "pass"}},
+		Stages: []WorkflowStage{{ID: "implement", Role: "implementer", Status: "done", Verdict: "pass"}},
 	}
 	path := filepath.Join(s.Home, "workflows", f.WorkflowID+".json")
 	if err := worker.WriteJSON(path, f); err != nil {
@@ -115,79 +95,117 @@ func TestLoadWorkflowsFinalizesLegacyEmptyCurrentStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved.Status != "completed" || saved.CurrentStage != "" {
-		t.Fatalf("legacy completed flow was not finalized: %+v", saved)
+		t.Fatalf("completed flow with empty current stage was not finalized: %+v", saved)
 	}
 	if _, ok := s.workflows[f.WorkflowID]; ok {
-		t.Fatal("completed workflow should not be reloaded as active")
+		t.Fatal("completed workflow should not be reloaded as open")
 	}
 }
 
-func TestFlowDisconnectedAndWaitingClose(t *testing.T) {
+func TestFlowDisconnectedMarksUnknownWithoutRedispatch(t *testing.T) {
 	s := routeControl(t)
-	s.projects["demo"] = s.Project("demo")
-	f, task := decisionFixture()
-	task.State, task.Event = protocol.StateRunning, protocol.TaskEvent{Event: "started", DispatchID: "one"}
-	s.tasks["one"], s.workflows["wf"] = task, f
+	st := WorkflowStage{ID: "review", Role: "reviewer", Label: "独立评审", Surface: "cli", HostID: "remote", Status: "running", DispatchID: "one", Attempts: 1}
+	f := Workflow{WorkflowID: "wf", ProjectID: "demo", Status: "running", CurrentStage: st.ID, DecisionOwner: "main", Input: &WorkflowInput{Prompt: "test"}, Stages: []WorkflowStage{st}}
+	f.UpdatedAt = time.Now().Add(-time.Minute)
+	putFlow(t, s, f)
+	s.tasks["one"] = TaskView{Request: f.buildTask(st, defaults.DefaultAgentsConfig(), defaults.Project{}), State: protocol.StateRunning, UpdatedAt: time.Now(), Event: protocol.TaskEvent{Event: "started", DispatchID: "one"}}
 	p := &peer{}
 	s.peers["remote"] = p
 	s.disconnected("remote", p)
-	if len(s.taskEvents) != 1 || s.taskEvents[0].Decision != "unknown" || s.taskEvents[0].State != "unknown" {
-		t.Fatal(s.taskEvents)
+	s.mu.Lock()
+	events := slices.Clone(s.taskEvents)
+	s.mu.Unlock()
+	if len(events) != 1 || events[0].Decision != "unknown" || events[0].State != "unknown" || events[0].StageID != "review" {
+		t.Fatal(events)
 	}
+	// 重连后的 hello 没有带回执行事实：对账只标记 unknown（同一条事件不重复登记），绝不分配新派单。
 	h := s.hosts["remote"]
 	h.LastHelloAt, h.State = time.Now(), protocol.HostOnline
 	s.hosts["remote"] = h
-	if err := s.reconcileFlow(context.Background(), "wf"); err != nil || len(s.taskEvents) != 1 {
-		t.Fatal(err, s.taskEvents)
+	for i := 0; i < 2; i++ {
+		if err := s.reconcileFlow(context.Background(), "wf"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	task.State, task.Event.Event = protocol.StateWaitingInput, "needs_input"
+	s.mu.Lock()
+	f = s.workflows["wf"]
+	events = slices.Clone(s.taskEvents)
+	s.mu.Unlock()
+	cur := f.current()
+	// 断线时的 unknown 事件与随后的 waiting_triage 分诊事件各一条，重复对账不再新增。
+	if len(events) != 2 || events[0].Decision != "unknown" || events[1].Decision != "waiting_triage" || f.Status != "waiting_triage" || cur.Verdict != "unknown" || cur.Status != "waiting_triage" || cur.DispatchID != "one" || cur.Attempts != 1 {
+		t.Fatalf("unverified dispatch must stay parked: %+v %+v", f, events)
+	}
+}
+
+func TestFlowWaitingInputBlocksCloseUntilSettled(t *testing.T) {
+	s := routeControl(t)
+	st := WorkflowStage{ID: "review", Role: "reviewer", Label: "独立评审", Surface: "cli", HostID: "remote", Status: "running", DispatchID: "one", Attempts: 1}
+	f := Workflow{WorkflowID: "wf", ProjectID: "demo", Status: "running", CurrentStage: st.ID, DecisionOwner: "main", Input: &WorkflowInput{Prompt: "test"}, Stages: []WorkflowStage{st}}
+	putFlow(t, s, f)
+	task := TaskView{Request: f.buildTask(st, defaults.DefaultAgentsConfig(), defaults.Project{}), State: protocol.StateWaitingInput, UpdatedAt: time.Now(), Event: protocol.TaskEvent{Event: "needs_input", DispatchID: "one", Summary: "which file?"}}
 	s.tasks["one"] = task
 	if err := s.reconcileFlow(context.Background(), "wf"); err != nil {
 		t.Fatal(err)
 	}
-	q := WorkflowRequest{Action: "close", WorkflowID: "wf", Note: "stop"}
-	if _, err := s.Workflow(q); err == nil {
-		t.Fatal("等待输入的任务还未收尾")
+	s.mu.Lock()
+	f = s.workflows["wf"]
+	s.mu.Unlock()
+	cur := *f.current()
+	if !cur.AwaitingTerminal || cur.Status != "waiting_triage" || cur.Verdict != "blocked" {
+		t.Fatalf("waiting-input task must park the stage: %+v", cur)
+	}
+	q := WorkflowRequest{WorkflowID: "wf", Note: "stop"}
+	if _, err := s.CloseWorkflow(context.Background(), q); err == nil || !slices.Contains([]string{"原派单尚未确认终态，请先对账", "请先处理在途及等待输入的派单"}, err.Error()) {
+		t.Fatal("等待输入的任务还未收尾", err)
 	}
 	task.State, task.Event.Event = protocol.StateCancelled, "cancelled"
 	s.tasks["one"] = task
-	if closed, err := s.Workflow(q); err != nil || closed.current().Note != "stop" {
+	closed, err := s.CloseWorkflow(context.Background(), q)
+	if err != nil || closed.Status != "closed" || closed.Stages[0].Note != "stop" {
 		t.Fatal(closed, err)
 	}
-}
-
-func TestFlowPrimaryHostAndCandidateEvidence(t *testing.T) {
-	s := routeControl(t)
-	h := s.hosts["remote"]
-	h.HostID = "another"
-	s.hosts["another"] = h
-	put(t, filepath.Join(s.Home, "agents.yaml"), `
-executors:
-  another-dsh: {host: another, harness: dsh, models: {shared: {id: sample, provider: demo}}}
-  remote-dsh: {host: remote, harness: dsh, models: {shared: {id: sample, provider: demo}}}
-roles:
-  analyst: {model: shared, read_only: true, prefer: [another-dsh, remote-dsh]}
-`)
-	f, _ := decisionFixture()
-	f.CatalogHash, _ = s.flowCatalogHash()
-	f.Candidate = &protocol.Candidate{BaselineCommit: "base", TreeHash: "tree"}
-	if err := s.validateInputLocked(f); err != nil {
+	if _, open := s.workflows["wf"]; open {
+		t.Fatal("closed workflow must leave the open registry")
+	}
+	if _, err := os.Stat(filepath.Join(s.Home, "workflows", "archive", "wf.json")); err != nil {
 		t.Fatal(err)
 	}
-	for _, explicit := range []bool{false, true} {
-		st := *f.current()
-		st.ReadOnly = explicit
-		q := f.buildTask(st)
-		if err := s.prepareStage(context.Background(), &q, &f, st); err != nil {
-			t.Fatal(err)
+}
+
+func TestStageTaskCarriesCandidateEvidenceAndWriteScope(t *testing.T) {
+	agents := defaults.DefaultAgentsConfig()
+	proj := defaults.Project{ID: "demo", PrimaryHost: "remote"}
+	// 只读验收阶段：继承候选基准与待验内容指纹，并要求回报改动清单与内容指纹。
+	f := Workflow{WorkflowID: "wf", ProjectID: "demo", Input: &WorkflowInput{Prompt: "test", Scope: protocol.VCSAndScope{ReadOnly: true}}, Candidate: &protocol.Candidate{ProjectID: "demo", TreeHash: "tree", BaselineCommit: "base"}}
+	for _, role := range []string{"analyst", "reviewer"} {
+		st := WorkflowStage{ID: role, Role: role, Label: role, Surface: "cli", ReadOnly: true}
+		q := f.buildTask(st, agents, proj)
+		if q.TargetHost != "remote" || !q.VCSAndScope.ReadOnly || q.VCSAndScope.BaselineCommit != "base" || q.VCSAndScope.CandidateTreeHash != "tree" {
+			t.Fatal(role, q.TargetHost, q.VCSAndScope)
 		}
-		if q.TargetHost != "remote" || q.VCSAndScope.BaselineCommit != "base" || q.VCSAndScope.CandidateTreeHash != "tree" || !q.Reporting.RequireTreeHash || !q.Reporting.RequireChangedFiles {
-			t.Fatal(q)
+		if rep := stageReporting(q.VCSAndScope, st.FreezeTree); !rep.RequireChangedFiles || !rep.RequireTreeHash {
+			t.Fatal(role, rep)
 		}
+	}
+	// 阶段显式绑定主机时覆盖项目主工作机。
+	st := WorkflowStage{ID: "analyst", Role: "analyst", Label: "分析", Surface: "cli", ReadOnly: true, HostID: "another"}
+	if q := f.buildTask(st, agents, proj); q.TargetHost != "another" {
+		t.Fatal(q.TargetHost)
+	}
+	// 可写阶段不继承候选指纹；受限写入岗位自动套用角色白名单，冻结树时仍要求改动清单。
+	writable := Workflow{WorkflowID: "wf", ProjectID: "demo", Input: &WorkflowInput{Prompt: "build"}, Candidate: &protocol.Candidate{ProjectID: "demo", TreeHash: "tree", BaselineCommit: "base"}}
+	st = WorkflowStage{ID: "design", Role: "designer", Label: "设计", Surface: "cli", FreezeTree: true}
+	q := writable.buildTask(st, agents, proj)
+	if q.VCSAndScope.ReadOnly || q.VCSAndScope.CandidateTreeHash != "" || q.VCSAndScope.BaselineCommit != "" || !slices.Equal(q.VCSAndScope.AllowedWritePaths, []string{"docs/**", "openspec/**", "tmp/**"}) {
+		t.Fatal(q.VCSAndScope)
+	}
+	if rep := stageReporting(q.VCSAndScope, st.FreezeTree); !rep.RequireChangedFiles || rep.RequireTreeHash {
+		t.Fatal(rep)
 	}
 }
 
-func TestResumeExecutorAndEvidence(t *testing.T) {
+func TestResumeRestoresExecutionAndEvidence(t *testing.T) {
 	s := routeControl(t)
 	q := protocol.TaskDispatch{DispatchID: "one", Role: "analyst", ProjectID: "demo", VCSAndScope: protocol.VCSAndScope{
 		BaselineCommit: "abc", CandidateTreeHash: "def", AllowedWritePaths: []string{"src/**"},
@@ -195,31 +213,43 @@ func TestResumeExecutorAndEvidence(t *testing.T) {
 	if err := s.resolveExecution(&q); err != nil {
 		t.Fatal(err)
 	}
-	one := TaskView{Request: q, State: protocol.StateCompleted, Event: protocol.TaskEvent{Event: "completed", SessionID: "child"}}
-	s.tasks["one"] = one
-	busy := q
-	busy.DispatchID = "busy"
-	s.tasks["busy"] = TaskView{Request: busy, State: protocol.StateRunning, Event: protocol.TaskEvent{Event: "started", SessionID: "other"}}
-	next := protocol.TaskDispatch{ProjectID: "demo", SessionMode: "resume", SessionID: "child", DispatchID: "two", ResumeFrom: "busy"}
-	if s.resolveExecution(&next) == nil {
-		t.Fatal("续接超过执行入口并发上限")
+	if q.Execution == nil || q.Execution.Harness == "" {
+		t.Fatal("routing must produce an execution snapshot", q)
 	}
-	delete(s.tasks, "busy")
+	one := TaskView{Request: q, State: protocol.StateRunning, StartedAt: time.Now(), Event: protocol.TaskEvent{Event: "started", SessionID: "child"}}
+	s.tasks["one"] = one
+	next := protocol.TaskDispatch{ProjectID: "demo", SessionMode: "resume", SessionID: "child", DispatchID: "two"}
+	if s.resolveExecution(&next) == nil {
+		t.Fatal("原会话仍在运行时不允许重复续接")
+	}
 	one.State, one.Event.Event = protocol.StateWaitingInput, "needs_input"
 	s.tasks["one"] = one
-	if err := s.resolveExecution(&next); err != nil || next.ResumeFrom != "one" || next.VCSAndScope.BaselineCommit != "abc" || next.VCSAndScope.CandidateTreeHash != "def" || next.Reporting != q.Reporting {
+	if err := s.resolveExecution(&next); err != nil || next.ResumeFrom != "one" || next.VCSAndScope.BaselineCommit != "abc" || next.VCSAndScope.CandidateTreeHash != "def" || next.Reporting != q.Reporting || next.Execution == nil || *next.Execution != *q.Execution {
 		t.Fatal(next, err)
 	}
-	for _, scope := range []protocol.VCSAndScope{{BaselineCommit: "other"}, {CandidateTreeHash: "other"}} {
+	for _, scope := range []protocol.VCSAndScope{{BaselineCommit: "other"}, {CandidateTreeHash: "other"}, {AllowedWritePaths: []string{"docs/**"}}} {
 		bad := next
 		bad.VCSAndScope = scope
 		if s.resolveExecution(&bad) == nil {
-			t.Fatal("续接覆盖原基准或待验编号")
+			t.Fatal("续接覆盖原基准、待验编号或写入范围", scope)
+		}
+	}
+	// 续接不可切换执行入口、模型或角色。
+	for _, bad := range []protocol.TaskDispatch{
+		{ProjectID: "demo", SessionMode: "resume", SessionID: "child", Selection: protocol.Selection{Harness: "codex-cli"}},
+		{ProjectID: "demo", SessionMode: "resume", SessionID: "child", Role: "reviewer"},
+		{ProjectID: "demo", SessionMode: "resume", SessionID: "child", Selection: protocol.Selection{Model: "gpt-5.2"}},
+	} {
+		if s.resolveExecution(&bad) == nil {
+			t.Fatal("续接切换了执行入口、模型或角色", bad)
 		}
 	}
 	s.tasks["two"] = TaskView{Request: next, State: protocol.StateRunning, StartedAt: time.Now(), Event: protocol.TaskEvent{Event: "accepted"}}
 	next.DispatchID = "three"
 	if s.resolveExecution(&next) == nil {
 		t.Fatal("续单已接收但尚未上报会话编号时重复派单")
+	}
+	if _, err := s.Dispatch(context.Background(), protocol.TaskDispatch{ProjectID: "demo", SessionMode: "resume", SessionID: "missing"}); err == nil {
+		t.Fatal("找不到原会话快照时必须拒绝续接")
 	}
 }

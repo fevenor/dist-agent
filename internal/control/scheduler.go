@@ -28,7 +28,7 @@ func (s *Control) runFlows(ctx context.Context) {
 		}
 		items := []queueKey{}
 		for id, f := range s.workflows {
-			if f.Mode == "automatic" && f.Input != nil && (f.Status == "active" || f.Status == "running") {
+			if f.Input != nil && f.Status == "running" {
 				wt := f.UpdatedAt
 				if st := f.current(); st != nil && !st.WaitingSince.IsZero() {
 					wt = st.WaitingSince
@@ -60,353 +60,7 @@ func (s *Control) runFlows(ctx context.Context) {
 	}
 }
 
-func (s *Control) reconcileFlow(ctx context.Context, id string) error {
-	s.flowMu.Lock()
-	defer s.flowMu.Unlock()
-	s.mu.Lock()
-	f, ok := s.workflows[id]
-	if !ok || f.Input == nil || f.Mode != "automatic" {
-		s.mu.Unlock()
-		return nil
-	}
-	if f.PlanVersion >= 2 {
-		s.mu.Unlock()
-		return s.reconcileFlowV2(ctx, id)
-	}
-	f.Stages = slices.Clone(f.Stages)
-	st := f.current()
-	if st == nil {
-		s.mu.Unlock()
-		return nil
-	}
-	switch st.Status {
-	case "queued":
-		// R02：等待临时容量不分配 dispatch_id、不增加 Attempts、不启动计时。
-		pHost := s.projectLocked(f.ProjectID).PrimaryHost
-		host := s.hosts[pHost]
-		if host.State != protocol.HostOnline && host.State != protocol.HostBusy {
-			if st.WaitReason == "" || st.WaitTarget != pHost {
-				st.WaitReason = "等待主机上线或重连"
-				if st.WaitingSince.IsZero() {
-					st.WaitingSince = time.Now().UTC()
-				}
-				st.WaitTarget = pHost
-				_ = s.saveFlowLocked(&f)
-			}
-			s.mu.Unlock()
-			return nil
-		}
-		// 预先检查当前阶段运行时可用性（如入口满额）。
-		probe := f.buildTask(*st)
-		probe.TargetHost = pHost
-		if report, rerr := defaults.LoadAgentsReport(s.Home); rerr == nil && report.SyntaxError == "" {
-			if _, broken := report.BrokenRoles[st.Role]; !broken {
-				if err := s.routeLocked(report.ValidAgents, &probe, false); err != nil {
-					if temp, ok := isTempUnavailable(err); ok {
-						if st.WaitReason != temp.Reason || st.WaitTarget != temp.Target {
-							st.WaitReason = temp.Reason
-							if st.WaitingSince.IsZero() {
-								st.WaitingSince = time.Now().UTC()
-							}
-							st.WaitTarget = temp.Target
-							_ = s.saveFlowLocked(&f)
-						}
-						s.mu.Unlock()
-						return nil
-					}
-				}
-			}
-		}
-		st.WaitReason, st.WaitingSince, st.WaitTarget = "", time.Time{}, ""
-		st.Status = "dispatching"
-		st.DispatchID = "dsp-" + protocol.ID()
-		st.Attempts++
-		if err := s.saveFlowLocked(&f); err != nil {
-			s.mu.Unlock()
-			return err
-		}
-		s.mu.Unlock()
-		return s.sendStage(ctx, f, *st)
-	case "running", "dispatching":
-		defer s.mu.Unlock()
-		t, found := s.tasks[st.DispatchID]
-		if !found || t.State == protocol.StateUnknown {
-			host := s.hosts[s.projectLocked(f.ProjectID).PrimaryHost]
-			if (host.State == protocol.HostOnline || host.State == protocol.HostBusy) && host.LastHelloAt.After(f.UpdatedAt) && st.Verdict != "unknown" {
-				st.Result, st.Verdict = "未收到确定的执行事实，等待核对原派单，禁止重派。", "unknown"
-				if err := s.saveFlowLocked(&f); err != nil {
-					return err
-				}
-				t.Request = f.buildTask(*st)
-				t.State, t.Event.Summary, t.UpdatedAt = protocol.StateUnknown, st.Result, f.UpdatedAt
-				s.decisionEventLocked(t, "unknown")
-			}
-			return nil
-		}
-		if t.Request.WorkflowID != id || t.Request.ProjectID != f.ProjectID || t.Request.StageID != st.ID {
-			return errors.New("阶段派单记录不匹配")
-		}
-		if t.State == protocol.StateRunning {
-			if st.Status == "running" && st.Verdict != "unknown" {
-				return nil
-			}
-			st.Status, st.Result, st.Verdict = "running", "", ""
-			return s.saveFlowLocked(&f)
-		}
-		return s.consumeLocked(&f, t)
-	default:
-		s.mu.Unlock()
-		return nil
-	}
-}
-
-func (s *Control) sendStage(ctx context.Context, f Workflow, st WorkflowStage) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	q := f.buildTask(st)
-	s.dispatchMu.Lock()
-	err := s.prepareStage(ctx, &q, &f, st)
-	if err == nil {
-		_, err = s.dispatchLocked(ctx, q, true)
-	}
-	s.dispatchMu.Unlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, ok := s.workflows[f.WorkflowID]
-	if !ok || current.current() == nil || current.current().DispatchID != st.DispatchID {
-		return nil
-	}
-	cur := f.current()
-	t, known := s.tasks[st.DispatchID]
-	if err != nil && !known {
-		if temp, ok := isTempUnavailable(err); ok {
-			// 临时容量不足或排水退回 queued，不增加派单次数。
-			cur.Status = "queued"
-			cur.DispatchID = ""
-			if cur.Attempts > 0 {
-				cur.Attempts--
-			}
-			cur.WaitReason = temp.Reason
-			if cur.WaitingSince.IsZero() {
-				cur.WaitingSince = time.Now().UTC()
-			}
-			cur.WaitTarget = temp.Target
-			return s.saveFlowLocked(&f)
-		}
-		cur.Status, cur.Result, cur.Verdict = "blocked", worker.BoundedText(err.Error(), 2048), "blocked"
-		if e := s.saveFlowLocked(&f); e != nil {
-			return e
-		}
-		t = TaskView{State: protocol.StateFailed, Request: q, UpdatedAt: time.Now().UTC(), Event: protocol.TaskEvent{DispatchID: q.DispatchID, Event: "failed", ErrorCategory: "tool_error", Summary: cur.Result}}
-		s.decisionEventLocked(t, cur.Status)
-		return nil
-	}
-	if err != nil {
-		cur.Result = "回执不明确，等待工作机对账。" + err.Error()
-	} else {
-		cur.Status = "running"
-	}
-	if e := s.saveFlowLocked(&f); e != nil {
-		return e
-	}
-	if known && t.State != protocol.StateRunning && t.State != protocol.StateUnknown {
-		f.Stages = slices.Clone(f.Stages)
-		return s.consumeLocked(&f, t)
-	}
-	return nil
-}
-
-func (s *Control) prepareStage(ctx context.Context, q *protocol.TaskDispatch, f *Workflow, st WorkflowStage) error {
-	p, err := s.crossHostProject(f.ProjectID)
-	if err != nil {
-		return err
-	}
-	q.TargetHost = p.PrimaryHost
-	// R01：不再校验 agents.yaml 全文件字节哈希。按流程快照执行并叠加实时撤销约束（收紧 read_only / clean、移除入口实时阻断）。
-	if f.Plan != nil {
-		if rp, ok := f.Plan.Roles[st.Role]; ok {
-			q.Selection = rp.Selection
-			if rp.ReadOnly {
-				q.VCSAndScope.ReadOnly = true
-			}
-			if rp.Isolation == "clean" {
-				q.SessionMode = "new_clean"
-			}
-			q.TimeoutSec, q.TimeoutSource = resolveTimeout(f.Input.TimeoutSec, st.TimeoutSec, rp.TimeoutSec)
-		}
-	}
-	if err = s.resolveExecution(q); err != nil {
-		return err
-	}
-	if f.Plan != nil {
-		if rp, ok := f.Plan.Roles[st.Role]; ok && q.Execution != nil {
-			if rp.Instructions != "" {
-				q.Execution.Instructions = rp.Instructions
-			}
-		}
-	}
-	if q.Execution == nil {
-		return errors.New("自动阶段缺少执行入口")
-	}
-	if q.Execution.Isolation == "clean" && !st.Independent {
-		st.Independent = true
-		q.Payload.Prompt = f.buildTask(st).Payload.Prompt
-		q.References = nil
-	}
-	if !q.VCSAndScope.ReadOnly {
-		if q.VCSAndScope.BaselineCommit == "" {
-			return errors.New("写入阶段须指定 input.vcs_and_scope.baseline_commit")
-		}
-		f.Candidate = nil
-		q.VCSAndScope.CandidateTreeHash = ""
-	} else if f.Candidate != nil {
-		// 只读约束可能由角色提供，必须等选型完成后才继承前一阶段的定格。
-		q.VCSAndScope.BaselineCommit, q.VCSAndScope.CandidateTreeHash = f.Candidate.BaselineCommit, f.Candidate.TreeHash
-	}
-	if st.Freeze || q.VCSAndScope.BaselineCommit != "" || q.VCSAndScope.CandidateTreeHash != "" {
-		q.Reporting = protocol.ReportingSpec{RequireTreeHash: true, RequireChangedFiles: true}
-	}
-	if st.Freeze {
-		if err = s.configureProject(ctx, p.PrimaryHost, p); err != nil {
-			return err
-		}
-		raw, err := s.Call(ctx, p.PrimaryHost, "task.freeze", protocol.GitRequest{ProjectID: p.ID, TaskID: f.WorkflowID, BaselineCommit: q.VCSAndScope.BaselineCommit})
-		if err != nil {
-			return err
-		}
-		var c protocol.Candidate
-		if json.Unmarshal(raw, &c) != nil || c.TreeHash == "" || c.TaskID != f.WorkflowID || c.ProjectID != p.ID {
-			return errors.New("定格结果无效")
-		}
-		f.Candidate = &c
-		q.VCSAndScope.BaselineCommit, q.VCSAndScope.CandidateTreeHash = c.BaselineCommit, c.TreeHash
-		s.mu.Lock()
-		s.candidates[p.ID] = c
-		err = s.saveFlowLocked(f)
-		s.mu.Unlock()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func outcome(t TaskView) (string, string) {
-	v := t.Event.Verdict()
-	switch {
-	case t.State != protocol.StateCompleted:
-		return "blocked", "执行状态为 " + string(t.State)
-	case t.OutOfScopeWarning:
-		return "blocked", "存在越界文件"
-	case t.Request.Reporting.RequireTreeHash && (t.Event.NewTreeHash == "" || !t.Event.TaskChangedFilesKnown):
-		return "blocked", "缺少可核验的 Git 证据"
-	case t.Request.VCSAndScope.CandidateTreeHash != "" && t.Event.NewTreeHash != t.Request.VCSAndScope.CandidateTreeHash:
-		return "blocked", "候选树已变化"
-	case v == "":
-		return "inconclusive", "缺少明确业务结论"
-	case strings.TrimSpace(t.Event.Summary) == "":
-		return "inconclusive", "缺少执行摘要"
-	case v != "pass":
-		return v, "业务结论为 " + v
-	}
-	result := t.Event.StructuredResult
-	for _, key := range []string{"requires_user_decision", "scope_changed"} {
-		if b, exists := result[key]; exists && b != false {
-			return "needs_input", "需要统筹确认 " + key
-		}
-	}
-	if raw, exists := result["tests"]; exists {
-		tests, ok := raw.(map[string]any)
-		if !ok {
-			return "inconclusive", "测试统计格式无效"
-		}
-		for _, key := range []string{"total", "passed", "failed"} {
-			if value, exists := tests[key]; exists {
-				n, ok := value.(float64)
-				if !ok || n < 0 || n > 1<<53-1 || math.Trunc(n) != n {
-					return "inconclusive", "测试统计格式无效"
-				}
-			}
-		}
-		if tests["failed"] != nil && tests["failed"] != 0.0 || tests["passed"] != nil && tests["total"] != nil && tests["passed"] != tests["total"] {
-			return "inconclusive", "测试统计与通过结论冲突"
-		}
-	}
-	return v, ""
-}
-
-func (s *Control) consumeLocked(f *Workflow, t TaskView) error {
-	st := f.current()
-	verdict, reason := outcome(t)
-	st.Result, st.Verdict = worker.BoundedText(t.Event.Summary, 4096), verdict
-	st.AwaitingTerminal = t.State == protocol.StateWaitingInput || t.State == protocol.StatePaused
-	if protocol.IsTerminal(t.Event.Event) {
-		st.TerminalEvent = t.Event.Event
-		st.TerminalAt = time.Now().UTC()
-		st.AwaitingTerminal = false
-	}
-	if reason != "" {
-		st.Status = "blocked"
-		st.Result = worker.BoundedText(reason+"\n"+st.Result, 4096)
-	} else if st.Decision == "auto" {
-		f.next()
-		if f.CurrentStage == "" {
-			// 最后一个自动阶段完成后直接结案并发送 finished 通知，避免空阶段的流程永久保持 active。
-			f.Status = "completed"
-		}
-	} else {
-		st.Status = "waiting_" + st.Decision
-	}
-	if err := s.saveFlowLocked(f); err != nil {
-		return err
-	}
-	t.Event.Summary = st.Result
-	if reason != "" {
-		t.Event.Summary = fmt.Sprintf("阶段暂停。%s", st.Result)
-	}
-	s.notifyDecisionLocked(f, t)
-	return nil
-}
-
-func (s *Control) notifyDecisionLocked(f *Workflow, t TaskView) {
-	decision := "finished"
-	if n := f.current(); n != nil {
-		decision = n.Status
-	}
-	if decision != "queued" {
-		s.decisionEventLocked(t, decision)
-	}
-}
-
-func (s *Control) decisionEventLocked(t TaskView, decision string) {
-	if f, ok := s.workflows[t.Request.WorkflowID]; ok {
-		t.Request.OwnerSessionID = f.DecisionOwner
-		if st := f.current(); st != nil {
-			t.Request.StageID = st.ID
-			if st.Verdict != "" {
-				t.Event.StructuredResult = map[string]any{"verdict": st.Verdict}
-			}
-		}
-	}
-	seq := s.eventSeq
-	s.recordTransitionLocked(t.Request.DispatchID, TaskView{}, false, t, decision)
-	if seq != s.eventSeq {
-		s.notifyWaitersLocked()
-	}
-}
-
-
-func isSmokeRetryable(t TaskView, verdict string) bool {
-	if t.Event.Event == "cancelled" || t.State == protocol.StateCancelled || t.State == protocol.StateWaitingInput || t.State == protocol.StatePaused {
-		return false
-	}
-	if t.OutOfScopeWarning || t.Event.ErrorCategory == "quota_exceeded" || verdict == "needs_input" {
-		return false
-	}
-	return true
-}
-
-func outcomeV2(f Workflow, st WorkflowStage, t TaskView) (string, string) {
 	v := t.Event.Verdict()
 	actualHash := firstString(t.Event.NewTreeHash, t.Event.ContentFingerprint)
 	switch {
@@ -453,16 +107,26 @@ func outcomeV2(f Workflow, st WorkflowStage, t TaskView) (string, string) {
 	return v, ""
 }
 
-// reconcileFlowV2 处理 V2 计划流程的并发组派发、全部收齐、冒烟自修、桌面点火与人工关口流转（调用方持有 s.flowMu）。
-func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
-	agentsV2, err := s.loadAgentsV2OrDefault()
+func isSmokeRetryable(t TaskView, verdict string) bool {
+	if t.Event.Event == "cancelled" || t.State == protocol.StateCancelled || t.State == protocol.StateWaitingInput || t.State == protocol.StatePaused {
+		return false
+	}
+	if t.OutOfScopeWarning || t.Event.ErrorCategory == "quota_exceeded" || verdict == "needs_input" {
+		return false
+	}
+	return true
+}
+
+// reconcileFlow 处理自动接力流程的并发组派发、全部收齐、冒烟自修、桌面点火与人工关口流转（调用方持有 s.flowMu）。
+func (s *Control) reconcileFlow(ctx context.Context, id string) error {
+	agents, err := s.loadAgentsConfigOrDefault()
 	if err != nil {
 		return err
 	}
 	for pass := 0; pass < 3; pass++ {
 		s.mu.Lock()
 		f, ok := s.workflows[id]
-		if !ok || f.Input == nil || f.Mode != "automatic" || f.PlanVersion < 2 || f.Status != "running" {
+		if !ok || f.Input == nil || f.Status != "running" {
 			s.mu.Unlock()
 			return nil
 		}
@@ -506,10 +170,11 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 			group = next
 		}
 
-		// Step 1: 收集同组内所有处于 queued 状态的阶段并发派发。
+		// Step 1: 收集同组内所有处于 queued 状态的阶段并发派发；主机离线时只等待，不分配 dispatch_id。
 		type pendingSend struct {
-			idx int
-			st  WorkflowStage
+			idx       int
+			st        WorkflowStage
+			resumable bool
 		}
 		toSend := []pendingSend{}
 		dirty := false
@@ -553,7 +218,10 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 			st.DispatchID = "dsp-" + protocol.ID()
 			st.Attempts++
 			dirty = true
-			toSend = append(toSend, pendingSend{idx: idx, st: *st})
+			// 目标入口必须声明支持续接才允许自动续接；未知入口交由工作机按 resume 报错，不在此处猜测。
+			hc, entryKnown := host.harness(st.Harness)
+			resumable := !entryKnown || hc.Resume
+			toSend = append(toSend, pendingSend{idx: idx, st: *st, resumable: resumable})
 		}
 		if dirty {
 			if err := s.saveFlowLocked(&f); err != nil {
@@ -565,7 +233,7 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 		s.mu.Unlock()
 
 		for _, item := range toSend {
-			if err := s.sendStageV2(ctx, f, item.st, agentsV2, proj); err != nil {
+			if err := s.sendStage(ctx, f, item.st, agents, proj, item.resumable); err != nil {
 				return err
 			}
 		}
@@ -598,7 +266,7 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 					st.Verdict = "unknown"
 					st.Status = "blocked"
 					stepDirty = true
-					t.Request = f.buildTaskV2(*st, agentsV2, s.projectLocked(f.ProjectID))
+					t.Request = f.buildTask(*st, agents, s.projectLocked(f.ProjectID))
 					t.State, t.Event.Summary, t.UpdatedAt = protocol.StateUnknown, st.Result, f.UpdatedAt
 					s.decisionEventLocked(t, "unknown")
 				}
@@ -619,8 +287,8 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 			}
 
 			// 到达终态或等待人工/暂停，消费此单阶段结果（若同组仍有其他路在跑，先暂存结论，暂不推进/唤醒）。
-			verdict, reason := outcomeV2(f, *st, t)
-			st.Result = worker.BoundedText(t.Event.Summary, 4096)
+			verdict, reason := outcome(t)
+			st.Result = worker.BoundedText(t.Event.Summary, handoffStageMaxBytes)
 			st.Verdict = verdict
 			st.DispatchStatus = string(t.State)
 			if t.Event.TaskChangedFilesKnown {
@@ -634,9 +302,41 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 				st.TerminalAt = time.Now().UTC()
 				st.AwaitingTerminal = false
 			}
+			s.recordStageCompletionLocked(f.WorkflowID, st, t)
 			stepDirty = true
 
 			if reason != "" {
+				isTimeout := t.Event.TerminationReason == "timeout"
+				if isTimeout {
+					host := s.hosts[firstString(st.HostID, s.defaultPlanHostLocked(f.ProjectID, ""))]
+					hc, known := host.harness(st.Harness)
+					canResume := !known || hc.Resume
+					if st.Surface == "cli" && !st.Independent && st.SessionID != "" && st.TimeoutResumes < 1 && canResume {
+						st.TimeoutResumes++
+						st.ResumeSameStage = true
+						st.Status = "queued"
+						st.DispatchID = ""
+						st.DispatchStatus = ""
+						st.Verdict = ""
+						st.TerminalEvent = ""
+						st.TerminalAt = time.Time{}
+						st.AwaitingTerminal = false
+						st.Note = fmt.Sprintf("上一回合执行超时（已自动续接原会话第 %d 次）：请承接当前会话与工作区已有进度继续完成剩余任务并汇总结果，勿重做已完成项。", st.TimeoutResumes)
+						needAnotherPass = true
+						continue
+					}
+					why := "超时且无可续接会话"
+					if st.TimeoutResumes >= 1 {
+						why = fmt.Sprintf("超时且已达自动续接上限（%d 次）", st.TimeoutResumes)
+					} else if !canResume {
+						why = "超时且当前入口不支持会话续接"
+					} else if st.Independent {
+						why = "超时且独立隔离阶段不自动续接"
+					}
+					st.Status = "blocked"
+					st.Result = worker.BoundedText(why+"\n"+reason+"\n"+st.Result, 4096)
+					continue
+				}
 				if st.SmokeCheck && !st.SmokeRetried && !st.ReadOnly && isSmokeRetryable(t, verdict) {
 					st.SmokeRetried = true
 					st.Status = "queued"
@@ -795,23 +495,25 @@ func (s *Control) reconcileFlowV2(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *Control) sendStageV2(ctx context.Context, f Workflow, st WorkflowStage, agents defaults.AgentsV2, proj defaults.Project) error {
+// stageReporting 冻结内容树或带基准/候选指纹的阶段必须回报改动文件清单与可核验的内容指纹，供验收与越界判定。
+func stageReporting(scope protocol.VCSAndScope, freezeTree bool) protocol.ReportingSpec {
+	if freezeTree || scope.BaselineCommit != "" || scope.CandidateTreeHash != "" {
+		return protocol.ReportingSpec{RequireChangedFiles: true, RequireTreeHash: scope.BaselineCommit != "" || scope.CandidateTreeHash != ""}
+	}
+	return protocol.ReportingSpec{}
+}
+
+func (s *Control) sendStage(ctx context.Context, f Workflow, st WorkflowStage, agents defaults.AgentsConfig, proj defaults.Project, resumable bool) error {
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 
 	if st.HostID != "" {
 		proj.PrimaryHost = st.HostID
 	}
-	q := f.buildTaskV2(st, agents, proj)
-	if !q.VCSAndScope.ReadOnly && q.VCSAndScope.BaselineCommit == "" && st.PreTreeHash == "" {
-		// 非 Git 或未提供 baseline_commit 时正常放行；若存在候选基线则由 Worker 记录指纹。
-	}
-	if st.FreezeTree || q.VCSAndScope.BaselineCommit != "" || q.VCSAndScope.CandidateTreeHash != "" {
-		q.Reporting = protocol.ReportingSpec{
-			RequireChangedFiles: true,
-			RequireTreeHash:     q.VCSAndScope.BaselineCommit != "" || q.VCSAndScope.CandidateTreeHash != "",
-		}
-	}
+	q := f.buildTask(st, agents, proj)
+	// 连续 standard CLI 阶段自动续接上一阶段会话（不满足条件时保持全新会话）。
+	applyAutoResume(&q, &f, &st, resumable)
+	q.Reporting = stageReporting(q.VCSAndScope, st.FreezeTree)
 
 	var data json.RawMessage
 	var err error
@@ -842,20 +544,8 @@ func (s *Control) sendStageV2(ctx context.Context, f Workflow, st WorkflowStage,
 	}
 	_, known := s.tasks[st.DispatchID]
 	if err != nil && !known {
-		if temp, isTemp := isTempUnavailable(err); isTemp {
-			cur.Status = "queued"
-			cur.DispatchID = ""
-			cur.DispatchStatus = ""
-			if cur.Attempts > 0 {
-				cur.Attempts--
-			}
-			cur.WaitReason = temp.Reason
-			if cur.WaitingSince.IsZero() {
-				cur.WaitingSince = time.Now().UTC()
-			}
-			cur.WaitTarget = temp.Target
-			return s.saveFlowLocked(&curFlow)
-		}
+		// 工作机明确拒绝或尚未建立派单记录：阶段直接进入 blocked 交由 triage 处理，绝不重复派单。
+		cur.ResumeSameStage = false
 		cur.Status = "blocked"
 		cur.DispatchStatus = "failed"
 		cur.Result = worker.BoundedText(err.Error(), 2048)
@@ -892,7 +582,26 @@ func (s *Control) sendStageV2(ctx context.Context, f Workflow, st WorkflowStage,
 		return nil
 	}
 
+	cur.ResumeSameStage = false
 	cur.Status = "running"
 	cur.DispatchStatus = "running"
 	return s.saveFlowLocked(&curFlow)
+}
+
+// decisionEventLocked 以流程决策视角记录任务事件（续接所有者会话、当前阶段与阶段结论），序号变化时唤醒等待者。
+func (s *Control) decisionEventLocked(t TaskView, decision string) {
+	if f, ok := s.workflows[t.Request.WorkflowID]; ok {
+		t.Request.OwnerSessionID = f.DecisionOwner
+		if st := f.current(); st != nil {
+			t.Request.StageID = st.ID
+			if st.Verdict != "" {
+				t.Event.StructuredResult = map[string]any{"verdict": st.Verdict}
+			}
+		}
+	}
+	seq := s.eventSeq
+	s.recordTransitionLocked(t.Request.DispatchID, TaskView{}, false, t, decision)
+	if seq != s.eventSeq {
+		s.notifyWaitersLocked()
+	}
 }

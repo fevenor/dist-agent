@@ -213,9 +213,9 @@ func TestUpgradeReplaceExecutableBacksUp(t *testing.T) {
 	}
 }
 
-func TestUpgradeDoesNotBlockOnActiveBackgroundOrSetDraining(t *testing.T) {
+func TestUpgradeDoesNotBlockOnActiveBackground(t *testing.T) {
 	w := newTestWorker(t)
-	// 模拟存在在途后台任务：升级不得被 waitBackground 阻塞，也不得置 Hello().Draining = true。
+	// 模拟存在在途后台任务：升级不得被 waitBackground 阻塞。
 	if err := w.Store.Create(&Run{Request: protocol.TaskDispatch{DispatchID: "bg-active", Mode: "background"}, Event: protocol.TaskEvent{Event: "started"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -253,12 +253,12 @@ func TestUpgradeDoesNotBlockOnActiveBackgroundOrSetDraining(t *testing.T) {
 	defer server.Close()
 	w.Config.ControlWSURL = "ws" + strings.TrimPrefix(server.URL, "http")
 
-	// 1. 失败时重置并发锁，且不发 draining hello。
+	// 1. 失败时重置并发锁，且不发多余 hello。
 	if err := w.Upgrade(t.Context(), UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/fail", SHA256: "wrong"}); err == nil || !strings.Contains(err.Error(), "SHA-256") {
 		t.Fatal(err)
 	}
-	if w.Hello().Draining || len(helloFrames) != 0 {
-		t.Fatalf("upgrade failure must not set draining or emit draining hello: draining=%v frames=%d", w.Hello().Draining, len(helloFrames))
+	if len(helloFrames) != 0 {
+		t.Fatalf("upgrade failure must not emit hello: frames=%d", len(helloFrames))
 	}
 
 	// 2. 在途后台任务存在时仍立即完成升级下载、校验与替换，不阻塞。
@@ -267,8 +267,8 @@ func TestUpgradeDoesNotBlockOnActiveBackgroundOrSetDraining(t *testing.T) {
 	if err := w.Upgrade(ctx, UpgradeRequest{Version: "dev", DownloadURL: "/v1/releases/ok", SHA256: sum}); err != nil {
 		t.Fatalf("upgrade should not block on active background task: %v", err)
 	}
-	if w.Hello().Draining || len(helloFrames) != 0 {
-		t.Fatalf("upgrade must not set Draining=true: draining=%v frames=%d", w.Hello().Draining, len(helloFrames))
+	if len(helloFrames) != 0 {
+		t.Fatalf("upgrade must not emit hello: frames=%d", len(helloFrames))
 	}
 	if got, err := os.ReadFile(exe); err != nil || string(got) != string(newScript) {
 		t.Fatalf("expected replaced executable, err=%v got=%q", err, string(got))

@@ -26,6 +26,7 @@ type Project struct {
 	PrimaryHost string               `yaml:"primary_host" json:"primary_host"`
 	MCPBackend  string               `yaml:"mcp_backend" json:"mcp_backend"`
 }
+
 // CUAOperatorConfig 定义外层 CUA 点火助手使用的固定视觉模型与最大步数。
 type CUAOperatorConfig struct {
 	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
@@ -58,13 +59,13 @@ type Overrides struct {
 	DesktopApps    map[string]DesktopAppSpec `yaml:"desktop_apps,omitempty"`
 }
 type WorkerConfig struct {
-	MaxCodeProcesses int       `yaml:"max_code_processes"`
-	HostID           string    `yaml:"host_id"`
-	ControlWSURL     string    `yaml:"control_ws_url"`
-	AuthToken        string    `yaml:"auth_token"`
-	HTTPListen       string    `yaml:"http_listen"`
-	MCPBaseURL       string    `yaml:"mcp_base_url"`
-	ProjectsRoot     string    `yaml:"projects_root"`
+	MaxCodeProcesses  int       `yaml:"max_code_processes"`
+	HostID            string    `yaml:"host_id"`
+	ControlWSURL      string    `yaml:"control_ws_url"`
+	AuthToken         string    `yaml:"auth_token"`
+	HTTPListen        string    `yaml:"http_listen"`
+	MCPBaseURL        string    `yaml:"mcp_base_url"`
+	ProjectsRoot      string    `yaml:"projects_root"`
 	CUAEnabled        *bool     `yaml:"cua_enabled"`
 	DisabledHarnesses []string  `yaml:"disabled_harnesses,omitempty" json:"disabled_harnesses,omitempty"`
 	Overrides         Overrides `yaml:"overrides"`
@@ -136,6 +137,33 @@ func LoadWorker(path string) (WorkerConfig, error) {
 		return c, errors.New("control_ws_url 必须是 ws/wss URL")
 	}
 	return c, nil
+}
+
+// LoadControlLocalWorker 读取主控本机可选的 ~/.dist-agent/control-local/worker.yaml：只取桌面探测与运行相关的
+// 可选字段（cua_enabled / disabled_harnesses / overrides / max_code_processes），host_id、鉴权、监听地址与项目根目录
+// 一律由主控强制指定。文件不存在时返回零值配置。
+func LoadControlLocalWorker(path string) (WorkerConfig, error) {
+	var c WorkerConfig
+	if err := readYAML(path, &c); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return WorkerConfig{}, nil
+		}
+		return c, err
+	}
+	if c.MaxCodeProcesses < 0 {
+		return c, errors.New("max_code_processes 不可为负")
+	}
+	for name := range c.Overrides.DesktopApps {
+		if !ValidID(name) {
+			return c, fmt.Errorf("overrides.desktop_apps %q 非法", name)
+		}
+	}
+	for _, name := range c.DisabledHarnesses {
+		if strings.TrimSpace(name) == "" {
+			return c, errors.New("disabled_harnesses 含空标识")
+		}
+	}
+	return WorkerConfig{MaxCodeProcesses: c.MaxCodeProcesses, CUAEnabled: c.CUAEnabled, DisabledHarnesses: c.DisabledHarnesses, Overrides: c.Overrides}, nil
 }
 func LoadProjects(path string) ([]Project, error) {
 	var v struct {

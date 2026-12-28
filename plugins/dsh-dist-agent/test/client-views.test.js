@@ -187,27 +187,27 @@ test('views.js exposes every pure presentation component and helper', () => {
     'OverviewTaskTreeSection', 'OverviewHostsSection', 'OverviewAssetsSection', 'SettingsView']) {
     assert.equal(typeof views[name], 'function', name);
   }
-  for (const name of ['toneForTask', 'toneForHost', 'toneForLevel', 'workflowStageLabel', 'resolveTaskTitle']) {
+  for (const name of ['toneForTask', 'toneForHost', 'toneForTemplate', 'workflowStageLabel', 'resolveTaskTitle']) {
     assert.equal(typeof views[name], 'function', name);
   }
 });
 
-test('resolveTaskTitle prefers explicit title, then workflow title with phase/role, then first non-probe summary line', () => {
-  const base = { dispatch_id: 'dsp-1', project_id: 'demo', phase: 'implement', role: 'implementer' };
+test('resolveTaskTitle prefers explicit title, then workflow title with stage_id/role, then first non-probe summary line', () => {
+  const base = { dispatch_id: 'dsp-1', project_id: 'demo', stage_id: 'implement', role: 'implementer' };
   // 1. 显式 request.title 优先（去首尾空白；仅含空白视为未提供）
   assert.equal(views.resolveTaskTitle({ request: { ...base, title: '  双门禁后端与前端实现  ' } }, '登录限流'), '双门禁后端与前端实现');
   assert.equal(views.resolveTaskTitle({ request: { ...base, title: '   ' } }, '登录限流'), '登录限流 · implement (implementer)');
-  // 2. 无显式标题时用 workflowTitle 组合 phase / role
+  // 2. 无显式标题时用 workflowTitle 组合 stage_id / role
   assert.equal(views.resolveTaskTitle({ request: base }, '登录限流'), '登录限流 · implement (implementer)');
-  assert.equal(views.resolveTaskTitle({ request: { phase: 'verify' } }, '登录限流'), '登录限流 · verify');
+  assert.equal(views.resolveTaskTitle({ request: { stage_id: 'verify' } }, '登录限流'), '登录限流 · verify');
   assert.equal(views.resolveTaskTitle({ request: { role: 'reviewer' } }, '登录限流'), '登录限流 · reviewer');
   assert.equal(views.resolveTaskTitle({ request: {} }, '登录限流'), '登录限流');
   // 3. 无工作流标题：过滤以 "== " 开头的探针行与空行后取首行摘要
-  const probe = { request: { ...base, phase: '', role: '' }, event: { summary: '== git status probe ==\n   \n== HEAD abc ==\n实现完成，单测通过\n补充说明' } };
+  const probe = { request: { ...base, stage_id: '', role: '' }, event: { summary: '== git status probe ==\n   \n== HEAD abc ==\n实现完成，单测通过\n补充说明' } };
   assert.equal(views.resolveTaskTitle(probe, ''), '实现完成，单测通过');
   assert.equal(views.resolveTaskTitle({ request: {}, event: { summary: '== only probe ==\n' } }, ''), '');
-  // 4. 依次回退 phase/role → project_id → dispatch_id → 空
-  assert.equal(views.resolveTaskTitle({ request: { phase: 'verify', role: 'reviewer' } }, ''), 'verify (reviewer)');
+  // 4. 依次回退 stage_id/role → project_id → dispatch_id → 空
+  assert.equal(views.resolveTaskTitle({ request: { stage_id: 'verify', role: 'reviewer' } }, ''), 'verify (reviewer)');
   assert.equal(views.resolveTaskTitle({ request: { role: 'reviewer' } }, ''), 'reviewer');
   assert.equal(views.resolveTaskTitle({ request: { project_id: 'demo' } }, ''), 'demo');
   assert.equal(views.resolveTaskTitle({ request: { dispatch_id: 'dsp-9' } }, ''), 'dsp-9');
@@ -246,7 +246,7 @@ test('current session and overview tree fold ended history and expand only activ
   const sid = 'session-9d2841f4-e259-7100-b858-28fb4299bc30';
   const tasks = ['completed', 'failed'].map((state, index) => ({
     state, started_at: `2026-12-10T08:0${index}:00Z`,
-    request: { dispatch_id: 'd-' + index, host_id: 'host', agent_name: 'agent', role: 'dev',
+    request: { dispatch_id: 'd-' + index, host_id: 'host', harness: 'agent', role: 'dev',
       title: '轮次' + index, session_id: sid, session_mode: index ? 'resume' : 'new' },
     event: { summary: '结论' + index },
   }));
@@ -296,41 +296,40 @@ test('current session and overview tree fold ended history and expand only activ
   }
 });
 
-test('WorkflowCard focuses wf.current_stage and the in_progress stage over a legacy waiting_user stage', () => {
+test('WorkflowCard focuses wf.current_stage and the running stage over an earlier waiting_user stage', () => {
   const tr = makeT();
   const stages = [
-    { id: 'intake', status: 'done' },
-    { id: 'detail_design', status: 'done' },
-    { id: 'implement', status: 'done' },
-    { id: 'deliver', status: 'waiting_user', note: '遗留的待确认' },
-    { id: 'verify', status: 'in_progress', note: '审查进行中' },
+    { id: 'analyze', label: '拆解要求', status: 'done' },
+    { id: 'design', label: '出方案', status: 'done' },
+    { id: 'execute', label: '动手执行', status: 'done' },
+    { id: 'accept', label: '最终验收', status: 'waiting_user', note: '等待拍板' },
+    { id: 'review', label: '独立检查', status: 'running', note: '审查进行中' },
   ];
-  const render = wf => createRenderer().render(h(views.WorkflowCard, { wf: { workflow_id: 'wf-1', title: '登录限流', project_id: 'demo', level: 'L2', ...wf }, t: tr }));
+  const render = wf => createRenderer().render(h(views.WorkflowCard, { wf: { workflow_id: 'wf-1', title: '登录限流', project_id: 'demo', template: 'l2-standard', mode: 'automatic', ...wf }, t: tr }));
   const nowCopy = tree => textOf([findAll(tree, node => hasClass(node, 'da-stage-now-copy'))[0]]);
   const nowBox = tree => findAll(tree, node => hasClass(node, 'da-stage-now'))[0];
-  const step = (tree, id) => findAll(tree, node => hasClass(node, 'da-progress-step') && node.props.title === tr(`workflow.stage.${id}`))[0];
-  const focused = '当前环节：独立审查 · 3/5';
+  const step = (tree, label) => findAll(tree, node => hasClass(node, 'da-progress-step') && node.props.title === label)[0];
+  const focused = '独立检查 · 执行中 · 3/5';
 
-  // 遗留 deliver = waiting_user 不得掩盖 current_stage 指向的 verify = in_progress
-  const legacy = render({ current_stage: 'verify', stages });
-  assert.equal(nowBox(legacy).props['data-waiting'], 'false');
-  assert.equal(nowCopy(legacy), focused);
-  assert.equal(textOf(legacy).split('审查进行中').length, 2);
-  assert.equal(textOf([step(legacy, 'verify')]), '5.审查');
-  assert.equal(step(legacy, 'verify').props['aria-pressed'], true);
-  assert.equal(step(legacy, 'verify').props['data-status'], 'in_progress');
-  assert.equal(step(legacy, 'deliver').props['data-status'], 'waiting_user');
+  // 更早的 accept = waiting_user 不得掩盖 current_stage 指向的 review = running
+  const running = render({ current_stage: 'review', stages });
+  assert.equal(nowBox(running).props['data-waiting'], 'false');
+  assert.equal(nowCopy(running), focused);
+  assert.equal(textOf(running).split('审查进行中').length, 2);
+  assert.equal(textOf([step(running, '独立检查')]), '5.独立检查');
+  assert.equal(step(running, '独立检查').props['aria-pressed'], true);
+  assert.equal(step(running, '独立检查').props['data-status'], 'running');
+  assert.equal(step(running, '最终验收').props['data-status'], 'waiting_user');
 
-  // 未提供 current_stage，或 current_stage 指向非活跃阶段时，按 in_progress > waiting_user > pending 回退
-  for (const wf of [{ stages }, { current_stage: 'implement', stages }]) {
-    assert.equal(nowCopy(render(wf)), focused);
-    assert.equal(step(render(wf), 'verify').props['aria-pressed'], true);
-  }
+  // 自动流程以 current_stage 为准：即使它指向已完成阶段也不被 running 阶段抢占
+  const authoritative = render({ current_stage: 'execute', stages });
+  assert.equal(nowCopy(authoritative), '动手执行 · 已完成 · 3/5');
+  assert.equal(step(authoritative, '动手执行').props['aria-pressed'], true);
 
-  // 仅剩 waiting_user 时才展示「等待确认」
-  const waiting = render({ stages: stages.map(stage => (stage.id === 'verify' ? { id: 'verify', status: 'pending' } : stage)) });
+  // 当前阶段等待人工拍板时，当前环节区块进入等待态
+  const waiting = render({ current_stage: 'accept', stages: stages.map(stage => (stage.id === 'review' ? { id: 'review', label: '独立检查', status: 'pending' } : stage)) });
   assert.equal(nowBox(waiting).props['data-waiting'], 'true');
-  assert.equal(nowCopy(waiting), '等待确认：交付验收 · 3/5');
+  assert.equal(nowCopy(waiting), '最终验收 · 待确认 · 3/5');
 });
 
 test('MainTabBar shows current/overview/settings tabs and overview badge only for unreachable / upgradable / running alerts', () => {
@@ -517,11 +516,11 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
     tasks: [{
       state: 'completed', started_at: '2026-12-10T08:00:00Z', updated_at: '2026-12-10T08:05:00Z',
       request: { dispatch_id: 'dsp-1', project_id: 'demo', host_id: 'linux-main', owner_session_id: 's-old', workflow_id: 'wf-1',
-        phase: 'implement', role: 'implementer', session_mode: 'resume', agent_name: 'dsh' },
+        stage_id: 'implement', role: 'implementer', session_mode: 'resume', harness: 'dsh' },
       event: { summary: '实现完成', session_id: '01a25d79-aaaa-4b1e-9a2d-abcdef123456' },
     }],
     workflows: [{ workflow_id: 'wf-1', title: '登录限流', project_id: 'demo', session_id: 's-old', owner_session_id: 's-old', level: 'L2',
-      stages: [{ id: 'implement', status: 'done' }, { id: 'verify', status: 'in_progress' }] }],
+      stages: [{ id: 'implement', status: 'done' }, { id: 'verify', status: 'running' }] }],
     candidates: {}, assets: { managed_skills: ['dist-orchestrator'] }, sync: { bundles: { dev: { hash: 'sha256:abcd', files: ['AGENTS.md'] } } },
     projects: { demo: { id: 'demo', rel_path: 'apps/demo', primary_host: 'linux-main', mcp_backend: 'serena', has_agents_md: true, has_openspec: true, tmp_count: 2, remote_skills: ['a'], local_skills: ['b'] } },
     sessions: { 's-old': { session_id: 's-old', title: '旧会话', project_id: 'demo', updated_at: '2026-12-10T08:00:00Z' } },
@@ -558,7 +557,8 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
     for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose();
   });
   let overlayTree;
-  const render = () => renderer.render(h(panelView, { sessionId: 's-new', active: true }));
+  let activeSessionId = 's-new';
+  const render = () => renderer.render(h(panelView, { sessionId: activeSessionId, active: true }));
   // 执行上一轮渲染登记的副作用 → 等待轮询/请求落地 → 重新渲染
   const resync = async () => { renderer.flush(); await settle(); return render(); };
   const tabs = tree => roleTabs(tree);
@@ -571,16 +571,20 @@ test('Panel renders through views.js without the scope switcher and keeps auto-f
   };
   const lastAction = name => [...calls].reverse().find(call => call[0] === 'action' && call[1] === name);
 
-  let tree;
-  // 首帧尚未拿到状态：三个主 Tab（当前 / 总览 / 设置）常驻，不再有范围切换分段按钮
-  tree = render();
-  assert.equal(tabs(tree).length, 3);
-  assert.equal(findAll(tree, node => hasClass(node, 'da-seg-sm')).length, 0);
-  tree = await resync();
+  // 先确认新会话 s-new 严格隔离为空态，不展示旧会话编队/任务
+  let emptyTree = render();
+  assert.equal(tabs(emptyTree).length, 3);
+  assert.equal(findAll(emptyTree, node => hasClass(node, 'da-seg-sm')).length, 0);
+  emptyTree = await resync();
   assert.deepEqual(calls[0], ['state', 'session_id=s-new']);
+  assert.doesNotMatch(textOf(emptyTree), /已自动展示当前工作区/);
+  assert.match(textOf(emptyTree), /当前筛选范围暂无任务/);
 
-  // 新会话自动回退到所属工作区时的提示横幅仍然渲染
-  assert.match(textOf(tree), /新会话尚未开始，已自动展示当前工作区「demo」的任务/);
+  // 切换到有活动的 s-old 继续验证任务卡、日志抽屉与模态框
+  activeSessionId = 's-old';
+  let tree = render();
+  tree = await resync();
+  assert.equal(tabs(tree).length, 3);
   assert.equal(tabs(tree).length, 3);
   assert.equal(findAll(tree, node => hasClass(node, 'da-seg-sm')).length, 0);
   // 未进入设置 Tab 时不读取 agents 配置；当前 Tab 已彻底移除关联项目（References）
@@ -677,7 +681,7 @@ test('the workspace context bar stays visible once the session owns dispatches, 
     hosts: { 'linux-main': { host_id: 'linux-main', display_name: 'Linux 主开发机', state: 'online' } },
     tasks: [
       { state: 'completed', started_at: '2026-12-11T02:26:31Z', updated_at: '2026-12-11T02:26:58Z',
-        request: { dispatch_id: 'dsp-mine', title: '自动回调链路部署验证', project_id: 'demo', host_id: 'linux-main', owner_session_id: 'session-a649a3c1-cbe5-45ee-b91c-75493b736f0e', session_mode: 'new', agent_name: 'dsh' },
+        request: { dispatch_id: 'dsp-mine', title: '自动回调链路部署验证', project_id: 'demo', host_id: 'linux-main', owner_session_id: 'session-a649a3c1-cbe5-45ee-b91c-75493b736f0e', session_mode: 'new', harness: 'dsh' },
         event: { summary: '完成', session_id: '01a262ec-6e19-7650-9b86-f353d1569a49' } },
       { state: 'completed', started_at: '2026-12-10T08:00:00Z', updated_at: '2026-12-10T08:05:00Z',
         request: { dispatch_id: 'dsp-theirs', project_id: 'demo', host_id: 'linux-main', owner_session_id: 'session-0f58688e-d550-4d32-8456-e4f47a511e56', session_mode: 'resume', session_id: '01a25d79-54de-73d0-b858-28fb4299a3c3' },
@@ -915,12 +919,12 @@ test('WorkflowCard 在计划草案/待裁决/可接手时内嵌模型与思考�
     max_fix_rounds: 2,
     circuit_broken: true,
     warning: '桌面步骤无 GLM 桌面端，已保留可用桌面候选模型',
-    level_history: [{ from: 'L1', to: 'L2', reason: '涉及多模块联动' }],
+    escalations: [{ from: 'l1-quick', to: 'l2-standard', reason: '涉及多模块联动' }],
     stages: [
       {
         id: 'execute',
         label: '动手执行与自查',
-        role: 'executor',
+        role: 'implementer',
         surface: 'cli',
         status: 'pending',
         model_id: 'gpt-5.x',
@@ -952,7 +956,7 @@ test('WorkflowCard 在计划草案/待裁决/可接手时内嵌模型与思考�
   }));
   const tree = card.render();
   const txt = textOf(tree);
-  assert.match(txt, /L1 → L2/);
+  assert.match(txt, /l1-quick → l2-standard/);
   assert.match(txt, /已熔断 \(2\/2\)/);
   assert.match(txt, /桌面步骤无 GLM 桌面端/);
   assert.match(txt, /已就近对齐思考档位/);
@@ -1298,7 +1302,7 @@ test('Formation and WorkflowDecision render v1.4 clocks, extend buttons, termina
 
 // (旧版 SettingsEditor 四层编辑台测试已移除，由轻量三 Tab、设置页热配置与预设/节点联动测试覆盖)
 
-test('OverviewHostsSection 不渲染 draining 升级提示与禁用，折叠兼容模板芯片', () => {
+test('OverviewHostsSection 仅渲染 harnesses 且无 draining 升级提示与禁用', () => {
   const tr = makeT();
   const hosts = [{
     host_id: 'worker',
@@ -1308,18 +1312,11 @@ test('OverviewHostsSection 不渲染 draining 升级提示与禁用，折叠兼�
     arch: 'amd64',
     daemon_version: 'dev',
     binary_hash: 'aaaa1111',
-    draining: true,
-    agents: ['dsh', 'codex-cli', 'glm-max'],
-    entries: {
-      dsh: { runtime: 'dsh', kind: 'harness' },
-      'codex-cli': { runtime: 'codex', kind: 'harness' },
-      'glm-max': { runtime: 'dsh', kind: 'alias' },
-    },
+    harnesses: [
+      { name: 'dsh', surface: 'cli', driver: 'acp', runtime: 'dsh', resume: true, available: true, models: [{ id: 'glm-5', label: 'GLM-5' }] },
+      { name: 'codex-cli', surface: 'cli', driver: 'codex', runtime: 'codex', resume: true, available: true, models: [{ id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra' }] },
+    ],
   }];
-  const tasks = [
-    { state: 'unknown', request: { dispatch_id: 'dsp-stuck-1', host_id: 'worker' } },
-    { state: 'completed', request: { dispatch_id: 'dsp-done-1', host_id: 'worker' } },
-  ];
   const release = { version: 'dev', platforms: { 'linux-amd64': { ready: true, binary_hash: 'bbbb2222' } } };
   const tree = createRenderer().render(h(views.OverviewHostsSection, {
     hosts,
@@ -1334,10 +1331,9 @@ test('OverviewHostsSection 不渲染 draining 升级提示与禁用，折叠兼�
   }));
   const text = textOf(tree);
   assert.doesNotMatch(text, /等待任务结束后升级/);
-  assert.doesNotMatch(text, /dsp-stuck-1/);
-  assert.match(text, /另有 1 个自定义兼容模板/);
-  const chips = findAll(tree, n => hasClass(n, 'da-chip')).map(n => textOf([n]));
-  assert.deepEqual(chips, ['dsh', 'codex-cli']);
+  assert.doesNotMatch(text, /自定义兼容模板/);
+  const harnessNames = findAll(tree, n => hasClass(n, 'da-harness-row')).map(n => textOf(findAll([n], c => c.type === 'summary' ? false : hasClass(c, 'da-chip'))).replace(/(GLM-5|GPT-6\.3 Astra)$/, ''));
+  assert.deepEqual(harnessNames, ['dsh', 'codex-cli']);
   const upgradeBtn = buttonByText(tree, zh.ui['actions.upgradeOne']);
   assert.equal(upgradeBtn.props.disabled, false);
 });
@@ -1363,7 +1359,7 @@ test('stageHint 与 WorkflowCard 不重复渲染相同的报错文案', () => {
 test('collectModelFamilies / reasoningOptionsForTarget / collectHarnessChoices 汇总探测池并归一工具名', () => {
   const routing = { gpt: { cli: 'codex-cli', desktop: 'chatgpt-desktop' }, glm: { cli: 'zcode-cli', desktop: 'zcode-desktop' }, deepseek: { cli: 'codebuddy' } };
   const state = { hosts: { worker: { host_id: 'worker', harnesses: [
-    { name: 'z-cli', driver: 'acp', surface: 'cli', available: true, models: [{ id: 'glm-5.4', label: 'GLM-5.4', reasoning_levels: ['low', 'high', 'max'], default_reasoning: 'high' }] },
+    { name: 'zcode-cli', driver: 'acp', surface: 'cli', available: true, models: [{ id: 'glm-5.4', label: 'GLM-5.4', reasoning_levels: ['low', 'high', 'max'], default_reasoning: 'high' }] },
     { name: 'codebuddy', driver: 'acp', surface: 'cli', available: true, models: [
       { id: 'deepseek-v4.1-flash', label: 'DeepSeek Flash', reasoning_levels: ['low', 'high', 'max'] },
       // 开源模型可换工具：codebuddy 上的 GLM 仍归 glm 家族
@@ -1396,7 +1392,8 @@ test('collectModelFamilies / reasoningOptionsForTarget / collectHarnessChoices �
   assert.deepEqual(choices.cli, ['codex-cli', 'agy-cli', 'zcode-cli', 'codebuddy', 'dsh']);
   assert.deepEqual(choices.desktop, ['chatgpt-desktop', 'antigravity-app', 'zcode-desktop']);
   assert.equal(canonicalHarness('agy'), 'agy-cli');
-  assert.equal(canonicalHarness(' Z-CLI '), 'zcode-cli');
+  assert.equal(canonicalHarness(' CODEX '), 'codex-cli');
+  assert.equal(canonicalHarness('zcode-cli'), 'zcode-cli');
   assert.equal(collectHarnessChoices({}).cli.length, 5);
   // 具体模型：跨工具按归一化 ID 去重并优先保留含大写字母或更短清晰的展示名，按规范化展示名稳定排序
   assert.equal(canonicalModelKey('account%3Abigmodel-individual-coding-plan/GLM-5.4'), 'glm-5.4');
@@ -1539,7 +1536,7 @@ test('WorkflowDecision 提供两步确认的关闭流程按钮，且不重复显
   tree = decision.render();
   assert.equal(actions.length, 0);
   buttonByText(tree, zh.ui['workflow.closeConfirm']).props.onClick();
-  assert.deepEqual(actions[0], ['workflow', { action: 'close', workflow_id: 'wf-stuck', project_id: 'demo', note: '人工关闭流程' }, zh.ui['notice.workflowClosed']]);
+  assert.deepEqual(actions[0], ['workflow/close', { workflow_id: 'wf-stuck', project_id: 'demo', note: '人工关闭流程' }, zh.ui['notice.workflowClosed']]);
   decision.unmount();
 
   // 填写了备注则作为关闭说明；plan_draft 草案也可直接关闭丢弃
@@ -1547,7 +1544,7 @@ test('WorkflowDecision 提供两步确认的关闭流程按钮，且不重复显
   tree = draft.render();
   buttonByText(tree, zh.ui['workflow.close']).props.onClick();
   buttonByText(draft.render(), zh.ui['workflow.closeConfirm']).props.onClick();
-  assert.deepEqual(actions[1], ['workflow', { action: 'close', workflow_id: 'wf-draft', project_id: 'demo', note: '人工关闭流程' }, zh.ui['notice.workflowClosed']]);
+  assert.deepEqual(actions[1], ['workflow/close', { workflow_id: 'wf-draft', project_id: 'demo', note: '人工关闭流程' }, zh.ui['notice.workflowClosed']]);
   draft.unmount();
   const noted = mount(h(WorkflowDecision, { wf, busy: false, runAction, t: makeT() }));
   tree = noted.render();
@@ -1579,10 +1576,10 @@ const agentsFixture = () => ({
     'gpt-prime': { label: 'GPT 满血期', default: { model_family: 'gpt', reasoning: 'xhigh' } },
     'glm-all': { label: '全 GLM', default: { model_family: 'glm', reasoning: 'high' } },
   },
-  heavy_mcps: { 'playwright-heavy': { transport: 'stdio', cmd: ['npx', '-y', '@playwright/mcp@latest'] } },
+  mcps: { playwright: { transport: 'stdio', cmd: ['npx', '-y', '@playwright/mcp@latest'] } },
   roles: {
     reviewer: { label: '独立检查者', archetype: 'review', surface: 'cli', read_only: true, isolation: 'independent_ro', inject_skills: ['clear-expression'] },
-    walkthrough_verifier: { label: '独立试用 / 读者盲测者', archetype: 'walkthrough', surface: 'desktop', read_only: true, isolation: 'standard', inject_skills: ['clear-expression'], enable_heavy_mcps: ['playwright-heavy'], block_native: [] },
+    walkthrough_verifier: { label: '独立试用 / 读者盲测者', archetype: 'walkthrough', surface: 'desktop', read_only: true, isolation: 'standard', inject_skills: ['clear-expression'], enable_mcps: ['playwright'], block_native: [] },
   },
 });
 
@@ -1715,16 +1712,15 @@ test('SettingsView 排班预设：排班方式卡片有明确选中态；内置�
   // 首行载体标签：按草稿解析出的家族 CLI 首选；只写家族属于软提醒，不转黄
   assert.equal(textOf([routeTag()]), '→ zcode-cli');
   assert.equal(routeTag().props['data-warn'], 'false');
-  // 兼容旧配置（有 model_family 缺 model）：选中「未指定具体模型（暂沿用 glm 默认）」并提示建议选定具体模型
-  assert.equal(execModel().props.value, 'glm::');
-  assert.match(textOf(execCard()), new RegExp(zh.ui['settings.specificModelLegacyHint'].replace('{family}', 'glm')));
+  // 未指定具体模型时下拉不再注入旧占位项
+  assert.equal(execModel().props.value, '');
+  assert.doesNotMatch(textOf(execCard()), /未指定具体模型/);
   // 具体模型下拉按模型族 <optgroup> 分组：探测池有模型的家族按路由顺序在前；不再展示顶配档/快速档后缀
   assert.deepEqual(findAll([execModel()], node => node.type === 'optgroup').map(node => node.props.label), ['deepseek', 'gemini', 'glm', `gpt · ${zh.ui['settings.familyNoModels']}`]);
   assert.deepEqual(optionsOf(execModel()).map(([value, text]) => [value, text]), [
     ['deepseek::deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'],
     ['deepseek::deepseek-v4-pro', 'DeepSeek-V4-Pro'],
     ['gemini::gemini-3-pro', 'Gemini 3 Pro'],
-    ['glm::', zh.ui['settings.specificModelLegacy'].replace('{family}', 'glm')],
     ['glm::glm-5.3-flash', 'GLM-5.3-Flash'],
     ['glm::glm-5.4', 'GLM-5.4'],
   ]);
@@ -1894,7 +1890,7 @@ test('SettingsView 岗位角色：默认折叠成摘要行，点开后用只读�
   assert.match(textOf([radios(reviewer())[1]]), new RegExp(zh.ui['settings.isolationHint.independent_ro']));
   // 注入 Skills：候选来自 dev 同步包；下拉收起时触发器显示已选清单，点开才出现带勾选框的选项
   const skills = zh.ui['settings.injectSkills'];
-  const mcp = zh.ui['settings.heavyMCPs'];
+  const mcp = zh.ui['settings.mcps'];
   const block = zh.ui['settings.blockNative'];
   const skillBox = () => multiSelect(reviewer(), skills);
   assert.equal(skillBox().props['aria-expanded'], false);
@@ -1930,13 +1926,13 @@ test('SettingsView 岗位角色：默认折叠成摘要行，点开后用只读�
   msOption(reviewer(), `${block} · ${zh.ui['settings.blockNativeItem.memory']}`).props.onClick();
   tree = ctl.render();
   assert.deepEqual(changes.at(-1).roles.reviewer.block_native, ['memory']);
-  // 按需 MCP：候选来自 heavy_mcps 定义
+  // 按需 MCP：候选来自 mcps 定义
   multiSelect(reviewer(), mcp).props.onClick();
   tree = ctl.render();
-  assert.deepEqual(msOptions(reviewer(), mcp).map(node => node.props['aria-label']), [`${mcp} · playwright-heavy`]);
-  msOption(reviewer(), `${mcp} · playwright-heavy`).props.onClick();
+  assert.deepEqual(msOptions(reviewer(), mcp).map(node => node.props['aria-label']), [`${mcp} · playwright`]);
+  msOption(reviewer(), `${mcp} · playwright`).props.onClick();
   tree = ctl.render();
-  assert.deepEqual(changes.at(-1).roles.reviewer.enable_heavy_mcps, ['playwright-heavy']);
+  assert.deepEqual(changes.at(-1).roles.reviewer.enable_mcps, ['playwright']);
 
   // 盲测者：先关掉只读，再切到「独立只读」时按名称约定自动重新开启只读运行
   const blind = () => roleCards()[1].children;
@@ -1953,7 +1949,7 @@ test('SettingsView 岗位角色：默认折叠成摘要行，点开后用只读�
   assert.equal(multiSelect(blind(), skills).props['aria-expanded'], true);
   radios(blind())[2].props.onClick();
   tree = ctl.render();
-  const { inject_skills, enable_heavy_mcps, ...rest } = draft.roles.walkthrough_verifier;
+  const { inject_skills, enable_mcps, ...rest } = draft.roles.walkthrough_verifier;
   assert.deepEqual(changes.at(-1).roles.walkthrough_verifier, { ...rest, isolation: 'zero_spoiler', read_only: true });
   assert.equal(multiSelect(blind(), skills).props['aria-expanded'], false);
   assert.equal(msOptions(blind(), skills).length, 0);
@@ -1961,7 +1957,13 @@ test('SettingsView 岗位角色：默认折叠成摘要行，点开后用只读�
   assert.equal(multiSelect(blind(), mcp).props.disabled, true);
   assert.equal(multiSelect(blind(), block).props.disabled, false);
   multiSelect(blind(), block).props.onClick();
-  assert.ok(textOf(findAll(blind(), node => hasClass(node, 'da-banner-warn'))).includes(zh.ui['settings.zeroSpoilerCleared']));
+  const banner = findAll(blind(), node => hasClass(node, 'da-banner-warn'))[0];
+  assert.ok(textOf([banner]).includes(zh.ui['settings.zeroSpoilerCleared']));
+  // 告警条是角色正文的直接子级（占满整行），不再挤在隔离级别的两列行里
+  const roleBody = findAll(blind(), node => hasClass(node, 'da-role-body'))[0];
+  assert.ok(roleBody.children.includes(banner));
+  assert.ok(findAll(blind(), node => hasClass(node, 'da-kv-row-stack')).length === 0);
+  assert.equal(findAll(blind(), node => hasClass(node, 'da-kv-row-stacked')).length, 2);
   // 切回常规：两组下拉重新可用且不会自动弹开，清空后的值不自动恢复
   radios(blind())[0].props.onClick();
   tree = ctl.render();
@@ -1982,16 +1984,17 @@ test('SettingsView 岗位角色：默认折叠成摘要行，点开后用只读�
   // 没有可选项时下拉禁用：触发器显示空状态短句，说明文字换成「怎么才会有可选项」
   const emptyDraft = agentsFixture();
   delete emptyDraft.roles.reviewer.inject_skills;
-  delete emptyDraft.heavy_mcps;
+  delete emptyDraft.mcps;
   const empty = controlledSettings(emptyDraft);
   const emptyTree = empty.render();
   const emptyReviewer = () => findAll(emptyTree, node => hasClass(node, 'da-role-card') && node.props['data-isolation'])[0].children;
-  const skillLabel = zh.ui['settings.injectSkills'], mcpLabel = zh.ui['settings.heavyMCPs'];
+  const skillLabel = zh.ui['settings.injectSkills'], mcpLabel = zh.ui['settings.mcps'];
   assert.equal(multiSelect(emptyReviewer(), skillLabel).props.disabled, true);
   assert.equal(msText(multiSelect(emptyReviewer(), skillLabel)), zh.ui['settings.injectSkillsNone']);
   assert.ok(textOf(emptyReviewer()).includes(zh.ui['settings.injectSkillsEmptyHint']));
   assert.equal(multiSelect(emptyReviewer(), mcpLabel).props.disabled, true);
-  assert.equal(msText(multiSelect(emptyReviewer(), mcpLabel)), zh.ui['settings.heavyMcpNone']);
+  assert.equal(msText(multiSelect(emptyReviewer(), mcpLabel)), zh.ui['settings.mcpNone']);
+  assert.ok(textOf(emptyReviewer()).includes(zh.ui['settings.mcpEmptyHint']));
   empty.unmount();
   // 选项清单里没有、但配置里已写的值：保留在下拉中并标「未找到」，可取消勾选
   const missingState = settingsState();
@@ -2021,7 +2024,7 @@ test('SettingsView 套用到工作流预览：无 bridge 时回退 state.workflo
   state.workflow_previews = {
     'l1-quick': {
       id: 'l1-quick', label: 'L1 轻量直通', max_fix_rounds: 1,
-      stages: [{ id: 'execute', label: '执行与局部核对', role: 'executor', archetype: 'execute', surface: 'cli',
+      stages: [{ id: 'execute', label: '执行与局部核对', role: 'implementer', archetype: 'execute', surface: 'cli',
         host_id: 'worker', host_name: 'Linux worker', harness: 'zcode-cli', model_id: 'glm-5.4', model_label: 'GLM-5.4', reasoning: 'high' }],
     },
     'l2-standard': {
@@ -2030,7 +2033,7 @@ test('SettingsView 套用到工作流预览：无 bridge 时回退 state.workflo
         { id: 'design', label: '出方案', role: 'designer', archetype: 'plan', surface: 'cli',
           host_id: 'worker', host_name: 'Linux worker', harness: 'agy-cli', model_id: '', model_label: '', reasoning: 'high',
           human_gate: 'direction', warning: '工具 agy-cli 在主机 worker 上不可用', warning_level: 'warn' },
-        { id: 'execute', label: '动手执行与自查', role: 'executor', archetype: 'execute', surface: 'cli',
+        { id: 'execute', label: '动手执行与自查', role: 'implementer', archetype: 'execute', surface: 'cli',
           host_id: 'worker', host_name: 'Linux worker', harness: 'zcode-cli', model_id: 'glm-5.4', model_label: 'GLM-5.4', reasoning: 'high',
           freeze_tree: true, smoke_check: true, warning: '未指定具体模型，将沿用 glm 默认型号', warning_level: 'info' },
         { id: 'walkthrough', label: '独立试用', role: 'walkthrough_verifier', archetype: 'walkthrough', surface: 'desktop',
@@ -2040,9 +2043,9 @@ test('SettingsView 套用到工作流预览：无 bridge 时回退 state.workflo
       ],
     },
   };
-  state.roles_v2 = {
+  state.roles = {
     designer: { label: '方案设计者', archetype: 'plan', surface: 'cli' },
-    executor: { label: '执行者', archetype: 'execute', surface: 'cli' },
+    implementer: { label: '执行者', archetype: 'execute', surface: 'cli' },
     walkthrough_verifier: { label: '独立试用 / 读者盲测者', archetype: 'walkthrough', surface: 'desktop' },
   };
   // 1. 未传 bridge：优雅回退显示 state.workflow_previews，且展示落地主机（Linux worker / macOS 走查机）
@@ -2077,7 +2080,7 @@ test('SettingsView 套用到工作流预览：无 bridge 时回退 state.workflo
           'l2-standard': {
             id: 'l2-standard', label: 'L2 标准协作', max_fix_rounds: 2,
             stages: [{
-              id: 'execute', label: '动手执行与自查', role: 'executor', archetype: 'execute', surface: 'cli',
+              id: 'execute', label: '动手执行与自查', role: 'implementer', archetype: 'execute', surface: 'cli',
               host_id: 'worker', host_name: 'Linux worker', harness: 'codebuddy', model_id: 'deepseek-v4-pro', model_label: 'DeepSeek-V4-Pro', reasoning: 'max',
             }],
           },
@@ -2365,10 +2368,10 @@ const previewState = () => ({
   settings: { default_primary_host: 'worker' },
   projects: { demo: { id: 'demo', primary_host: 'macos' } },
   workflow_templates: {
-    'l1-quick': { label: 'L1 轻量直通', max_fix_rounds: 1, stages: [{ id: 'execute', label: '执行与局部核对', role: 'executor' }] },
+    'l1-quick': { label: 'L1 轻量直通', max_fix_rounds: 1, stages: [{ id: 'execute', label: '执行与局部核对', role: 'implementer' }] },
     'l2-standard': { label: 'L2 标准协作', max_fix_rounds: 2, stages: [
       { id: 'analyze', label: '拆解要求', role: 'analyst' },
-      { id: 'execute', label: '动手执行与自查', role: 'executor', freeze_tree: true, smoke_check: true },
+      { id: 'execute', label: '动手执行与自查', role: 'implementer', freeze_tree: true, smoke_check: true },
       { id: 'review', label: '独立检查', role: 'reviewer' },
       { id: 'accept', label: '最终验收', human_gate: 'accept' },
     ] },
@@ -2379,10 +2382,10 @@ const previewState = () => ({
       { id: 'accept', label: '最终验收', human_gate: 'accept' },
     ] },
   },
-  roles_v2: {
+  roles: {
     analyst: { label: '需求分析者', archetype: 'plan', surface: 'cli' },
     ui_designer: { label: '界面与交互者', archetype: 'interactive', surface: 'desktop' },
-    executor: { label: '执行者', archetype: 'execute', surface: 'cli' },
+    implementer: { label: '执行者', archetype: 'execute', surface: 'cli' },
     reviewer: { label: '独立检查者', archetype: 'review', surface: 'cli' },
     walkthrough_verifier: { label: '独立试用 / 读者盲测者', archetype: 'walkthrough', surface: 'desktop' },
   },
@@ -2407,7 +2410,7 @@ const balancedPreset = () => ({
 const sampleWorkflowPreviews = (preset = 'balanced-mix') => ({
   'l1-quick': {
     id: 'l1-quick', label: 'L1 轻量直通', max_fix_rounds: 1,
-    stages: [{ id: 'execute', label: '执行与局部核对', role: 'executor', archetype: 'execute', surface: 'cli',
+    stages: [{ id: 'execute', label: '执行与局部核对', role: 'implementer', archetype: 'execute', surface: 'cli',
       host_id: 'worker', host_name: 'Linux worker',
       harness: preset === 'gpt-prime' ? 'codex-cli' : 'zcode-cli',
       model_id: preset === 'gpt-prime' ? 'gpt-6.3-astra' : 'account%3Abigmodel-individual-coding-plan/GLM-5.4',
@@ -2423,7 +2426,7 @@ const sampleWorkflowPreviews = (preset = 'balanced-mix') => ({
         model_id: preset === 'gpt-prime' ? 'gpt-6.3-astra' : 'gemini-helium',
         model_label: preset === 'gpt-prime' ? 'GPT-6.3-Astra' : 'Gemini Helium',
         reasoning: 'xhigh' },
-      { id: 'execute', label: '动手执行与自查', role: 'executor', archetype: 'execute', surface: 'cli',
+      { id: 'execute', label: '动手执行与自查', role: 'implementer', archetype: 'execute', surface: 'cli',
         host_id: 'worker', host_name: 'Linux worker',
         harness: preset === 'gpt-prime' ? 'codex-cli' : 'zcode-cli',
         model_id: preset === 'gpt-prime' ? 'gpt-6.3-astra' : 'account%3Abigmodel-individual-coding-plan/GLM-5.4',
@@ -2472,7 +2475,7 @@ test('TemplateLineupSection：消费 workflow_previews 展示主机/工具/具�
   const state = previewState();
   const previews = sampleWorkflowPreviews();
   const element = props => h(views.TemplateLineupSection, {
-    previews, templates: state.workflow_templates, presetLabel: '日常混编', roles: state.roles_v2, state, t: makeT(), ...props,
+    previews, templates: state.workflow_templates, presetLabel: '日常混编', roles: state.roles, state, t: makeT(), ...props,
   });
   const renderer = createRenderer();
   const render = (props = {}) => renderer.render(element(props));
@@ -2550,7 +2553,7 @@ test('RecentWorkflowsSection 与 OverviewTaskTreeSection：历史标题按 scope
   const liveWf = {
     workflow_id: 'wf-live-1', project_id: 'demo', title: '跨机日志重构', template: 'l2-standard', status: 'running',
     current_stage: 'execute', owner_session_id: 'session-1111aaaa', updated_at: '2026-12-26T21:50:00Z',
-    stages: [{ id: 'analyze', label: '拆解', status: 'done' }, { id: 'execute', label: '执行', status: 'in_progress' }],
+    stages: [{ id: 'analyze', label: '拆解', status: 'done' }, { id: 'execute', label: '执行', status: 'running' }],
   };
   const task = {
     state: 'running', started_at: '2026-12-26T21:45:00Z',
@@ -2601,7 +2604,7 @@ test('PanelHeader：默认模型预设下拉独占一行；当前 Tab 严格隔�
     version: 'dev', control_binary_hash: 'aaaa1111bbbb',
     hosts: base.hosts, settings: base.settings, projects: { demo: { id: 'demo', rel_path: 'demo', primary_host: 'worker' } },
     tasks: [], workflows: [], candidates: {}, assets: {}, sync: { bundles: {} },
-    workflow_templates: base.workflow_templates, roles_v2: base.roles_v2, model_routing: PREVIEW_ROUTING,
+    workflow_templates: base.workflow_templates, roles: base.roles, model_routing: PREVIEW_ROUTING,
     workflow_previews: sampleWorkflowPreviews('balanced-mix'),
     presets: { 'balanced-mix': balancedPreset(), 'gpt-prime': { label: 'GPT 满血期', default: { model_family: 'gpt', model: 'gpt-6.3-astra', reasoning: 'xhigh' } } },
     active_preset: 'balanced-mix',
@@ -2659,7 +2662,7 @@ test('PanelHeader：默认模型预设下拉独占一行；当前 Tab 严格隔�
   // 切回当前 Tab，并注入活跃工作流与任务：状态条隐藏，直接展示活跃 WorkflowCard
   roleTabs(tree).find(node => textOf([node]).startsWith(zh.ui['tabs.current'])).props.onClick();
   state.tasks = [{ state: 'running', started_at: '2026-12-26T22:00:00Z', request: { dispatch_id: 'dsp-active', title: '执行中任务', project_id: 'demo', host_id: 'worker', owner_session_id: 's-demo', workflow_id: 'wf-live' } }];
-  state.workflows = [{ workflow_id: 'wf-live', project_id: 'demo', session_id: 's-demo', owner_session_id: 's-demo', title: '活跃流程', template: 'l2-standard', status: 'running', current_stage: 'execute', updated_at: '2026-12-26T22:01:00Z', stages: [{ id: 'execute', label: '动手执行', status: 'in_progress' }] }];
+  state.workflows = [{ workflow_id: 'wf-live', project_id: 'demo', session_id: 's-demo', owner_session_id: 's-demo', title: '活跃流程', template: 'l2-standard', status: 'running', current_stage: 'execute', updated_at: '2026-12-26T22:01:00Z', stages: [{ id: 'execute', label: '动手执行', status: 'running' }] }];
   findAll(tree, node => isButton(node) && node.props['aria-label'] === zh.ui.refresh)[0].props.onClick();
   tree = await resync();
   assert.equal(findAll(tree, node => hasClass(node, 'da-wf-none-bar')).length, 0);
@@ -2680,4 +2683,313 @@ test('PanelHeader：默认模型预设下拉独占一行；当前 Tab 严格隔�
   oldSessionBtn.props.onClick();
   tree = renderer.render(h(panelView, { sessionId: 's-demo', active: true }));
   assert.match(textOf(tree), /同项目旧会话流程/);
+});
+
+test('MultiSelect：选项来源为空却仍勾着配置值时，收起态标「未找到」并继续展示 emptyHint；无选项无勾选保持空态文案', () => {
+  const ghost = agentsFixture();
+  delete ghost.mcps;
+  ghost.roles.reviewer.enable_mcps = ['ghost-mcp'];
+  const ctl = controlledSettings(ghost);
+  const tree = ctl.render();
+  const reviewer = () => findAll(tree, node => hasClass(node, 'da-role-card') && node.props['data-isolation'])[0].children;
+  const mcpLabel = zh.ui['settings.mcps'];
+  const trigger = multiSelect(reviewer(), mcpLabel);
+  assert.equal(msText(trigger), `ghost-mcp（${zh.ui['settings.valueMissing']}）`);
+  assert.equal(trigger.props.title, `ghost-mcp（${zh.ui['settings.valueMissing']}）`);
+  assert.ok(textOf(reviewer()).includes(zh.ui['settings.mcpEmptyHint']));
+  // 残留项仍可打开取消勾选，勾选后键直接删除
+  trigger.props.onClick();
+  const open = ctl.render();
+  const openReviewer = () => findAll(open, node => hasClass(node, 'da-role-card') && node.props['data-isolation'])[0].children;
+  const ghostOption = msOptions(openReviewer(), mcpLabel)[0];
+  assert.equal(ghostOption.props.title, zh.ui['settings.valueMissing']);
+  assert.ok(hasClass(findAll([ghostOption], node => hasClass(node, 'da-ms-missing'))[0], 'da-ms-missing'));
+  ghostOption.props.onClick();
+  assert.equal(ctl.changes.at(-1).roles.reviewer.enable_mcps, undefined);
+  ctl.unmount();
+  // 既无选项也无勾选：保持原有 emptyText 与 emptyHint
+  const plain = agentsFixture();
+  delete plain.mcps;
+  delete plain.roles.walkthrough_verifier.enable_mcps;
+  const plainCtl = controlledSettings(plain);
+  const plainTree = plainCtl.render();
+  const blind = () => findAll(plainTree, node => hasClass(node, 'da-role-card') && node.props['data-isolation'])[1].children;
+  assert.equal(msText(multiSelect(blind(), mcpLabel)), zh.ui['settings.mcpNone']);
+  assert.equal(multiSelect(blind(), mcpLabel).props.disabled, true);
+  assert.ok(textOf(blind()).includes(zh.ui['settings.mcpEmptyHint']));
+  plainCtl.unmount();
+});
+
+test('SettingsView 岗位角色：偏好主机下拉（首项自动 + 已知主机）与受限写入白名单（仅非只读可编辑）', () => {
+  const draft = agentsFixture();
+  draft.roles.designer = { label: '方案设计者', archetype: 'plan', surface: 'cli', read_only: false, allowed_write_paths: ['docs/**'] };
+  const ctl = controlledSettings(draft);
+  const changes = ctl.changes;
+  let tree = ctl.render();
+  const card = (source, id) => findAll(source, node => hasClass(node, 'da-role-card')).find(node => textOf(findAll([node], item => hasClass(item, 'da-role-summary'))).includes(id)).children;
+  const designer = () => card(tree, 'designer');
+  const reviewer = () => card(tree, 'reviewer');
+  const preferredLabel = zh.ui['settings.preferredHost'];
+  const preferredSelect = nodes => findAll(nodes, node => node.type === 'select' && node.props['aria-label']?.endsWith(`· ${preferredLabel}`))[0];
+  // 下拉：首项「自动」，其余为当前已知主机（按 host_id 排序）
+  const select = preferredSelect(designer());
+  assert.ok(select);
+  assert.equal(select.props.value, '');
+  assert.deepEqual(select.children.map(option => option.props.value), ['', 'control-local', 'mac-walk', 'worker']);
+  assert.equal(textOf([select.children[0]]), zh.ui['settings.preferredHostAuto']);
+  select.props.onChange({ target: { value: 'worker' } });
+  tree = ctl.render();
+  assert.equal(changes.at(-1).roles.designer.preferred_host, 'worker');
+  // 摘要行显示偏好主机的展示名
+  assert.match(textOf([findAll(tree, node => hasClass(node, 'da-role-summary'))[0]]), new RegExp(zh.ui['settings.roleSummaryHost'].replace('{host}', 'Linux 主工作机').replace(/[()]/g, '\\$&')));
+  // 改回「自动」直接删键
+  preferredSelect(designer()).props.onChange({ target: { value: '' } });
+  assert.equal('preferred_host' in changes.at(-1).roles.designer, false);
+  tree = ctl.render();
+  // 配置里的偏好主机当前未登记：仍作为选项保留并在摘要里提示
+  const stale = agentsFixture();
+  stale.roles.designer = { label: '方案设计者', archetype: 'plan', surface: 'cli', read_only: false, preferred_host: 'gone-host' };
+  const staleCtl = controlledSettings(stale);
+  const staleTree = staleCtl.render();
+  const staleSelect = preferredSelect(card(staleTree, 'designer'));
+  assert.equal(staleSelect.props.value, 'gone-host');
+  assert.deepEqual(staleSelect.children.map(option => option.props.value), ['', 'gone-host', 'control-local', 'mac-walk', 'worker']);
+  assert.match(textOf([findAll(staleTree, node => hasClass(node, 'da-role-summary'))[0]]), /gone-host/);
+  staleCtl.unmount();
+  // 写入白名单：非只读角色可编辑，逗号分隔；保留输入中的尾部逗号不吞字，失焦时规整；清空删键；只读角色不显示该项
+  const writeLabel = zh.ui['settings.allowedWritePaths'];
+  const writeInput = nodes => findAll(nodes, node => node.type === 'input' && node.props['aria-label']?.endsWith(`· ${writeLabel}`))[0];
+  assert.equal(writeInput(designer()).props.value, 'docs/**');
+  assert.match(textOf([findAll(tree, node => hasClass(node, 'da-role-summary'))[0]]), new RegExp(zh.ui['settings.roleSummaryWrite'].replace('{count}', '1').replace(/[()]/g, '\\$&')));
+  writeInput(designer()).props.onChange({ target: { value: 'docs/**, ' } });
+  tree = ctl.render();
+  assert.equal(writeInput(designer()).props.value, 'docs/**, ', '键入尾部逗号时不得被吞掉');
+  assert.deepEqual(changes.at(-1).roles.designer.allowed_write_paths, ['docs/**']);
+  writeInput(designer()).props.onChange({ target: { value: 'docs/**, openspec/**' } });
+  tree = ctl.render();
+  assert.deepEqual(changes.at(-1).roles.designer.allowed_write_paths, ['docs/**', 'openspec/**']);
+  writeInput(designer()).props.onChange({ target: { value: 'docs/**, ' } });
+  tree = ctl.render();
+  writeInput(designer()).props.onBlur();
+  tree = ctl.render();
+  assert.equal(writeInput(designer()).props.value, 'docs/**', '失焦后规整多余逗号与空格');
+  writeInput(designer()).props.onChange({ target: { value: ' docs/**, openspec/**,\ntmp/** ' } });
+  assert.deepEqual(changes.at(-1).roles.designer.allowed_write_paths, ['docs/**', 'openspec/**', 'tmp/**']);
+  tree = ctl.render();
+  writeInput(designer()).props.onChange({ target: { value: '   ' } });
+  assert.equal('allowed_write_paths' in changes.at(-1).roles.designer, false);
+  assert.equal(writeInput(reviewer()), undefined, '只读角色不展示写入白名单');
+  ctl.unmount();
+});
+
+test('SettingsView 按需挂载 MCP 卡片：列表展示名称/传输/命令，支持新增、编辑、删除并带校验', () => {
+  const draft = agentsFixture();
+  const ctl = controlledSettings(draft);
+  const changes = ctl.changes;
+  let tree = ctl.render();
+  const mcpCard = source => findAll(source, node => hasClass(node, 'da-mcp-card'))[0];
+  const rows = source => findAll([mcpCard(source)], node => hasClass(node, 'da-mcp-row'));
+  const byText = (source, label) => buttonByText([mcpCard(source)], label);
+  const inputByLabel = (source, label) => findAll([mcpCard(source)], node => node.type === 'input' && node.props['aria-label'] === label)[0];
+  const textareaByLabel = (source, label) => findAll([mcpCard(source)], node => node.type === 'textarea' && node.props['aria-label'] === label)[0];
+  const selectByLabel = (source, label) => findAll([mcpCard(source)], node => node.type === 'select' && node.props['aria-label'] === label)[0];
+  assert.ok(mcpCard(tree));
+  assert.equal(rows(tree).length, 1);
+  assert.match(textOf([rows(tree)[0]]), /playwrightstdio/);
+  assert.match(textOf([rows(tree)[0]]), /npx -y @playwright\/mcp@latest/);
+  // 新增：stdio 只渲染 cmd 与 env（不渲染 headers）；空名称被拦；stdio 缺命令被拦；补齐后写入草稿
+  byText(tree, zh.ui['settings.mcpAdd']).props.onClick();
+  tree = ctl.render();
+  assert.ok(findAll([mcpCard(tree)], node => hasClass(node, 'da-mcp-form'))[0]);
+  assert.ok(inputByLabel(tree, zh.ui['settings.mcpCommand']));
+  assert.ok(textareaByLabel(tree, zh.ui['settings.mcpEnv']));
+  assert.equal(inputByLabel(tree, zh.ui['settings.mcpURL']), undefined);
+  assert.equal(textareaByLabel(tree, zh.ui['settings.mcpHeaders']), undefined);
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  tree = ctl.render();
+  assert.ok(textOf([mcpCard(tree)]).includes(zh.ui['settings.mcpNameInvalid']));
+  inputByLabel(tree, zh.ui['settings.mcpName']).props.onChange({ target: { value: 'db-inspector' } });
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  tree = ctl.render();
+  assert.ok(textOf([mcpCard(tree)]).includes(zh.ui['settings.mcpCmdRequired']));
+  inputByLabel(tree, zh.ui['settings.mcpCommand']).props.onChange({ target: { value: '  mcp-db-inspector --readonly ' } });
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  assert.deepEqual(changes.at(-1).mcps['db-inspector'], { name: 'db-inspector', transport: 'stdio', cmd: ['mcp-db-inspector', '--readonly'] });
+  assert.deepEqual(changes.at(-1).mcps.playwright, draft.mcps.playwright, '已有定义保持不变');
+  tree = ctl.render();
+  assert.equal(rows(tree).length, 2);
+  assert.equal(findAll([mcpCard(tree)], node => hasClass(node, 'da-mcp-form')).length, 0, '写入后表单收起');
+  // 新增远程 MCP：切到 streamable-http 后只渲染 url 与 headers（不渲染 cmd / env）
+  byText(tree, zh.ui['settings.mcpAdd']).props.onClick();
+  tree = ctl.render();
+  inputByLabel(tree, zh.ui['settings.mcpName']).props.onChange({ target: { value: 'remote-search' } });
+  tree = ctl.render();
+  textareaByLabel(tree, zh.ui['settings.mcpEnv']).props.onChange({ target: { value: 'UNUSED_ENV=1' } });
+  assert.equal(selectByLabel(tree, zh.ui['settings.mcpTransport']).children.map(option => option.props.value).join(','), 'stdio,streamable-http,sse');
+  selectByLabel(tree, zh.ui['settings.mcpTransport']).props.onChange({ target: { value: 'streamable-http' } });
+  tree = ctl.render();
+  assert.equal(inputByLabel(tree, zh.ui['settings.mcpCommand']), undefined);
+  assert.equal(textareaByLabel(tree, zh.ui['settings.mcpEnv']), undefined);
+  assert.ok(inputByLabel(tree, zh.ui['settings.mcpURL']));
+  assert.ok(textareaByLabel(tree, zh.ui['settings.mcpHeaders']));
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  tree = ctl.render();
+  assert.ok(textOf([mcpCard(tree)]).includes(zh.ui['settings.mcpUrlRequired']));
+  inputByLabel(tree, zh.ui['settings.mcpURL']).props.onChange({ target: { value: 'http://127.0.0.1:8765/mcp' } });
+  tree = ctl.render();
+  textareaByLabel(tree, zh.ui['settings.mcpHeaders']).props.onChange({ target: { value: 'Authorization=Bearer tok\nX-Tenant=demo' } });
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  assert.deepEqual(changes.at(-1).mcps['remote-search'], { name: 'remote-search', transport: 'streamable-http', url: 'http://127.0.0.1:8765/mcp', headers: { Authorization: 'Bearer tok', 'X-Tenant': 'demo' } });
+  tree = ctl.render();
+  assert.equal(rows(tree).length, 3);
+  assert.match(textOf([rows(tree)[2]]), new RegExp(zh.ui['settings.mcpHasSecrets'].replace(/[()]/g, '\\$&')));
+  // 编辑：改名后旧键删除、定义迁移；重名被拦
+  const editButtons = findAll([mcpCard(tree)], node => isButton(node) && textOf([node]) === zh.ui['settings.mcpEdit']);
+  // 列表按名称排序：db-inspector / playwright / remote-search，编辑中间的 playwright
+  editButtons[1].props.onClick();
+  tree = ctl.render();
+  assert.equal(inputByLabel(tree, zh.ui['settings.mcpName']).props.value, 'playwright');
+  inputByLabel(tree, zh.ui['settings.mcpName']).props.onChange({ target: { value: 'db-inspector' } });
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  tree = ctl.render();
+  assert.ok(textOf([mcpCard(tree)]).includes(zh.ui['settings.mcpDuplicate'].replace('{name}', 'db-inspector')));
+  inputByLabel(tree, zh.ui['settings.mcpName']).props.onChange({ target: { value: 'browser' } });
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpSave']).props.onClick();
+  assert.equal(changes.at(-1).mcps.playwright, undefined);
+  assert.equal(changes.at(-1).mcps.browser.cmd[2], '@playwright/mcp@latest');
+  tree = ctl.render();
+  // 删除：移除定义；取消编辑不改动草稿
+  const deleteNamed = findAll([mcpCard(tree)], node => isButton(node) && node.props['aria-label'] === zh.ui['settings.mcpDeleteNamed'].replace('{name}', 'remote-search'))[0];
+  deleteNamed.props.onClick();
+  assert.equal(changes.at(-1).mcps['remote-search'], undefined);
+  assert.deepEqual(Object.keys(changes.at(-1).mcps).sort(), ['browser', 'db-inspector']);
+  tree = ctl.render();
+  byText(tree, zh.ui['settings.mcpAdd']).props.onClick();
+  tree = ctl.render();
+  buttonByText([mcpCard(tree)], zh.ui['common.cancel']).props.onClick();
+  assert.equal(findAll([ctl.render()], node => hasClass(node, 'da-mcp-form')).length, 0);
+  // 原始草稿对象未被就地改写
+  assert.deepEqual(draft.mcps, { playwright: { transport: 'stdio', cmd: ['npx', '-y', '@playwright/mcp@latest'] } });
+  // 角色卡片的按需 MCP 候选随新增定义实时出现
+  const reviewer = () => findAll(tree, node => hasClass(node, 'da-role-card') && node.props['data-isolation'])[0].children;
+  multiSelect(reviewer(), zh.ui['settings.mcps']).props.onClick();
+  tree = ctl.render();
+  assert.deepEqual(msOptions(reviewer(), zh.ui['settings.mcps']).map(node => node.props['aria-label']), [`${zh.ui['settings.mcps']} · browser`, `${zh.ui['settings.mcps']} · db-inspector`]);
+  ctl.unmount();
+  // 空列表：给出引导文案
+  const empty = agentsFixture();
+  delete empty.mcps;
+  const emptyCtl = controlledSettings(empty);
+  const emptyTree = emptyCtl.render();
+  assert.equal(rows(emptyTree).length, 0);
+  assert.ok(textOf([mcpCard(emptyTree)]).includes(zh.ui['settings.mcpsNone']));
+  emptyCtl.unmount();
+});
+
+test('阶段有 artifact_path 时提供「查看完整报告」：Panel 通过 workflow/artifact 拉取全文并在日志抽屉展示，缺失时提示不存在', async t => {
+  const base = previewState();
+  const liveWf = {
+    workflow_id: 'wf-live', project_id: 'demo', session_id: 's-demo', owner_session_id: 's-demo', title: '跨机日志重构', template: 'l2-standard', mode: 'automatic', status: 'running',
+    current_stage: 'review', updated_at: '2026-12-26T21:50:00Z',
+    stages: [
+      { id: 'analyze', label: '拆解要求', role: 'analyst', status: 'done', verdict: 'pass', artifact_path: 'artifacts/analyze-report.md', result: '摘要…' },
+      { id: 'review', label: '独立检查', role: 'reviewer', status: 'running' },
+    ],
+  };
+  const archivedWf = {
+    workflow_id: 'wf-old', project_id: 'demo', session_id: 's-demo', owner_session_id: 's-demo', title: '旧流程', template: 'l1-quick', status: 'completed', updated_at: '2026-12-26T20:00:00Z',
+    stages: [{ id: 'execute', label: '执行', role: 'implementer', status: 'done', verdict: 'pass', artifact_path: 'artifacts/execute-report.md', result: '摘要…' }],
+  };
+  const state = {
+    version: 'dev', control_binary_hash: 'aaaa1111bbbb',
+    hosts: base.hosts, settings: base.settings, projects: { demo: { id: 'demo', rel_path: 'demo', primary_host: 'worker' } },
+    tasks: [], workflows: [liveWf], recent_workflows: [archivedWf], candidates: {}, assets: {}, sync: { bundles: {} },
+    workflow_templates: base.workflow_templates, roles: base.roles, model_routing: PREVIEW_ROUTING,
+    presets: { 'balanced-mix': balancedPreset() }, active_preset: 'balanced-mix',
+    sessions: { 's-demo': { session_id: 's-demo', title: '当前主会话标题', project_id: 'demo', updated_at: '2026-12-26T08:00:00Z' } },
+    current_session: { session_id: 's-demo', project_id: 'demo', has_activity: true },
+  };
+  const actions = [];
+  const remote = {
+    state: async () => ({ ok: true, value: JSON.stringify(state) }),
+    action: async (name, body) => {
+      actions.push([name, body]);
+      if (name === 'workflow/artifact') {
+        const q = JSON.parse(body);
+        if (q.stage_id === 'execute') throw new Error('阶段报告不存在或已随归档清理');
+        return { ok: true, value: JSON.stringify({ workflow_id: q.workflow_id, stage_id: q.stage_id, path: 'artifacts/analyze-report.md', content: '# 完整报告\n\n结论：通过\n' }) };
+      }
+      return { ok: true, value: JSON.stringify({}) };
+    },
+    logs: async () => ({ ok: true, value: JSON.stringify({ text: '' }) }),
+  };
+  const slots = [];
+  const disposers = [];
+  const tr = makeT();
+  const ctx = {
+    inject(_deps, fn) { fn(this); },
+    locale: { register() { return () => {}; }, bind() { return tr; } },
+    remote: { $mount: async () => async () => {}, distAgent: remote },
+    effect(fn) { disposers.push(fn()); },
+    sidebarRightTabs: { register() { return () => {}; } },
+    slots: { entries: () => [], inject(_slot, fn) { disposers.push(fn()); }, register(options, component) { slots.push({ ...options, component }); return () => {}; } },
+  };
+  await applyClient(ctx);
+  const panelView = slots.find(slot => slot.name === 'conversation.view').component;
+  const renderer = createRenderer();
+  t.after(() => { renderer.unmount(); for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose(); });
+  const resync = async () => { renderer.flush(); await settle(); return renderer.render(h(panelView, { sessionId: 's-demo', active: true })); };
+  renderer.render(h(panelView, { sessionId: 's-demo', active: true }));
+  let tree = await resync();
+  const reportButtons = () => findAll(tree, node => isButton(node) && hasClass(node, 'da-report-btn'));
+  assert.equal(reportButtons().length, 2, '活跃流程与最近流程各一个阶段带报告');
+  // 没有报告的阶段不渲染按钮
+  assert.equal(reportButtons().some(node => node.props['aria-label'] === zh.ui['workflow.viewReport'].replace('{stage}', '独立检查')), false);
+  reportButtons()[0].props.onClick();
+  tree = await resync();
+  assert.deepEqual(actions.at(-1), ['workflow/artifact', '{"workflow_id":"wf-live","stage_id":"analyze"}']);
+  const drawer = () => findAll(tree, node => hasClass(node, 'da-log-box'))[0];
+  assert.ok(drawer());
+  assert.equal(textOf(findAll([drawer()], node => hasClass(node, 'da-log-title'))), `跨机日志重构 · 拆解要求`);
+  assert.equal(textOf(findAll([drawer()], node => hasClass(node, 'da-log-id'))), 'artifacts/analyze-report.md');
+  assert.equal(textOf(findAll([drawer()], node => node.type === 'pre')), '# 完整报告\n\n结论：通过\n');
+  assert.equal(findAll([drawer()], node => isButton(node) && textOf([node]) === 'output.log').length, 0, '报告模式不提供日志文件切换');
+  // 报告已随归档清理：抽屉里显示错误而不是静默
+  reportButtons()[1].props.onClick();
+  tree = await resync();
+  assert.ok(textOf([drawer()]).includes('阶段报告不存在或已随归档清理'));
+  // 关闭抽屉
+  findAll([drawer()], node => isButton(node) && node.props['aria-label'] === zh.ui['common.close'])[0].props.onClick();
+  tree = await resync();
+  assert.equal(drawer(), undefined);
+});
+
+test('reasoningOptionsForTarget 与 SlotRow 严格按模型区分推理档位且支持固定推理模型', () => {
+  const routing = { gemini: { cli: 'agy-cli' } };
+  const state = {
+    hosts: {
+      worker: {
+        host_id: 'worker',
+        harnesses: [{
+          name: 'agy-cli', driver: 'acp', surface: 'cli', available: true,
+          models: [
+            { id: 'gemini-4-neon', label: 'Gemini Neon', reasoning_levels: ['low', 'medium', 'high', 'xhigh'], default_reasoning: 'high' },
+            { id: 'gemini-4-carbon', label: 'Gemini Carbon', reasoning_levels: ['low', 'medium', 'high'], default_reasoning: 'high' },
+            { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)' },
+          ],
+        }],
+      },
+    },
+  };
+  const families = collectModelFamilies(state, routing);
+  assert.deepEqual(reasoningOptionsForTarget(families, { model_family: 'gemini', model: 'gemini-4-neon' }), ['low', 'medium', 'high', 'xhigh']);
+  assert.deepEqual(reasoningOptionsForTarget(families, { model_family: 'gemini', model: 'gemini-4-carbon' }), ['low', 'medium', 'high']);
+  assert.deepEqual(reasoningOptionsForTarget(families, { model_family: 'gemini', model: 'gemini-pro-orchestrator-neon' }), []);
+  // 家族未选具体模型时才取并集
+  assert.deepEqual(reasoningOptionsForTarget(families, { model_family: 'gemini' }), ['low', 'medium', 'high', 'xhigh']);
 });

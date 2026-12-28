@@ -1,14 +1,17 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"dist-agent/internal/defaults"
+	"dist-agent/internal/protocol"
 )
 
 func registerCrossHostProject(s *Control, id, host string) {
@@ -17,104 +20,176 @@ func registerCrossHostProject(s *Control, id, host string) {
 	s.mu.Unlock()
 }
 
-func TestWorkflowInitRequiresRegisteredCrossHostProject(t *testing.T) {
+func TestWorkflowPlanRequiresRegisteredProject(t *testing.T) {
 	s := testControl(t)
-	request := WorkflowRequest{Action: "init", WorkflowID: "wf-ghost", ProjectID: "ghost", SessionID: "session", Title: "work", Level: "L1", Reason: "small"}
-	assertRejected := func(want string) {
+	request := WorkflowPlanRequest{WorkflowID: "wf-ghost", ProjectID: "ghost", SessionID: "session", Title: "work", Prompt: "do it", Template: "l1-quick"}
+	assertRejected := func(req WorkflowPlanRequest, want string) {
 		t.Helper()
-		if _, err := s.Workflow(request); err == nil || err.Error() != want {
+		if _, err := s.PlanWorkflow(context.Background(), req); err == nil || err.Error() != want {
 			t.Fatalf("got %v want %q", err, want)
-		}
-		if _, err := os.Stat(filepath.Join(s.Home, "workflows", "wf-ghost.json")); !os.IsNotExist(err) {
-			t.Fatal("被拒绝的 init 仍落盘", err)
 		}
 		s.mu.Lock()
 		count := len(s.workflows)
 		s.mu.Unlock()
 		if count != 0 {
-			t.Fatal("被拒绝的 init 进入了内存台账", count)
+			t.Fatal("被拒绝的计划进入了内存台账", count)
+		}
+		if _, err := os.Stat(filepath.Join(s.Home, "workflows", req.WorkflowID+".json")); !os.IsNotExist(err) {
+			t.Fatal("被拒绝的计划仍落盘", err)
 		}
 	}
-	noProjects := "dist_workflow 仅允许已登记的跨机项目；当前没有已登记的跨机项目，请先在面板挂载跨机工作区"
-	assertRejected(noProjects)
-	// 仅登记主控本机项目（显式或沿用默认主机）时同样拒绝，且不计入可用项目。
-	s.projects["local"] = defaults.Project{ID: "local", RelPath: "local", PrimaryHost: "control-local"}
-	s.Config.DefaultPrimaryHost = "control-local"
-	s.projects["inherited"] = defaults.Project{ID: "inherited", RelPath: "inherited"}
-	assertRejected(noProjects)
-	request.ProjectID = "local"
-	assertRejected(noProjects)
-	// 登记跨机项目后列出可用项目（按字典序），仍未登记的项目继续被拒。
-	registerCrossHostProject(s, "zeta", "remote")
-	registerCrossHostProject(s, "alpha", "remote")
-	listed := "dist_workflow 仅允许已登记的跨机项目；可用项目：alpha、zeta"
-	request.ProjectID = "ghost"
-	assertRejected(listed)
-	request.ProjectID = "local"
-	assertRejected(listed)
-	// 已登记的跨机项目通过，并保留首个会话。
-	request.ProjectID, request.WorkflowID = "alpha", "wf-alpha"
-	f, err := s.Workflow(request)
-	if err != nil || f.ProjectID != "alpha" || f.SessionID != "session" || !reflect.DeepEqual(f.SessionIDs, []string{"session"}) {
+	// 已有成功计划之后的拒绝场景：台账数量保持不变。
+	assertStillRejected := func(req WorkflowPlanRequest, want string) {
+		t.Helper()
+		if _, err := s.PlanWorkflow(context.Background(), req); err == nil || err.Error() != want {
+			t.Fatalf("got %v want %q", err, want)
+		}
+		s.mu.Lock()
+		count := len(s.workflows)
+		s.mu.Unlock()
+		if count != 1 {
+			t.Fatal("被拒绝的计划改变了内存台账", count)
+		}
+	}
+	assertRejected(request, `项目 "ghost" 尚未登记，请先在面板挂载工作区`)
+	registerCrossHostProject(s, "demo", "remote")
+	request.ProjectID = "demo"
+	bad := request
+	bad.Template = "no-such"
+	assertRejected(bad, `未知流程模板 "no-such"`)
+	bad = request
+	bad.WorkflowID = "Bad ID"
+	assertRejected(bad, "需要合法 workflow_id")
+	bad = request
+	bad.Prompt = " "
+	assertRejected(bad, "计划合成需要 title 和 prompt")
+	// 已登记项目通过：产出 plan_draft 草案，保留首建会话，尚未派单。
+	f, err := s.PlanWorkflow(context.Background(), request)
+	if err != nil || f.ProjectID != "demo" || f.SessionID != "session" || !reflect.DeepEqual(f.SessionIDs, []string{"session"}) || f.Status != "plan_draft" {
 		t.Fatal(f, err)
 	}
-	// init 自身的必填校验先于项目校验，文案保持不变。
-	if _, err = s.Workflow(WorkflowRequest{Action: "init", WorkflowID: "wf-missing", ProjectID: "ghost", Title: "work", Level: "L1"}); err == nil || err.Error() != "init 需要 project_id、title 与 reason" {
+	for _, st := range f.Stages {
+		if st.Status != "pending" && st.Status != "skipped" || st.DispatchID != "" {
+			t.Fatalf("draft must not carry dispatch facts: %+v", st)
+		}
+	}
+	assertStillRejected(request, "workflow_id 已存在")
+	// 不带 workflow_id 时自动生成编号。
+	auto, err := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{ProjectID: "demo", Title: "work", Prompt: "do it", Template: "l1-quick"})
+	if err != nil || !defaults.ValidID(auto.WorkflowID) || auto.WorkflowID == "wf-ghost" {
+		t.Fatal(auto.WorkflowID, err)
+	}
+	// 模板引用未定义岗位时整份计划拒绝。
+	put(t, filepath.Join(s.Home, "workflows.yaml"), "workflows:\n  broken:\n    label: Broken\n    stages:\n      - {id: s1, role: nobody}\n")
+	bad = request
+	bad.WorkflowID = "wf-broken"
+	bad.Template = "broken"
+	if _, err := s.PlanWorkflow(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "未定义岗位角色") {
 		t.Fatal(err)
+	}
+	s.mu.Lock()
+	count := len(s.workflows)
+	s.mu.Unlock()
+	if count != 2 {
+		t.Fatal("被拒绝的计划改变了内存台账", count)
 	}
 }
 
 func TestWorkflowSessionIDsFollowRelaySessions(t *testing.T) {
 	s := testControl(t)
 	registerCrossHostProject(s, "demo", "remote")
-	f, err := s.Workflow(WorkflowRequest{Action: "init", WorkflowID: "wf-relay", ProjectID: "demo", SessionID: "session-a", Title: "目标", Level: "L2", Reason: "standard"})
+	put(t, filepath.Join(s.Home, "workflows.yaml"), `
+workflows:
+  relay:
+    label: 接力
+    stages:
+      - {id: implement, label: 开发, role: implementer}
+      - {id: accept, label: 验收, human_gate: accept}
+      - {id: audit, label: 审计, role: analyst}
+      - {id: deliver, label: 交付, human_gate: accept}
+`)
+	f, err := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{WorkflowID: "wf-relay", ProjectID: "demo", SessionID: "session-a", Title: "目标", Prompt: "build", Template: "relay"})
 	if err != nil || !reflect.DeepEqual(f.SessionIDs, []string{"session-a"}) {
 		t.Fatal(f, err)
 	}
-	advance := func(stage, status, session string) Workflow {
-		t.Helper()
-		f, err := s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-relay", StageID: stage, StageStatus: status, SessionID: session})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return f
+	// 主机离线：启动后首个阶段排队等待，不会产生派单。
+	if f, err = s.StartWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-relay", SessionID: "session-b"}); err != nil || f.Status != "running" || f.CurrentStage != "implement" {
+		t.Fatal(f.Status, f.CurrentStage, err)
 	}
-	// 跨会话接力追加并去重，首建会话保持首位。
-	if f = advance("intake", "done", "session-b"); !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b"}) || f.SessionID != "session-a" {
-		t.Fatal(f.SessionIDs, f.SessionID)
+	if !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b"}) || f.SessionID != "session-a" || f.DecisionOwner != "session-b" {
+		t.Fatal(f.SessionIDs, f.SessionID, f.DecisionOwner)
 	}
-	if f = advance("detail_design", "in_progress", "session-b"); !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b"}) {
-		t.Fatal("重复会话未去重", f.SessionIDs)
+	f.Stages[0].Status, f.Stages[0].Verdict = "done", "pass"
+	putFlow(t, s, f)
+	if err := s.reconcileFlow(context.Background(), "wf-relay"); err != nil {
+		t.Fatal(err)
 	}
-	if f = advance("detail_design", "done", ""); !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b"}) {
-		t.Fatal("空会话改变了列表", f.SessionIDs)
+	s.mu.Lock()
+	f = s.workflows["wf-relay"]
+	events := slices.Clone(s.taskEvents)
+	s.mu.Unlock()
+	if f.Status != "waiting_user" || f.CurrentStage != "accept" || len(events) != 1 || events[0].Decision != "waiting_user" || events[0].OwnerSessionID != "session-b" {
+		t.Fatalf("gate must wait for the relayed owner: %+v %+v", f, events)
 	}
-	// 调级可同时接力新会话并更新目标名称。
-	f, err = s.Workflow(WorkflowRequest{Action: "reclassify", WorkflowID: "wf-relay", Level: "L3", Reason: "larger", SessionID: "session-c", Title: "新目标"})
-	if err != nil || f.Title != "新目标" || f.SessionID != "session-a" || !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b", "session-c"}) {
-		t.Fatal(f, err)
+	// 失败的审批不登记会话。
+	if _, err := s.ApproveWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-relay", StageID: "accept", Decision: "reject", SessionID: "session-x"}); err == nil {
+		t.Fatal("驳回缺少原因被接受")
 	}
-	// 不带标题的调级保留原标题。
-	if f, err = s.Workflow(WorkflowRequest{Action: "reclassify", WorkflowID: "wf-relay", Level: "L1", Reason: "smaller", SessionID: "session-c"}); err != nil || f.Title != "新目标" || !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b", "session-c"}) {
-		t.Fatal(f, err)
+	s.mu.Lock()
+	f = s.workflows["wf-relay"]
+	s.mu.Unlock()
+	if !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b"}) {
+		t.Fatal("失败的审批登记了会话", f.SessionIDs)
 	}
-	// 失败的推进不登记会话。
-	if _, err = s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-relay", StageID: "intake", StageStatus: "bogus", SessionID: "session-x"}); err == nil {
-		t.Fatal("非法 stage_status 被接受")
+	// 跨会话接力追加并去重，首建会话保持首位；决策事件续接新的所有者会话。
+	if f, err = s.ApproveWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-relay", StageID: "accept", Note: "ok", SessionID: "session-c"}); err != nil || !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b", "session-c"}) || f.SessionID != "session-a" {
+		t.Fatal(f.SessionIDs, err)
+	}
+	s.mu.Lock()
+	f = s.workflows["wf-relay"]
+	events = slices.Clone(s.taskEvents)
+	s.mu.Unlock()
+	// 审计阶段在离线主机上排队等待，不产生新的决策事件。
+	if len(events) != 1 || f.DecisionOwner != "session-c" || f.Status != "running" || f.Stages[2].Status != "queued" || f.Stages[2].WaitReason == "" {
+		t.Fatal(events, f.Status, f.Stages[2])
+	}
+	s.mu.Lock()
+	f = s.workflows["wf-relay"]
+	s.mu.Unlock()
+	f.Stages[2].Status, f.Stages[2].Verdict = "done", "pass"
+	f.Stages[3].Status = "waiting_user"
+	f.Status, f.CurrentStage = "waiting_user", "deliver"
+	putFlow(t, s, f)
+	if f, err = s.ApproveWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-relay", StageID: "deliver", Note: "ship", SessionID: "session-c"}); err != nil || !reflect.DeepEqual(f.SessionIDs, []string{"session-a", "session-b", "session-c"}) || f.Status != "completed" {
+		t.Fatal(f.SessionIDs, f.Status, err)
+	}
+	s.mu.Lock()
+	events = slices.Clone(s.taskEvents)
+	s.mu.Unlock()
+	// 由同一决策所有者会话（session-c）自身 approve 结案时不再向自己回弹重复 finished 回调。
+	if len(events) != 1 || f.DecisionOwner != "session-c" {
+		t.Fatal(events)
 	}
 	raw, _ := json.Marshal(f)
 	if !strings.Contains(string(raw), `"session_ids":["session-a","session-b","session-c"]`) || !strings.Contains(string(raw), `"session_id":"session-a"`) {
 		t.Fatal(string(raw))
 	}
-	// 落盘重载后保持；旧流程文件没有 session_ids 时后续接力再补登记。
+	// 落盘内容保持（已完成流程不再作为活跃流程加载）。
+	raw2, err := os.ReadFile(filepath.Join(s.Home, "workflows", "wf-relay.json"))
+	var stored Workflow
+	if err != nil || json.Unmarshal(raw2, &stored) != nil || stored.Title != "目标" || !reflect.DeepEqual(stored.SessionIDs, []string{"session-a", "session-b", "session-c"}) || stored.Status != "completed" {
+		t.Fatal("session_ids 未持久化", err, string(raw2))
+	}
 	s2, err := New(s.Home, s.Config, "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s2.workflows["wf-relay"]; got.Title != "新目标" || !reflect.DeepEqual(got.SessionIDs, []string{"session-a", "session-b", "session-c"}) {
-		t.Fatal("session_ids 未持久化", got)
+	if _, loaded := s2.workflows["wf-relay"]; loaded {
+		t.Fatal("completed workflow must not be reloaded as open")
 	}
-	legacy, err := s.Workflow(WorkflowRequest{Action: "init", WorkflowID: "wf-legacy", ProjectID: "demo", Title: "旧流程", Level: "L1", Reason: "small"})
+	// 不带会话的计划不输出 session_ids。
+	registerCrossHostProject(s, "solo", "remote")
+	legacy, err := s.PlanWorkflow(context.Background(), WorkflowPlanRequest{WorkflowID: "wf-solo", ProjectID: "solo", Title: "旧流程", Prompt: "x", Template: "l1-quick"})
 	if err != nil || legacy.SessionIDs != nil {
 		t.Fatal(legacy, err)
 	}
@@ -122,52 +197,15 @@ func TestWorkflowSessionIDsFollowRelaySessions(t *testing.T) {
 	if strings.Contains(string(raw), "session_ids") {
 		t.Fatal("空列表不应输出 session_ids", string(raw))
 	}
-	if legacy, err = s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-legacy", StageID: "intake", StageStatus: "done", SessionID: "session-z"}); err != nil || !reflect.DeepEqual(legacy.SessionIDs, []string{"session-z"}) || legacy.SessionID != "" {
+	if legacy, err = s.StartWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-solo", SessionID: "session-z"}); err != nil || !reflect.DeepEqual(legacy.SessionIDs, []string{"session-z"}) || legacy.SessionID != "session-z" {
 		t.Fatal(legacy, err)
 	}
 }
 
-func TestWorkflowCurrentStagePrefersLatestActiveStage(t *testing.T) {
-	s := testControl(t)
-	registerCrossHostProject(s, "demo", "remote")
-	f, err := s.Workflow(WorkflowRequest{Action: "init", WorkflowID: "wf-stage", ProjectID: "demo", Title: "阶段", Level: "L3", Reason: "complex"})
-	if err != nil || f.CurrentStage != "intake" {
-		t.Fatal(f.CurrentStage, err)
-	}
-	advance := func(stage, status, want string) {
-		t.Helper()
-		f, err := s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-stage", StageID: stage, StageStatus: status})
-		if err != nil || f.CurrentStage != want {
-			t.Fatalf("%s=%s: current_stage=%q want %q (%v)", stage, status, f.CurrentStage, want, err)
-		}
-	}
-	// 推进为非活跃状态时按「进行中 → 待用户确认 → 待开始」兜底扫描。
-	advance("intake", "done", "outline")
-	advance("outline", "waiting_user", "outline")
-	advance("ui_design", "in_progress", "ui_design")
-	advance("detail_design", "done", "ui_design")
-	if f, err = s.Workflow(WorkflowRequest{Action: "reclassify", WorkflowID: "wf-stage", Level: "L2", Reason: "smaller"}); err != nil || f.CurrentStage != "ui_design" {
-		t.Fatalf("调级后进行中阶段应优先于更早的待确认阶段: %q %v", f.CurrentStage, err)
-	}
-	advance("ui_design", "done", "outline")
-	if f, err = s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-stage", StageID: "outline", StageStatus: "skipped", Note: "无需概要评估"}); err != nil || f.CurrentStage != "implement" {
-		t.Fatalf("无活跃阶段时应取第一个待开始阶段: %q %v", f.CurrentStage, err)
-	}
-	advance("detail_design", "in_progress", "detail_design")
-	// 实机缺陷：deliver 先被标为 waiting_user，随后 verify 推进为 in_progress，当前阶段必须是 verify。
-	advance("deliver", "waiting_user", "deliver")
-	advance("verify", "in_progress", "verify")
-	advance("detail_design", "done", "verify")
-	advance("implement", "done", "verify")
-	// verify 结束后回到仍待用户确认的 deliver；deliver 完成后取第一个待开始阶段。
-	advance("verify", "done", "deliver")
-	advance("deliver", "done", "freeze_smoke")
-}
-
 func TestWorkflowLoadBackfillsCreatorSession(t *testing.T) {
 	s := testControl(t)
-	// 旧版台账只有首建会话 session_id，没有 session_ids。
-	legacy := `{"workflow_id":"wf-legacy","project_id":"demo","session_id":"session-first","title":"legacy","level":"L1","level_history":[],"current_stage":"intake","status":"active","stages":[{"id":"intake","label":"明确需求","status":"in_progress"},{"id":"implement","label":"开发实现","status":"pending"},{"id":"deliver","label":"交付验收","status":"pending"}]}`
+	// 台账只有首建会话 session_id，没有 session_ids 列表。
+	legacy := `{"workflow_id":"wf-legacy","project_id":"demo","session_id":"session-first","title":"legacy","template":"l1-quick","mode":"automatic","status":"waiting_user","current_stage":"accept","decision_owner":"session-first","input":{"prompt":"x"},"stages":[{"id":"implement","label":"开发","role":"implementer","status":"done","verdict":"pass"},{"id":"accept","label":"交付验收","status":"waiting_user","wait_reason":"accept"},{"id":"audit","label":"审计","role":"analyst","status":"pending"}]}`
 	dir := filepath.Join(s.Home, "workflows")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -175,6 +213,7 @@ func TestWorkflowLoadBackfillsCreatorSession(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "wf-legacy.json"), []byte(legacy), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	registerCrossHostProject(s, "demo", "remote")
 	if err := s.loadWorkflows(); err != nil {
 		t.Fatal(err)
 	}
@@ -182,19 +221,73 @@ func TestWorkflowLoadBackfillsCreatorSession(t *testing.T) {
 	loaded := s.workflows["wf-legacy"]
 	s.mu.Unlock()
 	if !reflect.DeepEqual(loaded.SessionIDs, []string{"session-first"}) {
-		t.Fatal("加载旧流程未补首建会话", loaded.SessionIDs)
+		t.Fatal("加载未补首建会话", loaded.SessionIDs)
 	}
-	// 其他会话接力后首建会话保持首位，并随推进落盘。
-	got, err := s.Workflow(WorkflowRequest{Action: "advance", WorkflowID: "wf-legacy", SessionID: "session-second", StageID: "intake", StageStatus: "done"})
+	// 其他会话接力后首建会话保持首位，并随审批落盘。
+	got, err := s.ApproveWorkflow(context.Background(), WorkflowRequest{WorkflowID: "wf-legacy", SessionID: "session-second", StageID: "accept", Note: "ok"})
 	if err != nil || !reflect.DeepEqual(got.SessionIDs, []string{"session-first", "session-second"}) {
 		t.Fatal(got.SessionIDs, err)
 	}
-	if got.CurrentStage != "implement" {
-		t.Fatal("首个 pending 阶段应成为当前阶段", got.CurrentStage)
+	if got.CurrentStage != "audit" || got.Status != "running" {
+		t.Fatal("首个待执行阶段应成为当前阶段", got.CurrentStage, got.Status)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "wf-legacy.json"))
 	var stored Workflow
-	if err != nil || json.Unmarshal(b, &stored) != nil || !reflect.DeepEqual(stored.SessionIDs, []string{"session-first", "session-second"}) {
+	if err != nil || json.Unmarshal(b, &stored) != nil || !reflect.DeepEqual(stored.SessionIDs, []string{"session-first", "session-second"}) || stored.DecisionOwner != "session-second" {
 		t.Fatal("接力会话未落盘", err, string(b))
+	}
+}
+
+func TestTriageAskUserSuppressesSelfEchoAndFixedReasoningModel(t *testing.T) {
+	s := testControl(t)
+	s.mu.Lock()
+	s.hosts["worker"] = HostView{
+		State: protocol.HostOnline,
+		HostHello: protocol.HostHello{
+			HostID: "worker",
+			Harnesses: []protocol.HarnessCapability{{
+				Name: "agy-cli", Driver: "acp", Surface: "cli", Runtime: "agy", Available: true,
+				Models: []protocol.ModelCapability{{ID: "gemini-pro-orchestrator-neon", Label: "Orchestrator (Neon)"}},
+			}},
+		},
+	}
+	f := Workflow{
+		WorkflowID: "wf-echo", ProjectID: "demo", SessionID: "owner-1", DecisionOwner: "owner-1",
+		Status: "waiting_triage", CurrentStage: "analyze",
+		Stages: []WorkflowStage{{ID: "analyze", Label: "分析", Role: "analyst", Status: "waiting_triage"}},
+	}
+	s.workflows[f.WorkflowID] = f
+	s.mu.Unlock()
+
+	// 主控自己调用 ask_user 不回弹重复 waiting_user 事件。
+	if _, err := s.TriageWorkflow(context.Background(), TriageRequest{WorkflowID: "wf-echo", SessionID: "owner-1", Action: "ask_user", Note: "need decision"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	if len(s.taskEvents) != 0 {
+		t.Fatalf("self ask_user must not emit echo callback, got %+v", s.taskEvents)
+	}
+	f.Status = "waiting_triage"
+	f.Stages[0].Status = "waiting_triage"
+	s.workflows[f.WorkflowID] = f
+	s.mu.Unlock()
+
+	// 外部调用（无 SessionID）仍正常通知。
+	if _, err := s.TriageWorkflow(context.Background(), TriageRequest{WorkflowID: "wf-echo", Action: "ask_user", Note: "external"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	if len(s.taskEvents) != 1 || s.taskEvents[0].Decision != "waiting_user" {
+		t.Fatalf("external ask_user must emit waiting_user event, got %+v", s.taskEvents)
+	}
+	// planner 对已探测且无 ReasoningLevels 的模型清零 Reasoning 并写柔和说明。
+	st := WorkflowStage{ID: "analyze", Role: "analyst", Archetype: "plan", Surface: "cli", HostID: "worker"}
+	ov := &VerbalOverrides{All: &defaults.SlotTarget{ModelFamily: "gemini", Model: "gemini-pro-orchestrator-neon", Reasoning: "high"}}
+	if err := s.resolveStageBindingLocked(defaults.DefaultAgentsConfig(), "balanced-mix", ov, &st, defaults.DefaultAgentsConfig().Roles["analyst"], "worker", true, false); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+	if st.Reasoning != "" || !strings.Contains(st.ReasoningNote, "固定推理") {
+		t.Fatalf("expected fixed reasoning cleared with note, got reasoning=%q note=%q", st.Reasoning, st.ReasoningNote)
 	}
 }

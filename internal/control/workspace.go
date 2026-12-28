@@ -181,8 +181,8 @@ func (s *Control) reloadProjects() error {
 	for id, managed := range s.diskProjects {
 		if managed && !ids[id] {
 			delete(s.projectViews, id)
-			// R16：移除磁盘覆盖后，若该项仍处于发现态或会话态，则回退保留其来源而不误删。
-			if s.discoveredProjects[id] || s.sessionProjects[id] {
+			// R16：移除磁盘覆盖后，若该项仍处于发现态，则回退保留其来源而不误删。
+			if s.discoveredProjects[id] {
 				if p, ok := s.projects[id]; ok {
 					p.References = nil
 					p.Workflow = ""

@@ -94,6 +94,7 @@ func TestUnregisteredOpsDirectoryDispatchAndBrowseCode(t *testing.T) {
 		ProjectRelPath: "ops/deploy",
 		TargetHost:     "worker",
 		SourceProject:  "demo",
+		Selection:      protocol.Selection{Harness: "fixture"},
 		Payload:        protocol.DispatchPayload{Prompt: "检查部署脚本"},
 	})
 	if err != nil {

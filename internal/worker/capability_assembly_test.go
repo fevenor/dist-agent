@@ -140,7 +140,6 @@ func TestDesktopDispatchIncludesTarget(t *testing.T) {
 		TaskID:      "tsk-walk",
 		ProjectID:   "demo",
 		Mode:        "desktop",
-		AgentName:   "zcode-desktop",
 		SessionMode: "new",
 		Selection: protocol.Selection{
 			Model:     "fallback-model",
@@ -198,9 +197,9 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 	_ = AtomicWrite(filepath.Join(home, "synced/dev/AGENTS.md"), []byte("dev base rules"), 0600)
 	_ = AtomicWrite(filepath.Join(home, "synced/walkthrough/AGENTS.md"), []byte("walkthrough minimal"), 0600)
 	_ = AtomicWrite(filepath.Join(home, "synced/dev/skills/clear-expression/SKILL.md"), []byte("# Clear Expression\nWrite clearly."), 0600)
-	_ = AtomicWrite(filepath.Join(home, "synced/dev/global-mcp.yaml"), []byte("mcpServers:\n  playwright-heavy:\n    transport: stdio\n    cmd: [\"npx\", \"-y\", \"@playwright/mcp@latest\"]\n  remote-http:\n    transport: http\n    url: http://heavy.invalid/mcp\n"), 0600)
+	_ = AtomicWrite(filepath.Join(home, "synced/dev/global-mcp.yaml"), []byte("mcpServers:\n  playwright-web:\n    transport: stdio\n    cmd: [\"npx\", \"-y\", \"@playwright/mcp@latest\"]\n  remote-http:\n    transport: http\n    url: http://remote.invalid/mcp\n"), 0600)
 
-	// 1) 普通模式默认放行：AGY ACP 加 --include-default-customizations=true；未声明 EnableHeavyMCPs 不挂重型 MCP。
+	// 1) 普通模式默认放行：AGY ACP 加 --include-default-customizations=true；未声明 EnableMCPs 不挂载 MCP。
 	agyStd, err := prepareRuntime(home, "dev", "agy-cli", "new", project, map[string]string{
 		"dispatch_id": "agy-std", "executable": "agy", "runtime": "agy", "transport": "acp",
 	}, &protocol.Execution{
@@ -214,7 +213,7 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 		t.Fatalf("unexpected AGY standard runtime: %+v", agyStd)
 	}
 
-	// 2) AGY zero_spoiler 自动加 --include-default-customizations=false，不注入 dev skill 与重型 MCP。
+	// 2) AGY zero_spoiler 自动加 --include-default-customizations=false，不注入 dev skill 与按需 MCP。
 	agyZero, err := prepareRuntime(home, "dev", "agy-cli", "new", project, map[string]string{
 		"dispatch_id": "agy-zero", "executable": "agy", "runtime": "agy", "transport": "acp",
 	}, &protocol.Execution{
@@ -235,16 +234,16 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 		t.Fatalf("AGY zero_spoiler leaked dev skill or mcp: %+v", agyZero)
 	}
 
-	// 3) 通用 ACP（zcode-cli）注入全局 Skill 前置指导、缺失 Skill 降级不报错、并按需挂载重型 MCP。
+	// 3) 通用 ACP（zcode-cli）注入全局 Skill 前置指导、缺失 Skill 降级不报错、并按需挂载 MCP。
 	zcodeRT, err := prepareRuntime(home, "dev", "zcode-cli", "new", project, map[string]string{
-		"dispatch_id": "zcode-heavy", "executable": "z-cli", "runtime": "acp", "transport": "acp",
+		"dispatch_id": "zcode-ondemand-mcps", "executable": "z-cli", "runtime": "acp", "transport": "acp",
 	}, &protocol.Execution{
 		Harness: "zcode-cli",
 		Loadout: &protocol.Loadout{
-			Persona:         "executor",
-			Instructions:    "保持测试覆盖",
-			InjectSkills:    []string{"clear-expression", "non-existent-skill"},
-			EnableHeavyMCPs: []string{"playwright-heavy", "remote-http"},
+			Persona:      "executor",
+			Instructions: "保持测试覆盖",
+			InjectSkills: []string{"clear-expression", "non-existent-skill"},
+			EnableMCPs:   []string{"playwright-web", "remote-http"},
 		},
 	})
 	if err != nil {
@@ -256,12 +255,12 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 		}
 	}
 	if len(zcodeRT.MCPServers) != 2 {
-		t.Fatalf("expected 2 heavy MCPs, got %+v", zcodeRT.MCPServers)
+		t.Fatalf("expected 2 on-demand MCPs, got %+v", zcodeRT.MCPServers)
 	}
 
 	// 4) 验证 buildACPMCPServers 根据服务端 caps 过滤 http MCP、保留 stdio MCP。
 	filtered, warnings := buildACPMCPServers(zcodeRT.MCPServers, map[string]bool{"mcp_http": false})
-	if len(filtered) != 1 || filtered[0]["name"] != "playwright-heavy" || len(warnings) != 1 {
+	if len(filtered) != 1 || filtered[0]["name"] != "playwright-web" || len(warnings) != 1 {
 		t.Fatalf("unexpected caps filtering: servers=%+v warnings=%v", filtered, warnings)
 	}
 	allAllowed, warnings2 := buildACPMCPServers(zcodeRT.MCPServers, map[string]bool{"mcp_http": true})
@@ -269,7 +268,7 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 		t.Fatalf("expected both stdio and http MCPs when mcp_http=true: %+v warnings=%v", allAllowed, warnings2)
 	}
 
-	// 5) 验证 Codex 在 standard 下不挂未声明的 heavy MCP，在 block_native 时精确屏蔽对应能力。
+	// 5) 验证 Codex 在 standard 下不挂未声明的 MCP，在 block_native 时精确屏蔽对应能力。
 	codexStd, err := prepareRuntime(home, "dev", "codex-cli", "new", project, map[string]string{
 		"dispatch_id": "codex-std", "user_home": native,
 	}, &protocol.Execution{
@@ -282,7 +281,7 @@ func TestPrepareRuntimeThreeLayerAssembly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(cfgBytes), "playwright-heavy") || !strings.Contains(string(cfgBytes), "memories = false") {
+	if strings.Contains(string(cfgBytes), "playwright-web") || !strings.Contains(string(cfgBytes), "memories = false") {
 		t.Fatalf("unexpected codex config.toml:\n%s", cfgBytes)
 	}
 }
@@ -363,9 +362,9 @@ func TestProbeAllHarnessesCanonicalNames(t *testing.T) {
 		AuthToken:    "tok",
 		Overrides: defaults.Overrides{
 			AgentTemplates: map[string]defaults.AgentTemplate{
-				"z-cli":           {Driver: "acp", Surface: "cli", Runtime: "acp", Transport: "acp", Cmd: []string{zcliExe}},
-				"antigravity-cli": {Driver: "acp", Surface: "cli", Runtime: "agy", Transport: "acp", Cmd: []string{agyExe}},
-				"codex":           {Driver: "codex", Surface: "cli", Runtime: "codex", Cmd: []string{codexExe}},
+				"zcode-cli": {Driver: "acp", Surface: "cli", Runtime: "acp", Transport: "acp", Cmd: []string{zcliExe}},
+				"agy-cli":   {Driver: "acp", Surface: "cli", Runtime: "agy", Transport: "acp", Cmd: []string{agyExe}},
+				"codex":     {Driver: "codex", Surface: "cli", Runtime: "codex", Cmd: []string{codexExe}},
 			},
 			DesktopApps: map[string]defaults.DesktopAppSpec{
 				"zcode-desktop": {
@@ -396,7 +395,7 @@ func TestProbeAllHarnessesCanonicalNames(t *testing.T) {
 			t.Fatalf("missing canonical harness %q in %v", canonical, names)
 		}
 	}
-	for _, alias := range []string{"z-cli", "antigravity-cli", "codex"} {
+	for _, alias := range []string{"codex"} {
 		if _, dup := byName[alias]; dup {
 			t.Fatalf("alias %q was not deduplicated into canonical name: %v", alias, names)
 		}
@@ -476,7 +475,7 @@ func TestProbeAllHarnessesCanonicalNames(t *testing.T) {
 	}
 }
 
-func TestIndependentRONotZeroSpoilerAndHeavyMCPSpecs(t *testing.T) {
+func TestIndependentRONotZeroSpoilerAndMCPSpecs(t *testing.T) {
 	home := t.TempDir()
 	proj := t.TempDir()
 	skillDir := filepath.Join(home, "synced", "dev", "skills", "clear-expression")
@@ -492,10 +491,10 @@ func TestIndependentRONotZeroSpoilerAndHeavyMCPSpecs(t *testing.T) {
 		Transport: "acp",
 		Isolation: "independent_ro",
 		Loadout: &protocol.Loadout{
-			Isolation:       "independent_ro",
-			InjectSkills:    []string{"clear-expression"},
-			EnableHeavyMCPs: []string{"playwright"},
-			HeavyMCPSpecs: map[string]protocol.HeavyMCPSpec{
+			Isolation:    "independent_ro",
+			InjectSkills: []string{"clear-expression"},
+			EnableMCPs:   []string{"playwright"},
+			MCPSpecs: map[string]protocol.MCPSpec{
 				"playwright": {
 					Name:      "playwright",
 					Transport: "stdio",
@@ -517,7 +516,7 @@ func TestIndependentRONotZeroSpoilerAndHeavyMCPSpecs(t *testing.T) {
 		t.Fatalf("independent_ro should retain injected skills, got promptPrefix=%q", rt.PromptPrefix)
 	}
 	if len(rt.MCPServers) != 1 || rt.MCPServers[0].Name != "playwright" || len(rt.MCPServers[0].Cmd) != 3 {
-		t.Fatalf("expected heavy MCP spec passed through, got %+v", rt.MCPServers)
+		t.Fatalf("expected on-demand MCP spec passed through, got %+v", rt.MCPServers)
 	}
 	if isZeroSpoilerDispatch(protocol.TaskDispatch{SessionMode: "new_clean", Execution: plan}, "dev") {
 		t.Fatal("independent_ro must not be misclassified as zero_spoiler")
@@ -563,11 +562,6 @@ func TestDisabledHarnessesFiltered(t *testing.T) {
 	for _, item := range h.Harnesses {
 		if item.Name == "dsh" {
 			t.Fatalf("expected dsh excluded from harnesses when disabled, got %+v", h.Harnesses)
-		}
-	}
-	for _, name := range h.Agents {
-		if name == "dsh" {
-			t.Fatalf("expected dsh excluded from agents when disabled, got %v", h.Agents)
 		}
 	}
 }

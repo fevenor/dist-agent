@@ -514,14 +514,18 @@ type acpToolCallMeta struct {
 }
 
 type acpSessionState struct {
-	mu           sync.Mutex
-	sessionID    string
-	readOnly     bool
-	projectDir   string
+	mu            sync.Mutex
+	sessionID     string
+	readOnly      bool
+	bwrapReadOnly bool
+	projectDir    string
 	options      []protocol.ACPConfigOption
 	replaying    bool
 	turnText     strings.Builder
+	streamedText bool
+	logOut       io.Writer
 	tools        map[string]string
+	loggedTools  map[string]bool
 	toolCalls    map[string]acpToolCallMeta
 	rejectCount  int
 	lastActivity string
@@ -534,100 +538,62 @@ type acpSessionState struct {
 
 const acpMaxRejectBeforeAbort = 3
 
-var acpShellMetaChars = []string{"|", ">", "<", ";", "&&", "||", "`", "$(", "\n", "\r"}
-
 var acpSafeReadOnlyTools = map[string]bool{
 	"read": true, "glob": true, "grep": true, "ls": true, "list": true,
 	"search": true, "view": true, "read_file": true, "list_dir": true,
 	"find_file": true, "list_directory": true, "search_for_pattern": true,
 	"get_file_info": true, "read_multiple_files": true,
+	"view_file": true, "view_file_outline": true, "view_code_item": true,
+	"find_by_name": true, "grep_search": true, "list_files": true,
+	"search_files": true, "find_files": true, "read_many_files": true,
+	"todoread": true, "todo_read": true, "web_fetch": true, "webfetch": true,
+	"web_search": true, "websearch": true,
+	"get_symbols_overview": true, "find_symbol": true, "find_referencing_symbols": true,
+	"get_current_config": true, "check_onboarding_performed": true, "initial_instructions": true,
+	"start_search": true, "get_more_search_results": true, "stop_search": true,
+	"reference": true, "dist_list": true, "dist_read": true, "dist_search": true,
+	"dist_git_status": true, "dist_diff": true,
 }
 
-func isSafeReadOnlyTool(kind, toolName string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "read", "search", "fetch":
-		return true
-	}
-	name := strings.ToLower(strings.TrimSpace(toolName))
-	return name != "" && acpSafeReadOnlyTools[name]
-}
-
-func extractShellCommand(rawInput map[string]any) string {
-	if len(rawInput) == 0 {
+func extractACPToolName(meta map[string]any) string {
+	if len(meta) == 0 {
 		return ""
 	}
-	for _, key := range []string{"command", "cmd"} {
-		if v, ok := rawInput[key].(string); ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+	for _, key := range []string{"codebuddy.ai/toolName", "toolName", "tool_name", "name"} {
+		if tn, ok := meta[key].(string); ok && strings.TrimSpace(tn) != "" {
+			return strings.TrimSpace(tn)
 		}
 	}
 	return ""
 }
 
-func isSafeReadOnlyShellCommand(rawInput map[string]any) bool {
-	cmd := extractShellCommand(rawInput)
-	if cmd == "" {
+func isSafeReadOnlyTool(kind, toolName string, rawInput map[string]any) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read", "search", "fetch", "think":
+		return true
+	}
+	name := strings.ToLower(strings.TrimSpace(toolName))
+	if name == "" {
 		return false
 	}
-	for _, ch := range acpShellMetaChars {
-		if strings.Contains(cmd, ch) {
-			return false
+	if strings.HasPrefix(name, "mcp__dist-reference__") {
+		return true
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		if idx := strings.LastIndex(name, "__"); idx >= 0 && idx+2 < len(name) {
+			name = name[idx+2:]
 		}
 	}
-	fields := strings.Fields(cmd)
-	if len(fields) == 0 {
-		return false
-	}
-	base := strings.ToLower(filepath.Base(fields[0]))
-	switch base {
-	case "ls", "pwd", "cat", "head", "tail", "wc", "stat", "file", "rg", "grep", "tree":
+	if acpSafeReadOnlyTools[name] {
 		return true
-	case "find":
-		for _, arg := range fields[1:] {
-			low := strings.ToLower(arg)
-			if low == "-exec" || low == "-execdir" || low == "-ok" || low == "-okdir" || low == "-delete" || low == "-fprintf" || low == "-fprint" {
-				return false
+	}
+	if name == "dist_openspec" {
+		if action, ok := rawInput["action"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(action)) {
+			case "validate", "list", "show", "status":
+				return true
 			}
 		}
-		return true
-	case "git":
-		if len(fields) < 2 {
-			return false
-		}
-		sub := strings.ToLower(fields[1])
-		switch sub {
-		case "status", "diff", "log", "show", "rev-parse", "ls-files":
-			return true
-		case "branch":
-			for _, arg := range fields[2:] {
-				if arg == "-d" || arg == "-D" || arg == "-m" || arg == "-M" || arg == "-f" || arg == "--delete" || arg == "--force" || arg == "--move" || arg == "--copy" {
-					return false
-				}
-			}
-			return true
-		}
-		return false
-	default:
-		return false
-	}
-}
-
-func isDangerousWriteCommand(rawInput map[string]any) bool {
-	cmd := strings.ToLower(extractShellCommand(rawInput))
-	if cmd == "" {
-		return false
-	}
-	for _, pat := range []string{
-		"sudo ", "rm -rf /", "rm -fr /", "git push", "git commit",
-		"shutdown", "reboot", "mkfs", "dd if=", "chmod -r 777 /",
-	} {
-		if strings.Contains(cmd, pat) {
-			return true
-		}
-	}
-	fields := strings.Fields(cmd)
-	if len(fields) > 0 && filepath.Base(fields[0]) == "sudo" {
-		return true
 	}
 	return false
 }
@@ -735,10 +701,8 @@ func (s *acpSessionState) permission(params json.RawMessage) map[string]any {
 	kind := first(strings.TrimSpace(req.ToolCall.Kind), cached.Kind)
 	title := first(strings.TrimSpace(req.ToolCall.Title), first(strings.TrimSpace(req.Title), cached.Title))
 	toolName := cached.ToolName
-	if req.ToolCall.Meta != nil {
-		if tn, ok := req.ToolCall.Meta["codebuddy.ai/toolName"].(string); ok && strings.TrimSpace(tn) != "" {
-			toolName = strings.TrimSpace(tn)
-		}
+	if tn := extractACPToolName(req.ToolCall.Meta); tn != "" {
+		toolName = tn
 	}
 	rawInput := req.ToolCall.RawInput
 	if len(rawInput) == 0 {
@@ -749,13 +713,19 @@ func (s *acpSessionState) permission(params json.RawMessage) map[string]any {
 	allow := false
 	if decodeErr == nil && req.SessionID == s.sessionID {
 		if s.readOnly {
-			if isSafeReadOnlyTool(kind, toolName) || isSafeReadOnlyShellCommand(rawInput) {
+			if s.bwrapReadOnly {
+				lowKind := strings.ToLower(strings.TrimSpace(kind))
+				if lowKind != "edit" && lowKind != "write" && lowKind != "delete" && lowKind != "move" &&
+					!isWriteToolName(toolName, rawInput) && !isDangerousWriteCommand(rawInput) {
+					allow = true
+				}
+			} else if isSafeReadOnlyTool(kind, toolName, rawInput) || isSafeReadOnlyShellCommandInDir(rawInput, s.projectDir) {
 				allow = true
 			}
 		} else {
 			if !isDangerousWriteCommand(rawInput) {
 				switch strings.ToLower(strings.TrimSpace(kind)) {
-				case "read", "search", "fetch", "edit", "write", "think", "execute", "":
+				case "read", "search", "fetch", "edit", "write", "think", "execute", "other", "delete", "move", "":
 					allow = true
 				}
 			}
@@ -766,6 +736,9 @@ func (s *acpSessionState) permission(params json.RawMessage) map[string]any {
 		// 会绕过逐次白名单与高危命令核对（实测 CodeBuddy 提供放行选项时必带 allow_once）。
 		if optID := pickACPOptionID(req.Options, "allow_once"); optID != "" {
 			s.lastActivity = "permission_allowed:" + desc
+			if s.logOut != nil {
+				_, _ = io.WriteString(s.logOut, "[acp-perm] allowed: "+desc+"\n")
+			}
 			return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": optID}}
 		}
 	}
@@ -774,11 +747,17 @@ func (s *acpSessionState) permission(params json.RawMessage) map[string]any {
 	if optID := pickACPOptionID(req.Options, "reject_once"); optID != "" && s.rejectCount < acpMaxRejectBeforeAbort {
 		s.rejectCount++
 		s.lastActivity = "permission_rejected:" + desc
+		if s.logOut != nil {
+			_, _ = io.WriteString(s.logOut, "[acp-perm] rejected: "+desc+"\n")
+		}
 		return map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": optID}}
 	}
 
 	s.permDenied = desc
 	s.lastActivity = "permission_request:" + desc
+	if s.logOut != nil {
+		_, _ = io.WriteString(s.logOut, "[acp-perm] denied: "+desc+"\n")
+	}
 	select {
 	case s.permissionCh <- struct{}{}:
 	default:
@@ -872,8 +851,13 @@ func (s *acpSessionState) handleUpdate(params json.RawMessage) {
 			return
 		}
 		if payload.Update.Content.Type == "text" || payload.Update.Content.Type == "" {
-			s.turnText.WriteString(payload.Update.Content.Text)
-			if strings.TrimSpace(payload.Update.Content.Text) != "" {
+			chunk := payload.Update.Content.Text
+			s.turnText.WriteString(chunk)
+			if chunk != "" && s.logOut != nil {
+				_, _ = io.WriteString(s.logOut, chunk)
+				s.streamedText = true
+			}
+			if strings.TrimSpace(chunk) != "" {
 				s.lastActivity = "agent_message"
 				s.lastProgress = time.Now().UTC()
 				s.dirty = true
@@ -913,12 +897,20 @@ func (s *acpSessionState) handleUpdate(params json.RawMessage) {
 			if len(payload.Update.RawInput) > 0 {
 				meta.RawInput = payload.Update.RawInput
 			}
-			if payload.Update.Meta != nil {
-				if tn, ok := payload.Update.Meta["codebuddy.ai/toolName"].(string); ok && strings.TrimSpace(tn) != "" {
-					meta.ToolName = strings.TrimSpace(tn)
-				}
+			if tn := extractACPToolName(payload.Update.Meta); tn != "" {
+				meta.ToolName = tn
 			}
 			s.toolCalls[id] = meta
+			if payload.Update.SessionUpdate == "tool_call" && s.logOut != nil {
+				if s.loggedTools == nil {
+					s.loggedTools = map[string]bool{}
+				}
+				if !s.loggedTools[id] {
+					s.loggedTools[id] = true
+					label := describePermissionRequest(meta.Kind, meta.ToolName, meta.Title, meta.RawInput, "")
+					_, _ = io.WriteString(s.logOut, "[acp-tool] "+first(meta.Kind, "other")+" "+label+"\n")
+				}
+			}
 		}
 		s.lastActivity = "tool:" + first(s.tools[id], "other")
 		s.lastProgress = time.Now().UTC()
@@ -1058,6 +1050,12 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 	}
 
 	env := append(append(os.Environ(), r.RuntimeEnv...), "DIST_DISPATCH_ID="+id, "DIST_RESULT_FILE="+filepath.Join(s.LogDir(id), "result.json"), "DIST_AGENT_HOME="+home)
+	useBwrap := r.Request.VCSAndScope.ReadOnly && r.ReadOnlySandbox == "bwrap" && r.BwrapPath != ""
+	if useBwrap {
+		var extraEnv []string
+		args, extraEnv = buildBwrapReadOnlyCmd(r.BwrapPath, args, r.ProjectDir, home, id)
+		env = appendEnvIfAbsent(env, extraEnv)
+	}
 	cl, err := startACPClient(args, r.ProjectDir, env, logFile)
 	if err != nil {
 		return finish("failed", err.Error(), "tool_error", nil)
@@ -1093,10 +1091,12 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 	}
 
 	state := &acpSessionState{
-		permissionCh: make(chan struct{}, 1),
-		permCancel:   true,
-		readOnly:     r.Request.VCSAndScope.ReadOnly,
-		projectDir:   r.ProjectDir,
+		permissionCh:  make(chan struct{}, 1),
+		permCancel:    true,
+		readOnly:      r.Request.VCSAndScope.ReadOnly,
+		bwrapReadOnly: useBwrap,
+		projectDir:    r.ProjectDir,
+		logOut:        logFile,
 	}
 	cl.mu.Lock()
 	cl.onNotify = func(method string, params json.RawMessage) {
@@ -1137,9 +1137,7 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 		AgentName:       initRes.AgentInfo.Name,
 		AgentVersion:    initRes.AgentInfo.Version,
 		Capabilities:    caps,
-	}
-	if r.Request.Execution != nil {
-		meta.IsolationSource = r.Request.Execution.IsolationSource
+		Sandbox:         r.ReadOnlySandbox,
 	}
 	r.Event.ACPMeta = meta
 	if initRes.ProtocolVersion != 1 {
@@ -1212,8 +1210,8 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 	cfgCtx, cancelCfg := context.WithDeadline(context.Background(), r.DeadlineAt)
 	wantModel := ""
 	wantReasoning := ""
-	runtimeKind := agentRuntimeKind(r.Request.AgentName, r.Template)
-	wantMode := defaults.ACPMode(r.Request.AgentName, runtimeKind, r.Request.VCSAndScope.ReadOnly)
+	runtimeKind := agentRuntimeKind(r.Request.ResolvedHarness(), r.Template)
+	wantMode := defaults.ACPMode(r.Request.ResolvedHarness(), runtimeKind, r.Request.VCSAndScope.ReadOnly)
 	wantProvider := ""
 	if r.Request.Execution != nil {
 		wantModel = r.Request.Execution.ModelID
@@ -1245,16 +1243,18 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 				opt, ok = findOptionByCategory(state.getOptions(), "reasoning")
 			}
 			if !ok {
-				return errors.New("ACP 会话未返回 category=thought_level 配置选项")
-			}
-			if !optionSupportsValue(opt, wantReasoning) {
+				// 某些模型（如 gemini-pro-orchestrator-neon）内置固定推理策略，切入后不再暴露 thought_level 选项；跳过档位下发继续执行。
+				meta.ReasoningID = ""
+				meta.Reasoning = ""
+			} else if !optionSupportsValue(opt, wantReasoning) {
 				return fmt.Errorf("ACP 不支持推理档位 %q，实际支持值：%s", wantReasoning, strings.Join(optionValueList(opt), ", "))
+			} else {
+				if err := state.waitForOption(cfgCtx, cl, opt.ID, wantReasoning); err != nil {
+					return err
+				}
+				meta.ReasoningID = opt.ID
+				meta.Reasoning = wantReasoning
 			}
-			if err := state.waitForOption(cfgCtx, cl, opt.ID, wantReasoning); err != nil {
-				return err
-			}
-			meta.ReasoningID = opt.ID
-			meta.Reasoning = wantReasoning
 		}
 		if runtimeKind != "dsh" {
 			if opt, ok := findOptionByCategory(state.getOptions(), "mode"); ok {
@@ -1262,7 +1262,7 @@ func executeACPRun(home, id string, s Store, r *Run, finish func(event, summary,
 				if r.Request.Execution != nil && !r.Request.VCSAndScope.ReadOnly {
 					explicitMode = r.Request.Execution.Mode
 				}
-				resolvedMode := resolveACPMode(r.Request.AgentName, runtimeKind, r.Request.VCSAndScope.ReadOnly, explicitMode, opt)
+				resolvedMode := resolveACPMode(r.Request.ResolvedHarness(), runtimeKind, r.Request.VCSAndScope.ReadOnly, explicitMode, opt)
 				if resolvedMode != "" {
 					if err := state.waitForOption(cfgCtx, cl, opt.ID, resolvedMode); err != nil {
 						return err
@@ -1379,6 +1379,7 @@ loop:
 				r.Event.LastActivity = act
 				r.Event.ToolSummary = state.toolSummary()
 				r.Event.ACPMeta = meta
+				_ = logFile.Sync()
 				_ = s.Save(r)
 			}
 		}
@@ -1387,6 +1388,7 @@ loop:
 	state.mu.Lock()
 	state.permCancel = true
 	answer := state.turnText.String()
+	streamed := state.streamedText
 	permDenied := state.permDenied
 	lp := state.lastProgress
 	act := state.lastActivity
@@ -1396,10 +1398,12 @@ loop:
 	r.Event.LastActivity = act
 	r.Event.ToolSummary = state.toolSummary()
 	r.Event.ACPMeta = meta
-	if answer != "" {
+	if !streamed && answer != "" {
 		_, _ = io.WriteString(logFile, answer+"\n")
+	} else if streamed && answer != "" && !strings.HasSuffix(answer, "\n") {
+		_, _ = io.WriteString(logFile, "\n")
 	}
-	_ = logFile.file.Sync()
+	_ = logFile.Sync()
 	r.Event.EvidencePaths = []string{"output.log"}
 
 	if promptResp.Err != nil {
@@ -1413,13 +1417,14 @@ loop:
 		}
 		if timedOut {
 			r.Event.TerminationReason = "timeout"
-			return cleanupAndFinish(true, state.sessionID, caps, "failed", "任务超过 timeout_sec: "+promptResp.Err.Message, "runtime_crash", &code, confirmed)
+			return cleanupAndFinish(false, state.sessionID, caps, "failed", "任务超过 timeout_sec: "+promptResp.Err.Message, "runtime_crash", &code, confirmed)
 		}
 		return cleanupAndFinish(true, state.sessionID, caps, "failed", fmt.Sprintf("ACP prompt 失败 (%d): %s", promptResp.Err.Code, promptResp.Err.Message), classifyFailure(promptResp.Err.Message), &code, confirmed)
 	}
 
 	var stopRes struct {
-		StopReason string `json:"stopReason"`
+		StopReason string         `json:"stopReason"`
+		Meta       map[string]any `json:"_meta"`
 	}
 	_ = json.Unmarshal(promptResp.Result, &stopRes)
 	meta.StopReason = stopRes.StopReason
@@ -1431,9 +1436,19 @@ loop:
 	if stopRes.StopReason == "cancelled" {
 		if timedOut {
 			r.Event.TerminationReason = "timeout"
-			return cleanupAndFinish(true, state.sessionID, caps, "failed", "任务超过 timeout_sec", "runtime_crash", ptrInt(1), confirmed)
+			return cleanupAndFinish(false, state.sessionID, caps, "failed", "任务超过 timeout_sec", "runtime_crash", ptrInt(1), confirmed)
 		}
-		return cleanupAndFinish(true, state.sessionID, caps, "cancelled", "用户取消任务", "", ptrInt(0), confirmed)
+		if cancelled {
+			return cleanupAndFinish(true, state.sessionID, caps, "cancelled", "用户取消任务", "", ptrInt(0), confirmed)
+		}
+		detail := "ACP 服务端自行中止回合（非用户取消）"
+		if act != "" {
+			detail += "；最后活动：" + act
+		}
+		if errMsg, ok := stopRes.Meta["codebuddy.ai/errorMessage"].(string); ok && strings.TrimSpace(errMsg) != "" {
+			detail += "；" + redactSecrets(strings.TrimSpace(errMsg))
+		}
+		return cleanupAndFinish(true, state.sessionID, caps, "failed", detail, "tool_error", ptrInt(1), confirmed)
 	}
 	if stopRes.StopReason != "end_turn" {
 		reason := first(strings.TrimSpace(stopRes.StopReason), "缺少 stopReason")
@@ -1465,6 +1480,11 @@ loop:
 	if summary == "" {
 		summary = "ACP 回合已结束但未返回摘要"
 	}
+	if event == "needs_input" {
+		code = protocol.ExitCodeNeedsInput
+	} else if event == "failed" && code == 0 {
+		code = 1
+	}
 	if event == "failed" && category == "" {
 		category = classifyFailure(summary)
 	}
@@ -1473,8 +1493,20 @@ loop:
 
 func ptrInt(v int) *int { return &v }
 
+// cliProbeResult 是 Worker 内部 CLI 能力探测结果（仅用于填充 HostHello.Harnesses）。
+type cliProbeResult struct {
+	Runtime          string
+	Installed        bool
+	Status           string
+	AgentVersion     string
+	RestrictedReason string
+	Capabilities     map[string]bool
+	ConfigOptions    []protocol.ACPConfigOption
+	Models           []protocol.ACPModelOption
+}
+
 // probeCodexModels 启动短生命周期 codex app-server 并读取 model/list。
-func probeCodexModels(ctx context.Context, args []string, dir string, res *protocol.EntryProbeResult) error {
+func probeCodexModels(ctx context.Context, args []string, dir string, res *cliProbeResult) error {
 	cl, err := startACPClient(args, dir, os.Environ(), nil)
 	if err != nil {
 		return err
@@ -1513,9 +1545,7 @@ func probeCodexModels(ctx context.Context, args []string, dir string, res *proto
 	if err := cl.call(probeCtx, "model/list", map[string]any{}, &listRes); err != nil {
 		return err
 	}
-	res.AgentName = "codex-app-server"
 	res.AgentVersion = initRes.UserAgent
-	res.Methods = []string{"initialize", "initialized", "model/list"}
 	for _, m := range listRes.Data {
 		id := first(m.ID, m.Model)
 		if id == "" {
@@ -1544,31 +1574,24 @@ func probeCodexModels(ctx context.Context, args []string, dir string, res *proto
 	return nil
 }
 
-// ProbeEntry 按需探测 Worker 已登记执行入口（默认仅 handshake，显式 level=session 可发现实时模型与配置选项）。
-func (w *Worker) ProbeEntry(ctx context.Context, req protocol.EntryProbeRequest) (protocol.EntryProbeResult, error) {
-	start := time.Now()
-	res := protocol.EntryProbeResult{
-		HostID:   w.Config.HostID,
-		Agent:    req.Agent,
-		Level:    first(req.Level, "handshake"),
-		ProbedAt: start.UTC(),
-	}
-	if !defaults.ValidID(req.Agent) {
+// probeCLIHarness 探测 Worker 已登记 CLI 工具的模型与会话能力。
+func (w *Worker) probeCLIHarness(ctx context.Context, agent string) (cliProbeResult, error) {
+	var res cliProbeResult
+	if !defaults.ValidID(agent) {
 		res.Status = "unavailable"
 		res.RestrictedReason = "非法入口名称"
 		return res, nil
 	}
 	w.mu.Lock()
-	tpl, ok := w.agents[req.Agent]
+	tpl, ok := w.agents[agent]
 	w.mu.Unlock()
 	if !ok || len(tpl.Cmd) == 0 {
 		res.Status = "unavailable"
 		res.RestrictedReason = "未登记模板或已禁用"
 		return res, nil
 	}
-	info := entryInfo(req.Agent, tpl)
-	res.Runtime = info.Runtime
-	res.TemplateHash = info.TemplateHash
+	runtimeKind, canResume := harnessMeta(agent, tpl)
+	res.Runtime = runtimeKind
 	bin, err := exec.LookPath(tpl.Cmd[0])
 	if err != nil {
 		res.Status = "unavailable"
@@ -1577,24 +1600,17 @@ func (w *Worker) ProbeEntry(ctx context.Context, req protocol.EntryProbeRequest)
 	}
 	res.Installed = true
 	dir := w.Config.ProjectsRoot
-	if req.ProjectID != "" {
-		if _, pdir, perr := w.project(req.ProjectID); perr == nil {
-			dir = pdir
-		}
-	}
 	_ = os.MkdirAll(dir, 0700)
-	if !isACPTransport(req.Agent, tpl) {
-		res.Capabilities = map[string]bool{"resume": info.Resume}
-		if info.Runtime == "codex" && res.Level == "session" {
+	if !isACPTransport(agent, tpl) {
+		res.Capabilities = map[string]bool{"resume": canResume}
+		if runtimeKind == "codex" {
 			if err := probeCodexModels(ctx, []string{bin, "app-server"}, dir, &res); err != nil {
 				res.Status = "restricted"
 				res.RestrictedReason = redactSecrets(err.Error())
-				res.DurationMs = time.Since(start).Milliseconds()
 				return res, nil
 			}
 		}
 		res.Status = "available"
-		res.DurationMs = time.Since(start).Milliseconds()
 		return res, nil
 	}
 	cmd := append([]string{bin}, tpl.Cmd[1:]...)
@@ -1602,7 +1618,6 @@ func (w *Worker) ProbeEntry(ctx context.Context, req protocol.EntryProbeRequest)
 	if err != nil {
 		res.Status = "unavailable"
 		res.RestrictedReason = err.Error()
-		res.DurationMs = time.Since(start).Milliseconds()
 		return res, nil
 	}
 	waitCh := make(chan error, 1)
@@ -1613,7 +1628,7 @@ func (w *Worker) ProbeEntry(ctx context.Context, req protocol.EntryProbeRequest)
 	}()
 	defer cl.closeProcess(waitCh, 2*time.Second)
 
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	var initRes acpInitializeResult
 	if err := cl.call(probeCtx, "initialize", map[string]any{
@@ -1626,60 +1641,69 @@ func (w *Worker) ProbeEntry(ctx context.Context, req protocol.EntryProbeRequest)
 		if se := cl.stderrSummary(); se != "" {
 			res.RestrictedReason += "; " + se
 		}
-		res.DurationMs = time.Since(start).Milliseconds()
 		return res, nil
 	}
 	caps := extractACPCapabilities(initRes.AgentCapabilities)
-	res.ProtocolVersion = initRes.ProtocolVersion
-	res.AgentName = initRes.AgentInfo.Name
 	res.AgentVersion = initRes.AgentInfo.Version
 	res.Capabilities = caps
-	res.Methods = []string{"initialize", "session/new", "session/prompt", "session/cancel"}
-	if caps["loadSession"] {
-		res.Methods = append(res.Methods, "session/load")
+	var sessResp struct {
+		SessionID     string          `json:"sessionId"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
 	}
-	if caps["resume"] {
-		res.Methods = append(res.Methods, "session/resume")
+	if err := cl.call(probeCtx, "session/new", map[string]any{"cwd": dir, "mcpServers": []map[string]any{}}, &sessResp); err != nil {
+		res.Status = "restricted"
+		res.RestrictedReason = "创建探测会话失败: " + redactSecrets(err.Error())
+		return res, nil
 	}
-	if caps["close"] {
-		res.Methods = append(res.Methods, "session/close")
-	}
-	if res.Level == "session" {
-		var sessResp struct {
-			SessionID     string          `json:"sessionId"`
-			ConfigOptions json.RawMessage `json:"configOptions"`
+	opts := parseACPConfigOptions(sessResp.ConfigOptions)
+	res.ConfigOptions = opts
+	extractReasoning := func(curOpts []protocol.ACPConfigOption) ([]string, string) {
+		if rOpt, ok := findOptionByCategory(curOpts, "thought_level"); ok {
+			return optionValueList(rOpt), rOpt.CurrentValue
 		}
-		if err := cl.call(probeCtx, "session/new", map[string]any{"cwd": dir, "mcpServers": []map[string]any{}}, &sessResp); err != nil {
-			res.Status = "restricted"
-			res.RestrictedReason = "创建探测会话失败: " + redactSecrets(err.Error())
-			res.DurationMs = time.Since(start).Milliseconds()
-			return res, nil
+		if rOpt, ok := findOptionByCategory(curOpts, "reasoning"); ok {
+			return optionValueList(rOpt), rOpt.CurrentValue
 		}
-		opts := parseACPConfigOptions(sessResp.ConfigOptions)
-		res.ConfigOptions = opts
-		if modelOpt, ok := findOptionByCategory(opts, "model"); ok {
+		return nil, ""
+	}
+	if modelOpt, ok := findOptionByCategory(opts, "model"); ok {
+		initReasoning, initDefault := extractReasoning(opts)
+		for _, m := range modelOpt.Options {
 			var reasoning []string
-			if rOpt, rok := findOptionByCategory(opts, "thought_level"); rok {
-				reasoning = optionValueList(rOpt)
-			} else if rOpt, rok := findOptionByCategory(opts, "reasoning"); rok {
-				reasoning = optionValueList(rOpt)
+			var defaultReasoning string
+			if m.Value == modelOpt.CurrentValue {
+				reasoning, defaultReasoning = initReasoning, initDefault
+			} else if sessResp.SessionID != "" {
+				// 逐模型切换并读取该模型真实支持的 thought_level / reasoning（固定推理模型如 Orchestrator 无此选项，留空）。
+				var setResp struct {
+					ConfigOptions json.RawMessage `json:"configOptions"`
+				}
+				perModelCtx, pcancel := context.WithTimeout(probeCtx, 3*time.Second)
+				err := cl.call(perModelCtx, "session/set_config_option", map[string]any{
+					"sessionId": sessResp.SessionID,
+					"configId":  modelOpt.ID,
+					"value":     m.Value,
+				}, &setResp)
+				pcancel()
+				if err == nil && len(bytes.TrimSpace(setResp.ConfigOptions)) > 0 {
+					reasoning, defaultReasoning = extractReasoning(parseACPConfigOptions(setResp.ConfigOptions))
+				}
 			}
-			for _, m := range modelOpt.Options {
-				res.Models = append(res.Models, parseACPModelOption(m, modelOpt.CurrentValue, reasoning))
-			}
+			item := parseACPModelOption(m, modelOpt.CurrentValue, reasoning)
+			item.DefaultReasoning = defaultReasoning
+			res.Models = append(res.Models, item)
 		}
-		if caps["close"] && sessResp.SessionID != "" {
-			closeCtx, cc := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = cl.call(closeCtx, "session/close", map[string]any{"sessionId": sessResp.SessionID}, nil)
-			cc()
-		}
+	}
+	if caps["close"] && sessResp.SessionID != "" {
+		closeCtx, cc := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = cl.call(closeCtx, "session/close", map[string]any{"sessionId": sessResp.SessionID}, nil)
+		cc()
 	}
 	res.Status = "available"
-	res.DurationMs = time.Since(start).Milliseconds()
 	return res, nil
 }
 
-// buildACPMCPServers 将派单选中的重型 MCP 按 ACP 能力声明转换为 session/new/resume/load 的 mcpServers 参数。
+// buildACPMCPServers 将派单按需选中的 MCP 按 ACP 能力声明转换为 session/new/resume/load 的 mcpServers 参数。
 func buildACPMCPServers(specs []acpMCPServerSpec, caps map[string]bool) ([]map[string]any, []string) {
 	servers := []map[string]any{}
 	var warnings []string
